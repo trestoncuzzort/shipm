@@ -28,6 +28,17 @@ goto-instrument --add-library "$work/nostub.goto" "$work/withlib.goto" > "$out/a
 echo "add-library exit: $?" >> "$out/VERSIONS.txt"
 goto-instrument --list-undefined-functions "$work/withlib.goto" > "$out/undefined-after-library.txt" 2>&1
 echo "list-undefined after library exit: $?" >> "$out/VERSIONS.txt"
+# Which functions have a body once CBMC has linked its own library.
+cbmc "$work/nostub.goto" --function shipm_harness --show-goto-functions --json-ui > "$work/functions.raw.json" 2>&1
+python3 - "$work/functions.raw.json" > "$out/function-bodies.txt" <<'EOF'
+import json, sys
+d = json.load(open(sys.argv[1]))
+for m in d:
+    for f in m.get("functions", []):
+        print(f.get("name"), "body" if f.get("isBodyAvailable") else "NO-BODY", "internal" if f.get("isInternal") else "")
+    if "functions" not in m and "messageText" not in m:
+        print("other keys:", list(m.keys()))
+EOF
 # What CBMC itself reports when it meets a function with no body.
 cbmc "$work/nostub.goto" --function shipm_harness --unwind 17 --json-ui > "$work/nostub.raw.json" 2>&1
 python3 - "$work/nostub.raw.json" > "$out/no-body-warnings.txt" <<'EOF'
