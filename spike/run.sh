@@ -15,7 +15,7 @@ mkdir -p "$out"
   bwrap --version
 } > "$out/VERSIONS.txt"
 
-FLAGS=(--function shipm_harness --unwind 8 --unwinding-assertions
+FLAGS=(--function shipm_harness --unwind 17 --unwinding-assertions
        --unwindset memcmp.0:1025
        --bounds-check --pointer-check --div-by-zero-check
        --signed-overflow-check
@@ -28,6 +28,15 @@ goto-instrument --add-library "$work/nostub.goto" "$work/withlib.goto" > "$out/a
 echo "add-library exit: $?" >> "$out/VERSIONS.txt"
 goto-instrument --list-undefined-functions "$work/withlib.goto" > "$out/undefined-after-library.txt" 2>&1
 echo "list-undefined after library exit: $?" >> "$out/VERSIONS.txt"
+# What CBMC itself reports when it meets a function with no body.
+cbmc "$work/nostub.goto" --function shipm_harness --unwind 17 --json-ui > "$work/nostub.raw.json" 2>&1
+python3 - "$work/nostub.raw.json" > "$out/no-body-warnings.txt" <<'EOF'
+import json, sys
+for m in json.load(open(sys.argv[1])):
+    t = m.get("messageText", "")
+    if m.get("messageType") not in (None, "STATUS-MESSAGE") or "body" in t:
+        print(m.get("messageType"), "|", t)
+EOF
 
 trim() {
   python3 - "$1" "$2" <<'EOF'
