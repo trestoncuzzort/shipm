@@ -1,0 +1,13 @@
+Reading GOTO program from '/tmp/tmp.xGTmtm5RV0/withlib.goto'
+ext
+memcmp
+memcpy
+__CPROVER_was_freed
+__CPROVER_object_from
+__CPROVER_is_freeable
+__CPROVER_assignable
+__CPROVER_freeable
+__CPROVER_assert
+__CPROVER_object_whole
+__CPROVER_object_upto
+__CPROVER_initialize
