@@ -22,6 +22,47 @@ pub enum ChangeStatus {
     Renamed,
 }
 
+/// One parameter of a C function. `type_text` is the parameter's type with
+/// its name removed and whitespace normalised (`const char *`); array
+/// parameters decay to pointers. An unnamed parameter has an empty `name`;
+/// a variadic `...` has both fields set to `...`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CParam {
+    pub name: String,
+    pub type_text: String,
+}
+
+/// A C function definition found in a source file. Lines are 1-based and
+/// inclusive. `token_hash` is the SHA-256 (hex) of the definition's tokens,
+/// signature and body, joined by single spaces, comments left out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CFunction {
+    pub name: String,
+    pub start_line: u32,
+    pub end_line: u32,
+    pub is_static: bool,
+    pub return_type: String,
+    pub params: Vec<CParam>,
+    pub token_hash: String,
+}
+
+/// How a function differs between the base and head revisions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FunctionChange {
+    Modified,
+    Added,
+    Removed,
+    /// Lines inside it changed, but only comments or layout.
+    NoTokenChange,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangedFunction {
+    pub path: String,
+    pub name: String,
+    pub change: FunctionChange,
+}
+
 /// The changed lines of one file. `old_path` is the file's path at the base
 /// revision and `path` at the head revision; they differ only for
 /// `Renamed`. For `Added` both name the new file, for `Deleted` both name

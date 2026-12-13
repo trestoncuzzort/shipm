@@ -8,4 +8,8 @@ repository = "https://github.com/trestoncuzzort/shipm"
 
 [dependencies]
 anyhow = "1.0.105"
+hex = "0.4.3"
+sha2 = "0.11.3"
 tempfile = "3.27.0"
+tree-sitter = "0.27.2"
+tree-sitter-c = "0.24.2"
