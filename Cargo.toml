@@ -1,0 +1,9 @@
+[package]
+name = "shipm"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Shows what a pull request changes in a C program's behaviour: old and new versions of each changed function, compared by a model checker and replayed under sanitizers."
+repository = "https://github.com/trestoncuzzort/shipm"
+
+[dependencies]

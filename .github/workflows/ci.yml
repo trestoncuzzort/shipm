@@ -1,0 +1,38 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      spike:
+        description: Run the CBMC output-format spike and upload its fixtures
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned Linux tools
+        run: bash tools/install-linux-deps.sh
+      - name: Tests
+        run: cargo test --all
+
+  spike:
+    if: github.event_name == 'workflow_dispatch' && inputs.spike
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned Linux tools
+        run: bash tools/install-linux-deps.sh
+      - name: Run spike
+        run: bash spike/run.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cbmc-fixtures
+          path: tests/fixtures/cbmc/
