@@ -7,3 +7,5 @@ description = "Shows what a pull request changes in a C program's behaviour: old
 repository = "https://github.com/trestoncuzzort/shipm"
 
 [dependencies]
+anyhow = "1.0.105"
+tempfile = "3.27.0"
