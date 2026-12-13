@@ -68,7 +68,13 @@ void shipm_harness(void)
   int shipm_in_0;
   uint8_t shipm_buf_1[8];
   uint8_t shipm_buf_1_old[8];
+  __typeof__(g) shipm_init_g;
+#ifdef SHIPM_STUBS
+  __typeof__(shipm_ret_ext) shipm_rets_ext;
+  memcpy(shipm_ret_ext, shipm_rets_ext, sizeof shipm_ret_ext);
+#endif
   memcpy(shipm_buf_1_old, shipm_buf_1, sizeof shipm_buf_1);
+  memcpy(&g, &shipm_init_g, sizeof g);
   memcpy(&g__shipm_old, &g, sizeof g);
   shipm_side = 0;
   int r_old = f__shipm_old(shipm_in_0, shipm_buf_1_old);
