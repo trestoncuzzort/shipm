@@ -43,13 +43,15 @@ bash tools/install-linux-deps.sh   # CBMC 6.11.0 (SHA-256 checked), gcc, bubblew
 cargo install --path .
 ```
 
+bubblewrap needs unprivileged user namespaces. Ubuntu 24.04 can forbid them through AppArmor (`kernel.apparmor_restrict_unprivileged_userns`). The install script lifts that only on a CI machine and stops with a message elsewhere. shipm itself starts a test sandbox before each check, and stops with exit 2 when the sandbox cannot start.
+
 ## Use
 
 ```sh
 shipm check main..my-branch --compile-commands build/compile_commands.json
 ```
 
-Projects without a `compile_commands.json` can pass flags instead, as in `--cflags "-std=c11 -Iinclude"`. shipm writes `out/report.md`, `out/receipt.json` and each generated harness under `out/harness/`. It exits with 0 when the check finished, whatever the outcomes, and with 2 on a missing tool or a bad input. With `--fail-on-change`, it exits with 3 when a function changed or newly crashes.
+Projects without a `compile_commands.json` can pass flags instead, as in `--cflags "-std=c11 -Iinclude"`. shipm writes `out/report.md`, `out/receipt.json` and each generated harness under `out/harness/`. It exits with 0 when the check finished, whatever the outcomes, and with 2 on a missing tool, a sandbox that cannot start, or a bad input. With `--fail-on-change`, it exits with 3 when a function changed or newly crashes.
 
 This is the whole `report.md` for the `off_by_one` fixture, where `i >= 8` became `i > 8`:
 

@@ -30,9 +30,11 @@ pub struct Toolchain {
 }
 
 impl Toolchain {
-    /// Finds every tool on `PATH`.
+    /// Finds every tool on `PATH`, and checks that the sandbox starts.
     pub fn detect() -> Result<Toolchain> {
-        Self::detect_in(&env::var_os("PATH").unwrap_or_default())
+        let tc = Self::detect_in(&env::var_os("PATH").unwrap_or_default())?;
+        crate::sandbox::smoke_test(&tc)?;
+        Ok(tc)
     }
 
     /// Finds every tool in the directories of `path` (a `PATH`-style list).

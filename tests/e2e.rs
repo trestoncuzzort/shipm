@@ -301,6 +301,34 @@ fn missing_tools_exit_2_without_receipt() {
 }
 
 #[test]
+fn a_sandbox_that_cannot_start_exits_2_without_receipt() {
+    // What bubblewrap does where unprivileged user namespaces are off (a
+    // stock Ubuntu 24.04 desktop, a container): each run fails at once.
+    // That is a broken setup, not a receipt of "unknown" for every function.
+    use std::os::unix::fs::PermissionsExt;
+    let dir = fixture_repo("off_by_one");
+    let fake = dir.path().join("fake-bin");
+    fs::create_dir_all(&fake).unwrap();
+    let bwrap = fake.join("bwrap");
+    fs::write(&bwrap, "#!/bin/sh\necho 'bwrap: setting up uid map: Permission denied' >&2\nexit 1\n").unwrap();
+    fs::set_permissions(&bwrap, fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", fake.display(), std::env::var("PATH").unwrap());
+    let out = Command::new(SHIPM)
+        .args(["check", "HEAD~1..HEAD", "--cflags", "-std=c11", "--repo"])
+        .arg(dir.path().join("repo"))
+        .arg("--out")
+        .arg(dir.path().join("out"))
+        .env("PATH", path)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("bubblewrap cannot create a sandbox"), "{stderr}");
+    assert!(stderr.contains("setting up uid map: Permission denied"), "{stderr}");
+    assert!(!dir.path().join("out/receipt.json").exists());
+}
+
+#[test]
 fn bad_range_exits_2() {
     let dir = fixture_repo("off_by_one");
     let out = Command::new(SHIPM)

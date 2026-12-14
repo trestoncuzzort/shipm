@@ -10,9 +10,33 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{bail, Context, Result};
 
 use crate::tools::{run_with_timeout, Finished, Toolchain};
+
+/// Runs `true` in the sandbox, as every check will run its tools. Where
+/// bubblewrap cannot make the namespaces it needs, every run fails at once,
+/// and a check would end as "unknown" for each function; this says so
+/// before anything runs.
+pub fn smoke_test(tc: &Toolchain) -> Result<()> {
+    let work = tempfile::tempdir().context("making a folder for the sandbox test")?;
+    let done = run(tc, work.path(), &["true".to_string()], &[], Duration::from_secs(60))?;
+    if done.output.status.success() {
+        return Ok(());
+    }
+    let said = String::from_utf8_lossy(&done.output.stderr);
+    let said = said.lines().find(|l| !l.trim().is_empty()).unwrap_or(if done.timed_out {
+        "it did not finish in 60 seconds"
+    } else {
+        "it printed nothing"
+    });
+    bail!(
+        "bubblewrap cannot create a sandbox here ({}: {said}), and shipm runs pull-request code only inside one. \
+         Unprivileged user namespaces must be allowed: on Ubuntu 24.04, AppArmor forbids them unless \
+         kernel.apparmor_restrict_unprivileged_userns is 0; in a container, run it with user namespaces allowed",
+        tc.bwrap.display()
+    )
+}
 
 /// The whole environment inside the sandbox. Sanitizers stop at the first
 /// error; leak checking is off (a leak is not a change in behaviour, and
