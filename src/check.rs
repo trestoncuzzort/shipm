@@ -53,6 +53,9 @@ pub struct Options {
     /// Wall-clock cap for the whole run: functions not started by then are
     /// `unknown: run cap`.
     pub run_cap: Duration,
+    /// Compare only this function; the receipt leaves the range's other
+    /// changes out.
+    pub only: Option<FunctionRef>,
 }
 
 /// A finished check: the receipt, and the harness (with its stand-ins)
@@ -116,6 +119,9 @@ pub fn check(opts: &Options, progress: &mut dyn FnMut(&str)) -> Result<Checked> 
         let written: Vec<CFunction> = new_src.as_deref().map(functions).transpose()?.unwrap_or_default();
         for cf in changed_functions(&fc, old_src.as_deref(), new_src.as_deref())? {
             let fref = FunctionRef { path: cf.path.clone(), name: cf.name.clone() };
+            if opts.only.as_ref().is_some_and(|only| *only != fref) {
+                continue;
+            }
             let compared = match cf.change {
                 FunctionChange::Added => {
                     added.push(fref);

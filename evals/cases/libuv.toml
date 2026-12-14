@@ -1,0 +1,13 @@
+# idna: reject truncated UTF-8 sequences (squash merge into v1.x).
+# The old decoder trusts a lead byte when fewer bytes are left than it
+# announces: "\xE2\x80" (pe - *p == 1 after the lead byte) is decoded as a
+# two-byte sequence. The fix returns (unsigned) -1 instead. No crash on
+# either side: reads stay inside [p, pe).
+repo = "https://github.com/libuv/libuv"
+pull_request = "https://github.com/libuv/libuv/pull/5414"
+base = "7f3a92a932041c805fdde1adfa9229498936671c"
+head = "e11fd0e6a89b0fddce9ef332404f5d566f3a0b4d"
+file = "src/idna.c"
+function = "uv__utf8_decode1_slow"
+build = ["cmake -S . -B build -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DLIBUV_BUILD_TESTS=OFF"]
+expect = "changed"

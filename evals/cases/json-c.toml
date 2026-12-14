@@ -1,0 +1,16 @@
+# json_patch: compare integer and double test values numerically (squash
+# merge into master).
+# A "test" operation whose document holds 1 and whose patch value is 1.0:
+# the old code compares with json_object_equal(), which says unequal, so
+# the patch fails (ENOENT, -1); the fix compares numerically and returns 0.
+# No crash on either side. The function takes pointers to structures
+# (struct json_object **, struct json_object *), which shipm does not model
+# yet, so this case is expected to be a miss for now.
+repo = "https://github.com/json-c/json-c"
+pull_request = "https://github.com/json-c/json-c/pull/992"
+base = "d3c1ab94955743789a003e35d1b3cb7c107581ae"
+head = "ea3756e561fd26f49ca0ba49e55493675decf83a"
+file = "json_patch.c"
+function = "json_patch_apply_test"
+build = ["cmake -S . -B build -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DBUILD_TESTING=OFF -DBUILD_APPS=OFF"]
+expect = "changed"

@@ -1,0 +1,13 @@
+# Print empty bin/ext in msgpack_object_print_buffer (merge commit into
+# c_master; base is its first parent).
+# For a BIN or EXT object of size 0, the old function calls the byte
+# printer, which writes nothing and returns 0, so the old function returns
+# 0. The fix prints "" and returns 2. No crash on either side.
+repo = "https://github.com/msgpack/msgpack-c"
+pull_request = "https://github.com/msgpack/msgpack-c/pull/1209"
+base = "dd903823407792e7b71e072539edcf8c985bb341"
+head = "b45abb249dd1af482ed5505f55f8220aeb56b5e2"
+file = "src/objectc.c"
+function = "msgpack_object_print_buffer"
+build = ["cmake -S . -B build -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DMSGPACK_BUILD_EXAMPLES=OFF -DMSGPACK_BUILD_TESTS=OFF"]
+expect = "changed"

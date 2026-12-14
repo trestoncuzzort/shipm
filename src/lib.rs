@@ -7,6 +7,7 @@ pub mod changed;
 pub mod check;
 pub mod ctypes;
 pub mod diffparse;
+pub mod eval;
 pub mod git;
 pub mod harness;
 pub mod model;

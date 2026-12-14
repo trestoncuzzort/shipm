@@ -148,6 +148,26 @@ fn crash_needs_stand_in() {
 }
 
 #[test]
+fn only_compares_the_one_function_named() {
+    let dir = fixture_repo("off_by_one");
+    let opts = |name: &str| shipm::check::Options {
+        repo: dir.path().join("repo"),
+        range: "HEAD~1..HEAD".into(),
+        compile_commands: None,
+        cflags: Some("-std=c11".into()),
+        cc: None,
+        bounds: shipm::harness::Bounds::default(),
+        time_cap: std::time::Duration::from_secs(120),
+        run_cap: std::time::Duration::from_secs(600),
+        only: Some(shipm::receipt::FunctionRef { path: "src/case.c".into(), name: name.into() }),
+    };
+    let checked = shipm::check::check(&opts("clamp_index"), &mut |_| {}).unwrap();
+    assert_eq!(checked.receipt.functions.len(), 1);
+    let checked = shipm::check::check(&opts("another"), &mut |_| {}).unwrap();
+    assert!(checked.receipt.functions.is_empty());
+}
+
+#[test]
 fn receipt_is_deterministic() {
     let dir = fixture_repo("off_by_one");
     let first = shipm_check(dir.path(), &["--cflags", "-std=c11"]);

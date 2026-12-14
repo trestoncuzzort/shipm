@@ -7,6 +7,7 @@ use anyhow::Result;
 use clap::{Args, Parser, Subcommand};
 
 use shipm::check::{self, Options};
+use shipm::eval;
 use shipm::harness::Bounds;
 use shipm::receipt::FunctionRef;
 use shipm::report;
@@ -26,6 +27,26 @@ struct Cli {
 enum Commands {
     /// Compare the old and new version of every C function changed between two commits.
     Check(CheckArgs),
+    /// Run `check` on real merged fixes (one TOML file per fix) and compare
+    /// each outcome with what the fix is known to change. Clones each
+    /// repository and runs its build commands, with the network.
+    Eval(EvalArgs),
+}
+
+#[derive(Args)]
+struct EvalArgs {
+    /// The folder of case files.
+    #[arg(default_value = "evals/cases")]
+    cases: PathBuf,
+    /// Where results.json, summary.md and each case's receipt and report go.
+    #[arg(long, default_value = "eval-out")]
+    out: PathBuf,
+    /// Seconds the model checker may spend on one case.
+    #[arg(long, default_value_t = 600)]
+    time_cap: u64,
+    /// Seconds for each case's check.
+    #[arg(long, default_value_t = 1800)]
+    run_cap: u64,
 }
 
 #[derive(Args)]
@@ -77,7 +98,26 @@ fn main() -> ExitCode {
                 ExitCode::from(2)
             }
         },
+        Commands::Eval(args) => match run_eval(&args) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("shipm: {e:#}");
+                ExitCode::from(2)
+            }
+        },
     }
+}
+
+fn run_eval(args: &EvalArgs) -> Result<()> {
+    let opts = eval::EvalOptions {
+        cases_dir: args.cases.clone(),
+        out: args.out.clone(),
+        time_cap: Duration::from_secs(args.time_cap),
+        run_cap: Duration::from_secs(args.run_cap),
+    };
+    let results = eval::run(&opts, &mut |line| eprintln!("{line}"))?;
+    println!("{}", eval::summary(&results).lines().next().unwrap_or_default());
+    Ok(())
 }
 
 fn run_check(args: &CheckArgs) -> Result<u8> {
@@ -90,6 +130,7 @@ fn run_check(args: &CheckArgs) -> Result<u8> {
         bounds: Bounds { unwind: args.unwind, buf_len: args.buf_len, max_calls: args.max_calls },
         time_cap: Duration::from_secs(args.time_cap),
         run_cap: Duration::from_secs(args.run_cap),
+        only: None,
     };
     let checked = check::check(&opts, &mut |line| eprintln!("{line}"))?;
     let report = report::markdown(&checked.receipt);

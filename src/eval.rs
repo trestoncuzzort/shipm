@@ -1,0 +1,249 @@
+//! `shipm eval`: runs `shipm check` on real merged fixes and compares each
+//! outcome with what the fix is known to change.
+//!
+//! Each case names a repository, the fix's parent and the fix, the one
+//! function the fix changed, and the shell commands that configure the
+//! project's build so that it writes `compile_commands.json`. The clone and
+//! those commands run outside the sandbox, with the network: this is the
+//! owner's own evaluation, run on CI, on projects named in this repository.
+//! `shipm check` itself runs as it always does.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+
+use crate::build::first_lines;
+use crate::check::{self, Options};
+use crate::harness::Bounds;
+use crate::model::Outcome;
+use crate::receipt::FunctionRef;
+use crate::report::{self, outcome_word};
+
+/// One merged fix: where to get it, how to configure its build, and what it
+/// is known to change.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Case {
+    /// The repository, as an https URL.
+    pub repo: String,
+    /// The merged pull request, for people reading the results.
+    pub pull_request: String,
+    /// The commit the fix was merged onto, and the fix (full SHAs).
+    pub base: String,
+    pub head: String,
+    /// The file and the function the fix changed.
+    pub file: String,
+    pub function: String,
+    /// Shell commands, run in a checkout of `base`, that write
+    /// `compile_commands`.
+    pub build: Vec<String>,
+    /// Where `build` writes the compilation database, from the checkout.
+    #[serde(default = "default_compile_commands")]
+    pub compile_commands: String,
+    pub expect: Expect,
+}
+
+fn default_compile_commands() -> String {
+    "build/compile_commands.json".to_string()
+}
+
+/// What the fix is known to do to the function.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Expect {
+    /// Some input gets a different result, and the old version does not
+    /// crash on it.
+    Changed,
+    /// Some input crashes the old version (or makes it undefined) and not
+    /// the new one.
+    ChangedOldCrashes,
+}
+
+impl Expect {
+    /// Whether shipm's outcome is the one the fix is known to have.
+    pub fn matches(self, outcome: &Outcome) -> bool {
+        matches!(
+            (self, outcome),
+            (Expect::Changed, Outcome::Changed { old_crashes: false, .. })
+                | (Expect::ChangedOldCrashes, Outcome::Changed { old_crashes: true, .. })
+        )
+    }
+}
+
+impl Case {
+    pub fn parse(text: &str) -> Result<Case> {
+        Ok(toml::from_str(text)?)
+    }
+
+    pub fn load(path: &Path) -> Result<Case> {
+        let text = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        Case::parse(&text).with_context(|| format!("parsing {}", path.display()))
+    }
+}
+
+/// One case's result, as `results.json` records it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CaseResult {
+    pub case: String,
+    pub pull_request: String,
+    pub file: String,
+    pub function: String,
+    pub expect: Expect,
+    /// shipm's outcome word, `missing` when shipm did not compare the
+    /// function, or `error` when the case could not run.
+    pub outcome: String,
+    /// Why, for `unknown`, `missing` and `error`.
+    pub reason: Option<String>,
+    pub matched: bool,
+    /// Wall time of `shipm check` in whole seconds; the clone and the build
+    /// are not counted.
+    pub seconds: u64,
+}
+
+pub struct EvalOptions {
+    pub cases_dir: PathBuf,
+    pub out: PathBuf,
+    pub time_cap: Duration,
+    pub run_cap: Duration,
+}
+
+/// Runs every `*.toml` case in `cases_dir`, in name order. Writes
+/// `results.json` and `summary.md` to `out`, and each case's receipt and
+/// report to `out/<case>/`.
+pub fn run(opts: &EvalOptions, progress: &mut dyn FnMut(&str)) -> Result<Vec<CaseResult>> {
+    let mut paths: Vec<PathBuf> = fs::read_dir(&opts.cases_dir)
+        .with_context(|| format!("reading {}", opts.cases_dir.display()))?
+        .map(|e| e.map(|e| e.path()))
+        .collect::<std::io::Result<_>>()?;
+    paths.retain(|p| p.extension().is_some_and(|e| e == "toml"));
+    paths.sort();
+    if paths.is_empty() {
+        bail!("no case files (*.toml) in {}", opts.cases_dir.display());
+    }
+    fs::create_dir_all(&opts.out)?;
+    let mut results = Vec::new();
+    for path in &paths {
+        let name = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        let case = Case::load(path)?;
+        let result = run_case(&name, &case, opts, progress).unwrap_or_else(|e| CaseResult {
+            case: name.clone(),
+            pull_request: case.pull_request.clone(),
+            file: case.file.clone(),
+            function: case.function.clone(),
+            expect: case.expect,
+            outcome: "error".into(),
+            reason: Some(format!("{e:#}")),
+            matched: false,
+            seconds: 0,
+        });
+        progress(&format!("{name}: {} ({} s)", result.outcome, result.seconds));
+        results.push(result);
+    }
+    let value = serde_json::to_value(&results)?;
+    fs::write(opts.out.join("results.json"), format!("{}\n", serde_json::to_string_pretty(&value)?))?;
+    fs::write(opts.out.join("summary.md"), summary(&results))?;
+    Ok(results)
+}
+
+fn run_case(name: &str, case: &Case, opts: &EvalOptions, progress: &mut dyn FnMut(&str)) -> Result<CaseResult> {
+    let work = tempfile::tempdir()?;
+    let repo = work.path().join("repo");
+    progress(&format!("{name}: cloning {}", case.repo));
+    let repo_arg = repo.to_string_lossy();
+    run_in(work.path(), "git", &["clone", "--quiet", "--filter=blob:none", &case.repo, &repo_arg])?;
+    run_in(&repo, "git", &["checkout", "--quiet", "--detach", &case.base])?;
+    for command in &case.build {
+        progress(&format!("{name}: {command}"));
+        run_in(&repo, "sh", &["-c", command])?;
+    }
+
+    let start = Instant::now();
+    let checked = check::check(
+        &Options {
+            repo: repo.clone(),
+            range: format!("{}..{}", case.base, case.head),
+            compile_commands: Some(repo.join(&case.compile_commands)),
+            cflags: None,
+            cc: None,
+            bounds: Bounds::default(),
+            time_cap: opts.time_cap,
+            run_cap: opts.run_cap,
+            only: Some(FunctionRef { path: case.file.clone(), name: case.function.clone() }),
+        },
+        progress,
+    )?;
+    let seconds = start.elapsed().as_secs();
+
+    let case_out = opts.out.join(name);
+    fs::create_dir_all(&case_out)?;
+    fs::write(case_out.join("receipt.json"), checked.receipt.to_json())?;
+    fs::write(case_out.join("report.md"), report::markdown(&checked.receipt))?;
+
+    let found = checked.receipt.functions.iter().find(|f| f.path == case.file && f.name == case.function);
+    let (outcome, reason, matched) = match found {
+        Some(f) => {
+            let reason = match &f.outcome {
+                Outcome::Unknown { reason } => Some(reason.clone()),
+                _ => None,
+            };
+            (outcome_word(&f.outcome).to_string(), reason, case.expect.matches(&f.outcome))
+        }
+        None => ("missing".to_string(), Some("shipm found no change to this function in the range".into()), false),
+    };
+    Ok(CaseResult {
+        case: name.to_string(),
+        pull_request: case.pull_request.clone(),
+        file: case.file.clone(),
+        function: case.function.clone(),
+        expect: case.expect,
+        outcome,
+        reason,
+        matched,
+        seconds,
+    })
+}
+
+/// Runs `program` with `args` in `dir`; an error carries the first lines of
+/// what it printed to stderr.
+fn run_in(dir: &Path, program: &str, args: &[&str]) -> Result<()> {
+    let out = Command::new(program)
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .with_context(|| format!("running {program}"))?;
+    if !out.status.success() {
+        bail!("{program} {} failed ({}): {}", args.join(" "), out.status, first_lines(&out.stderr));
+    }
+    Ok(())
+}
+
+/// A Markdown table of the results, under a line that counts the matches.
+pub fn summary(results: &[CaseResult]) -> String {
+    let matched = results.iter().filter(|r| r.matched).count();
+    let mut s = format!(
+        "**shipm eval**: {matched} of {} merged fixes found as expected.\n\n\
+         | Case | Function | Expected | shipm | Seconds |\n|---|---|---|---|---|\n",
+        results.len()
+    );
+    for r in results {
+        let expect = match r.expect {
+            Expect::Changed => "changed",
+            Expect::ChangedOldCrashes => "changed (old crashes)",
+        };
+        let outcome = match &r.reason {
+            Some(reason) => format!("{}: {}", r.outcome, reason.lines().next().unwrap_or_default()),
+            None => r.outcome.clone(),
+        };
+        let mark = if r.matched { "yes" } else { "no" };
+        s.push_str(&format!(
+            "| [{}]({}) | `{}` | {expect} | {outcome} ({mark}) | {} |\n",
+            r.case, r.pull_request, r.function, r.seconds
+        ));
+    }
+    s
+}
