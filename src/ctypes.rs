@@ -183,6 +183,21 @@ pub fn global_kind(decl: &str, types: &Typedefs) -> GlobalKind {
     }
 }
 
+/// A declaration of `name` with the type `type_text` as the parser gives
+/// it: `uint8_t *buf`, `int n`, or `void (*cb)(int)` for a function pointer.
+pub fn declare(type_text: &str, name: &str) -> String {
+    if let Some(open) = type_text.find("(*") {
+        let stars = type_text[open + 1..].bytes().take_while(|b| *b == b'*').count();
+        let at = open + 1 + stars;
+        return format!("{}{name}{}", &type_text[..at], &type_text[at..]);
+    }
+    if type_text.ends_with('*') {
+        format!("{type_text}{name}")
+    } else {
+        format!("{type_text} {name}")
+    }
+}
+
 /// Splits type text into its base words and pointer levels, qualifiers
 /// dropped. `None` for anything with parentheses or brackets (function
 /// pointers, arrays) or with a name after a `*`.

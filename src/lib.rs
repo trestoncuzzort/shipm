@@ -1,6 +1,7 @@
 //! shipm: differential checking of the functions a pull request changes.
 
 pub mod build;
+pub mod cbmc;
 pub mod cfuncs;
 pub mod changed;
 pub mod ctypes;
@@ -9,3 +10,5 @@ pub mod git;
 pub mod harness;
 pub mod model;
 pub mod rename;
+pub mod stubs;
+pub mod tools;

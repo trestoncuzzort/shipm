@@ -1,4 +1,27 @@
-use shipm::cfuncs::functions;
+use shipm::cfuncs::{functions, prototypes};
+
+#[test]
+fn prototypes_are_declarations_of_functions() {
+    let src = "int ext(int a, const char *s);\n\
+               static char *name(void);\n\
+               extern void log_it(int, ...);\n\
+               int defined(void) { return 0; }\n\
+               int (*fp)(int);\n\
+               int x, twice(int), y;\n\
+               #ifdef X\nunsigned long hidden(void) __attribute__((pure));\n#endif\n";
+    let found = prototypes(src).unwrap();
+    let names: Vec<&str> = found.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(names, ["ext", "name", "log_it", "twice", "hidden"], "no definitions, no function pointers");
+    assert_eq!(found[0].return_type, "int");
+    assert_eq!(found[0].params.len(), 2);
+    assert_eq!(found[0].params[1].type_text, "const char *");
+    assert_eq!(found[1].return_type, "char *");
+    assert!(found[1].is_static);
+    assert!(found[1].params.is_empty());
+    assert_eq!(found[2].params[1].type_text, "...");
+    assert_eq!(found[2].params[0].name, "");
+    assert_eq!(found[4].return_type, "unsigned long");
+}
 
 #[test]
 fn finds_static_and_params() {

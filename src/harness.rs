@@ -7,7 +7,7 @@
 
 use std::fmt::Write as _;
 
-use crate::ctypes::{global_kind, GlobalKind, Kind, Typedefs};
+use crate::ctypes::{declare, global_kind, GlobalKind, Kind, Typedefs};
 use crate::model::{CFunction, Unsupported};
 use crate::rename::OLD_SUFFIX;
 
@@ -224,13 +224,4 @@ fn run_side(s: &mut String, copy: Copy, f: &CFunction, args: &[Arg], has_out: bo
         let _ = writeln!(s, "    SHIPM_VALUE(\"global.{}.{tag}\", &{var}, sizeof {var});", g.name);
     }
     s.push_str("  }\n");
-}
-
-/// A parameter declaration from its type text and name (`uint8_t *buf`).
-fn declare(type_text: &str, name: &str) -> String {
-    if type_text.ends_with('*') {
-        format!("{type_text}{name}")
-    } else {
-        format!("{type_text} {name}")
-    }
 }

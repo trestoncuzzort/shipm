@@ -41,8 +41,8 @@ Each changed function gets one outcome (this is the milestone 1 design):
 | 2. Build flags | Reads `compile_commands.json` and keeps only the flags that affect preprocessing. Each revision is preprocessed in its own git worktree with the same flags. | done |
 | 3. Two copies, one program | Every function and global the old unit defines is renamed with the `__shipm_old` suffix. The renaming works on source text, using the parse tree of the preprocessed unit. `__func__` keeps its original value, and the `static` functions and variables the harness needs are made linkable. | done |
 | 4. Differential harness | Generated C, appended to the new unit. The same source builds for CBMC, where its inputs can take any value, or for replay, where it reads concrete inputs. | done |
-| 5. Outside calls | Functions defined outside the unit become shared stand-ins. For its *k*-th call, the old and the new version get the same answer, so a difference can only come from the changed code. | in progress |
-| 6. Model checking | CBMC 6.11.0 with flags fixed by a spike. The spike's outputs are committed as test fixtures. | in progress |
+| 5. Outside calls | Functions defined outside the unit become shared stand-ins. For its *k*-th call, the old and the new version get the same answer, so a difference can only come from the changed code. The calls themselves are compared in order, with their integer and floating-point arguments. C library functions that CBMC models exactly (memory, strings, allocation) keep CBMC's models. | done |
+| 6. Model checking | CBMC 6.11.0, refused at any other version, with flags fixed by a spike whose outputs are committed as test fixtures. A time cap stops CBMC and everything it started. Each counterexample becomes named input bytes, ready for replay. | done |
 | 7. Replay | Each counterexample is compiled with clang `-fsanitize=address,undefined` and run inside bubblewrap with no network. | next |
 | 8. Report and receipt | A short Markdown report, and a JSON receipt that is byte-identical across runs on the same commits. | next |
 | 9. Evaluation | Real merged C fixes from open-source projects, each with a known failing input. | next |
@@ -93,6 +93,8 @@ These limits are stated here so that they are never hidden in a result. A functi
 - Parameters and return values can be integers, enums, `bool`, `float` and `double`, or pointers to those types. Typedefs are resolved, so `u8` and `uint32_t` work too.
 - A pointer parameter points to a buffer of 8 elements and is never NULL. A plain `char *` buffer ends with a zero byte.
 - Supported globals are integer and floating-point variables and arrays of them.
+- A stand-in for an outside function writes nothing through its pointer arguments. Only its integer and floating-point arguments are compared.
+- A path that calls `exit` or `abort` ends there and is not compared.
 - Not yet supported: structs, pointers to pointers, function pointers, `long double`, functions that return a pointer, and concurrency.
 - Every `same` holds within its bounds: loops unwound 17 times, 8 elements per buffer, and 8 calls per outside function.
 

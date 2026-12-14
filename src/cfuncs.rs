@@ -27,6 +27,17 @@ pub fn functions(src: &str) -> Result<Vec<CFunction>> {
     Ok(found)
 }
 
+/// Every function declared at file scope without a body (a prototype), in
+/// source order; pointers to functions are variables and are left out.
+/// Lines and hashes are those of the whole declaration.
+pub fn prototypes(src: &str) -> Result<Vec<CFunction>> {
+    let tree = parse(src)?;
+    let bytes = src.as_bytes();
+    let mut found = Vec::new();
+    collect_prototypes(tree.root_node(), bytes, &mut found);
+    Ok(found)
+}
+
 /// Kinds that hold file-scope items inside preprocessor conditionals.
 const PREPROC_CONTAINERS: &[&str] =
     &["preproc_if", "preproc_ifdef", "preproc_else", "preproc_elif", "preproc_elifdef"];
@@ -44,6 +55,52 @@ fn collect(node: Node, src: &[u8], out: &mut Vec<CFunction>) {
             _ => {}
         }
     }
+}
+
+fn collect_prototypes(node: Node, src: &[u8], out: &mut Vec<CFunction>) {
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        match child.kind() {
+            "declaration" => {
+                let mut c = child.walk();
+                for declarator in child.children_by_field_name("declarator", &mut c) {
+                    if let Some(f) = prototype(child, declarator, src) {
+                        out.push(f);
+                    }
+                }
+            }
+            k if PREPROC_CONTAINERS.contains(&k) => collect_prototypes(child, src, out),
+            _ => {}
+        }
+    }
+}
+
+fn prototype(decl: Node, declarator: Node, src: &[u8]) -> Option<CFunction> {
+    let (fd, depth) = find_function_declarator(declarator)?;
+    // `int (*fp)(int)` declares a pointer: the name must sit directly in
+    // the function declarator, through parentheses or attributes only.
+    let mut inner = fd.child_by_field_name("declarator")?;
+    let name = loop {
+        match inner.kind() {
+            "identifier" => break text(inner, src),
+            "parenthesized_declarator" | "attributed_declarator" => inner = first_declarator_child(inner)?,
+            _ => return None,
+        }
+    };
+    let mut cursor = decl.walk();
+    let is_static = decl
+        .children(&mut cursor)
+        .any(|c| c.kind() == "storage_class_specifier" && text(c, src) == "static");
+    let params = fd.child_by_field_name("parameters").map(|list| parameters(list, src)).unwrap_or_default();
+    Some(CFunction {
+        name,
+        start_line: decl.start_position().row as u32 + 1,
+        end_line: decl.end_position().row as u32 + 1,
+        is_static,
+        return_type: with_pointers(&type_words(decl, src), depth),
+        params,
+        token_hash: token_hash(decl, src),
+    })
 }
 
 /// The name a `function_definition` node defines.

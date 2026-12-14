@@ -1,0 +1,254 @@
+//! Running CBMC on a harness and reading what it reports.
+//!
+//! The flags were fixed by the Task 0 spike, whose JSON outputs are kept as
+//! test fixtures (`tests/fixtures/cbmc/`), so the parser is tested against
+//! what CBMC really prints.
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+
+use anyhow::{anyhow, bail, Context, Result};
+use serde_json::Value;
+
+use crate::harness::Bounds;
+use crate::tools::{run_with_timeout, Toolchain};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Status {
+    Success,
+    Failure,
+    /// CBMC decided nothing about the property. Never read as a success.
+    Unknown,
+}
+
+/// The bytes of one harness input in a counterexample, in memory order
+/// (little-endian), named as the harness names it: `shipm_in_<k>`,
+/// `shipm_buf_<k>`, `shipm_init_<global>` or `shipm_rets_<function>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InputValue {
+    pub name: String,
+    pub bytes_hex: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Property {
+    /// CBMC's name for it, such as `shipm_harness.assertion.1` or `f.overflow.3`.
+    pub id: String,
+    /// The assertion's text: `shipm.return` for the harness's own checks.
+    pub description: String,
+    /// The function the property sits in.
+    pub function: String,
+    pub status: Status,
+    /// The inputs of the counterexample, for a failed property.
+    pub inputs: Vec<InputValue>,
+}
+
+impl Property {
+    pub fn failed(&self) -> bool {
+        self.status == Status::Failure
+    }
+
+    /// A loop ran past the unwinding bound.
+    pub fn is_unwinding(&self) -> bool {
+        self.id.contains(".unwind.")
+    }
+
+    /// A bound of the check was reached: loop unwinding, or more calls to
+    /// one outside function than its stand-in can answer.
+    pub fn is_bound(&self) -> bool {
+        self.is_unwinding() || self.description.starts_with("shipm.bound.")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CbmcResult {
+    pub properties: Vec<Property>,
+    /// CBMC was stopped at the time cap; nothing was decided.
+    pub timed_out: bool,
+}
+
+/// The CBMC flags for a check within `bounds`.
+pub fn flags(bounds: &Bounds) -> Vec<String> {
+    let unwind = bounds.unwind.to_string();
+    [
+        "--function", "shipm_harness", "--unwind", &unwind, "--unwinding-assertions",
+        "--unwindset", "memcmp.0:1025", "--bounds-check", "--pointer-check",
+        "--div-by-zero-check", "--signed-overflow-check", "--json-ui", "--trace",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect()
+}
+
+/// Functions without a body once `files` are linked: code outside both
+/// units, CBMC's own internals and the C library functions CBMC models.
+pub fn undefined_functions(tc: &Toolchain, workdir: &Path, files: &[PathBuf]) -> Result<BTreeSet<String>> {
+    goto_cc(tc, workdir, files, "undefined.goto")?;
+    let out = Command::new(&tc.goto_instrument)
+        .args(["--list-undefined-functions", "undefined.goto"])
+        .current_dir(workdir)
+        .output()
+        .context("running goto-instrument")?;
+    if !out.status.success() {
+        bail!("goto-instrument failed: {}", tail(&out.stderr));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with("Reading GOTO program"))
+        .map(str::to_string)
+        .collect())
+}
+
+/// Compiles `files` (paths relative to `workdir`) with goto-cc and runs
+/// CBMC on them, stopping it at `timeout`.
+pub fn run(tc: &Toolchain, workdir: &Path, files: &[PathBuf], bounds: &Bounds, timeout: Duration) -> Result<CbmcResult> {
+    goto_cc(tc, workdir, files, "harness.goto")?;
+    let mut cmd = Command::new(&tc.cbmc);
+    cmd.arg("harness.goto").args(flags(bounds)).current_dir(workdir);
+    let done = run_with_timeout(&mut cmd, timeout)?;
+    if done.timed_out {
+        return Ok(CbmcResult { properties: Vec::new(), timed_out: true });
+    }
+    let text = String::from_utf8_lossy(&done.output.stdout);
+    let properties = parse_json(&text)
+        .with_context(|| format!("cbmc exited with {}: {}", done.output.status, tail(&done.output.stderr)))?;
+    Ok(CbmcResult { properties, timed_out: false })
+}
+
+fn goto_cc(tc: &Toolchain, workdir: &Path, files: &[PathBuf], out_name: &str) -> Result<()> {
+    let out = Command::new(&tc.goto_cc)
+        .args(files)
+        .args(["-o", out_name])
+        .current_dir(workdir)
+        .output()
+        .context("running goto-cc")?;
+    if !out.status.success() {
+        bail!("goto-cc failed: {}", tail(&out.stderr));
+    }
+    Ok(())
+}
+
+/// The last lines of a tool's error output, for error messages.
+fn tail(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    lines[lines.len().saturating_sub(8)..].join("\n")
+}
+
+/// Reads CBMC's `--json-ui` output.
+pub fn parse_json(text: &str) -> Result<Vec<Property>> {
+    let messages: Vec<Value> = serde_json::from_str(text).context("cbmc output is not JSON")?;
+    let Some(results) = messages.iter().find_map(|m| m.get("result")) else {
+        let errors: Vec<&str> = messages
+            .iter()
+            .filter(|m| m.get("messageType").and_then(Value::as_str) == Some("ERROR"))
+            .filter_map(|m| m.get("messageText").and_then(Value::as_str))
+            .collect();
+        if errors.is_empty() {
+            bail!("cbmc reported no results");
+        }
+        bail!("cbmc reported no results: {}", errors.join("; "));
+    };
+    results
+        .as_array()
+        .ok_or_else(|| anyhow!("cbmc's result is not a list"))?
+        .iter()
+        .map(property)
+        .collect()
+}
+
+fn property(p: &Value) -> Result<Property> {
+    let field = |name: &str| {
+        p.get(name).and_then(Value::as_str).map(str::to_string).ok_or_else(|| anyhow!("a property without {name}"))
+    };
+    let status = match field("status")?.as_str() {
+        "SUCCESS" => Status::Success,
+        "FAILURE" => Status::Failure,
+        _ => Status::Unknown,
+    };
+    let function = p
+        .get("sourceLocation")
+        .and_then(|l| l.get("function"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let inputs = match p.get("trace").and_then(Value::as_array) {
+        Some(trace) if status == Status::Failure => trace_inputs(trace),
+        _ => Vec::new(),
+    };
+    Ok(Property { id: field("property")?, description: field("description")?, function, status, inputs })
+}
+
+/// The first value assigned to each harness input. Inputs are declared,
+/// never assigned, so the first assignment is the value CBMC chose; later
+/// ones are the function writing into a buffer.
+fn trace_inputs(trace: &[Value]) -> Vec<InputValue> {
+    let mut seen = BTreeSet::new();
+    let mut inputs = Vec::new();
+    for step in trace {
+        if step.get("stepType").and_then(Value::as_str) != Some("assignment") {
+            continue;
+        }
+        let Some(lhs) = step.get("lhs").and_then(Value::as_str) else { continue };
+        if !is_input_name(lhs) || !seen.insert(lhs.to_string()) {
+            continue;
+        }
+        if let Some(bytes) = step.get("value").and_then(value_bytes) {
+            inputs.push(InputValue { name: lhs.to_string(), bytes_hex: hex::encode(bytes) });
+        }
+    }
+    inputs
+}
+
+fn is_input_name(lhs: &str) -> bool {
+    let numbered = |prefix: &str| {
+        lhs.strip_prefix(prefix).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    };
+    let named = |prefix: &str| {
+        lhs.strip_prefix(prefix)
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+    };
+    numbered("shipm_in_") || numbered("shipm_buf_") || named("shipm_init_") || named("shipm_rets_")
+}
+
+/// The bytes of a trace value, little-endian. Values without a bit
+/// pattern (pointers, structs) give `None`.
+fn value_bytes(v: &Value) -> Option<Vec<u8>> {
+    if let Some(bits) = v.get("binary").and_then(Value::as_str) {
+        return bits_to_bytes(bits);
+    }
+    if v.get("name").and_then(Value::as_str) != Some("array") {
+        return None;
+    }
+    let mut elements: Vec<(u64, &Value)> = v
+        .get("elements")?
+        .as_array()?
+        .iter()
+        .map(|e| Some((e.get("index")?.as_u64()?, e.get("value")?)))
+        .collect::<Option<_>>()?;
+    elements.sort_by_key(|(index, _)| *index);
+    let mut bytes = Vec::new();
+    for (expected, (index, value)) in elements.into_iter().enumerate() {
+        if index != expected as u64 {
+            return None;
+        }
+        bytes.extend(value_bytes(value)?);
+    }
+    Some(bytes)
+}
+
+/// A most-significant-first bit string as little-endian bytes, padded with
+/// zero bits to whole bytes (`_Bool` comes as a single bit).
+fn bits_to_bytes(bits: &str) -> Option<Vec<u8>> {
+    if bits.is_empty() || !bits.bytes().all(|b| b == b'0' || b == b'1') {
+        return None;
+    }
+    let padded = format!("{}{bits}", "0".repeat((8 - bits.len() % 8) % 8));
+    let mut bytes: Vec<u8> =
+        padded.as_bytes().chunks(8).map(|chunk| chunk.iter().fold(0u8, |acc, b| acc << 1 | (b - b'0'))).collect();
+    bytes.reverse();
+    Some(bytes)
+}

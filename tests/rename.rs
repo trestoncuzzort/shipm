@@ -11,6 +11,22 @@ fn unit(src: &str) -> Unit {
 }
 
 #[test]
+fn names_used_covers_only_reachable_bodies() {
+    let u = unit(
+        "int ext(int);\n\
+         static int helper(int a) { return ext(a) + limit; }\n\
+         int f(int b) { return helper(b) + other(); }\n\
+         int g(void) { return rand(); }\n",
+    );
+    let used = u.names_used("f");
+    for name in ["ext", "helper", "other", "a", "b", "limit", "f"] {
+        assert!(used.contains(name), "{name} in {used:?}");
+    }
+    assert!(!used.contains("rand"), "g is not reachable from f");
+    assert!(u.names_used("missing").is_empty());
+}
+
+#[test]
 fn renames_calls_and_definitions() {
     let src = "static int helper(int x);\n\
                static int helper(int x) { return x + 1; }\n\

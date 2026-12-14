@@ -37,9 +37,11 @@ void shipm_read_input(const char *name, void *dst, unsigned long size);
 void shipm_report_value(const char *what, const void *src, unsigned long size);
 void shipm_report_check(const char *id, int ok);
 void shipm_report_assume(const char *what, int ok);
+void shipm_report_bound(const char *id);
 #define SHIPM_INPUT(T, name) T name; shipm_read_input(#name, &(name), sizeof(name))
 #define SHIPM_INPUT_BUF(T, name, n) T name[n]; shipm_read_input(#name, (name), sizeof(name))
 #define SHIPM_ASSUME(c) shipm_report_assume(#c, (c))
+#define SHIPM_BOUND(c, id) do { if (!(c)) shipm_report_bound(id); } while (0)
 #define SHIPM_CHECK(c, id) do { if (shipm_run_old && shipm_run_new) shipm_report_check((id), (c)); } while (0)
 #define SHIPM_VALUE(what, p, n) shipm_report_value((what), (p), (n))
 #define SHIPM_RUN_OLD shipm_run_old
@@ -48,6 +50,9 @@ void shipm_report_assume(const char *what, int ok);
 #define SHIPM_INPUT(T, name) T name
 #define SHIPM_INPUT_BUF(T, name, n) T name[n]
 #define SHIPM_ASSUME(c) __CPROVER_assume(c)
+/* A bound of the check (such as calls per stand-in): reaching it is reported
+ * as its own property, and paths past it are not explored. */
+#define SHIPM_BOUND(c, id) do { __CPROVER_assert((c), id); __CPROVER_assume(c); } while (0)
 #define SHIPM_CHECK(c, id) __CPROVER_assert((c), id)
 #define SHIPM_VALUE(what, p, n) ((void)0)
 #define SHIPM_RUN_OLD 1
@@ -157,6 +162,15 @@ void shipm_report_assume(const char *what, int ok)
     shipm_json_string(what);
     printf("}\n");
   }
+}
+
+/* Past a bound the harness's arrays end: stop before using them. */
+void shipm_report_bound(const char *id)
+{
+  printf("{\"bound\":");
+  shipm_json_string(id);
+  printf("}\n");
+  exit(3);
 }
 
 int main(int argc, char **argv)

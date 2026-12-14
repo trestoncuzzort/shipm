@@ -116,6 +116,20 @@ impl Unit {
         self.variables.clone()
     }
 
+    /// Every identifier written in the definitions of the functions
+    /// reachable from `root`: callees outside the unit among them (and
+    /// locals, which callers filter out by what they look for).
+    pub fn names_used(&self, root: &str) -> BTreeSet<String> {
+        let reach = self.reachable(root);
+        let mut names = BTreeSet::new();
+        for def in self.functions.iter().filter(|f| reach.functions.contains(&f.name)) {
+            for ident in self.idents_in(def.span) {
+                names.insert(self.text[ident.start..ident.end].to_string());
+            }
+        }
+        names
+    }
+
     pub fn reachable(&self, root: &str) -> Reach {
         let by_name: HashMap<&str, Vec<&FnDef>> =
             self.functions.iter().fold(HashMap::new(), |mut map, f| {
