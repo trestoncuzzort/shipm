@@ -19,7 +19,7 @@ use crate::build::{self, BuildInfo, CompileDb};
 use crate::cbmc::{self, Property};
 use crate::cfuncs::functions;
 use crate::changed::changed_functions;
-use crate::ctypes::{global_kind, GlobalKind, Typedefs};
+use crate::ctypes::{global_kind, GlobalKind, Kind, Typedefs};
 use crate::diffparse::parse_unified_zero;
 use crate::git::{Repo, TempWorktree};
 use crate::harness::{self, Bounds, Global, RUNTIME_H};
@@ -351,6 +351,17 @@ impl Run<'_> {
         };
         let replays: Vec<Replay> =
             if outside.is_empty() { vec![&with_stubs] } else { vec![&with_library, &with_stubs] };
+        // A structure argument's pointers hold arbitrary bytes, so a crash
+        // through one says nothing about a real caller.
+        let crash_doubt = f.params.iter().enumerate().find_map(|(k, p)| match types.classify(&p.type_text) {
+            Kind::Record { c_type } if types.holds_pointer(&c_type) => {
+                let label = if p.name.is_empty() { format!("p{k}") } else { p.name.clone() };
+                Some(format!(
+                    "structure {label} holds pointers, which shipm fills with arbitrary bytes, so a crash is not a finding"
+                ))
+            }
+            _ => None,
+        });
         // Small unwind bounds first: most differences show within a loop
         // iteration or two, and a run at the full bound can outgrow the time
         // or memory cap where a small one finishes in seconds.
@@ -361,7 +372,7 @@ impl Run<'_> {
                 return Ok(Outcome::Unknown { reason: "time cap".into() });
             }
             let found = cbmc::run(&self.tc, dir, &files, &Bounds { unwind, ..*bounds }, left)?;
-            Ok(decide(&found, &replays))
+            Ok(decide(&found, &replays, crash_doubt.as_deref()))
         });
         if let Outcome::Unknown { reason } = &mut outcome {
             *reason = self.scrub(reason, dir);

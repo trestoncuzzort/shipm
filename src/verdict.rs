@@ -23,7 +23,12 @@ pub type Replay<'a> = &'a dyn Fn(&Property, Side) -> Result<ReplayRun>;
 /// are tried in order, and the first whose runs show a finding decides it:
 /// the replay with the real C library in place of stand-ins comes first, so
 /// a difference that holds with the real library is not `conditional`.
-pub fn decide(cbmc: &CbmcResult, replays: &[Replay]) -> Outcome {
+///
+/// `crash_doubt`, when given, says why no crash is a finding for this
+/// function (an input holds pointers that point nowhere real): crash
+/// candidates are then not replayed, and if nothing else is found the
+/// outcome is `unknown` for that reason, never `same`.
+pub fn decide(cbmc: &CbmcResult, replays: &[Replay], crash_doubt: Option<&str>) -> Outcome {
     if cbmc.timed_out {
         return Outcome::Unknown { reason: "time cap".into() };
     }
@@ -33,8 +38,13 @@ pub fn decide(cbmc: &CbmcResult, replays: &[Replay]) -> Outcome {
     let mut best: Option<(u8, Outcome)> = None;
     let mut not_reproduced = false;
     let mut replay_error = None;
+    let mut doubted = false;
 
     for p in props.iter().filter(|p| p.failed() && !p.is_bound()) {
+        if crash_doubt.is_some() && !is_check(p) {
+            doubted = true;
+            continue;
+        }
         let (mut found, mut ran, mut error) = (None, false, None);
         for replay in replays {
             match classify(p, *replay) {
@@ -61,6 +71,9 @@ pub fn decide(cbmc: &CbmcResult, replays: &[Replay]) -> Outcome {
 
     if let Some((_, outcome)) = best {
         return outcome;
+    }
+    if let (true, Some(why)) = (doubted, crash_doubt) {
+        return Outcome::Unknown { reason: why.to_string() };
     }
     if not_reproduced {
         return Outcome::Unknown { reason: "not reproduced".into() };

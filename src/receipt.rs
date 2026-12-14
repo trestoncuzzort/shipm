@@ -19,7 +19,7 @@ pub const LIMITS: &[&str] = &[
     "A pointer to a pointer is a cursor that starts at the front of its own buffer; a pointer right after it with the same element type points into that buffer, as its end.",
     "A plain char buffer ends with a zero byte (a C string), unless an end pointer bounds it.",
     "An integer parameter named like a length (n, or a name ending in len, length, size, count, cap, capacity, bytes or sz) is at most buf_len when the function has a buffer.",
-    "A structure or union passed by value holds arbitrary bytes, pointers inside it included; structures behind pointers and returned structures are not supported.",
+    "A structure or union passed by value holds arbitrary bytes; a pointer inside it points nowhere real, so when there is one a crash is unknown, not a finding. Structures behind pointers and returned structures are not supported.",
     "A function whose return or parameter types change (qualifiers aside), or that uses a type or a global variable defined differently in each version, is unknown: the old copy cannot be called the way the new one is.",
     "Global variables are compared as bytes; a global in only one version keeps its initial value and is not compared.",
     "Global variables defined in no version and not comparable (pointers, structures) are shared by both copies.",

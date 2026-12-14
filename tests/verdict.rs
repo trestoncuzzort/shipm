@@ -44,7 +44,7 @@ fn decide_with(cbmc: &CbmcResult, answer: impl Fn(&str, Side) -> Result<ReplayRu
         calls.borrow_mut().push((p.id.clone(), side));
         answer(&p.id, side)
     };
-    let outcome = decide(cbmc, &[&replay]);
+    let outcome = decide(cbmc, &[&replay], None);
     (outcome, calls.into_inner())
 }
 
@@ -57,7 +57,7 @@ fn decide_with_two(
 ) -> Outcome {
     let first = |p: &Property, side: Side| library(&p.id, side);
     let second = |p: &Property, side: Side| stand_ins(&p.id, side);
-    decide(cbmc, &[&first, &second])
+    decide(cbmc, &[&first, &second], None)
 }
 
 fn no_replay(_: &str, _: Side) -> Result<ReplayRun> {
@@ -208,6 +208,32 @@ fn a_fix_needs_the_new_copy_to_finish() {
     let cbmc = result(vec![prop("f__shipm_old.overflow.1", "arithmetic overflow", "f__shipm_old", Status::Failure)]);
     let (outcome, _) = decide_with(&cbmc, |_, side| Ok(if side == Side::Old { crashed(OVERFLOW) } else { hung() }));
     assert_eq!(outcome, Outcome::Unknown { reason: "not reproduced".into() });
+}
+
+const DOUBT: &str = "structure s holds pointers, which shipm fills with arbitrary bytes, so a crash is not a finding";
+
+#[test]
+fn a_crash_is_not_a_finding_when_an_input_holds_arbitrary_pointers() {
+    let deref = || prop("f.pointer_dereference.1", "dereference failure: pointer invalid", "f", Status::Failure);
+    let cbmc = result(vec![deref()]);
+    let never = |_: &Property, _: Side| -> Result<ReplayRun> { panic!("a crash candidate is not replayed") };
+    assert_eq!(decide(&cbmc, &[&never], Some(DOUBT)), Outcome::Unknown { reason: DOUBT.into() });
+
+    // A difference both copies show on a clean run still counts.
+    let failed = check(1, "shipm.return", Status::Failure);
+    let inputs = failed.inputs.clone();
+    let cbmc = result(vec![failed, deref()]);
+    let clean_return = |_: &Property, _: Side| -> Result<ReplayRun> { Ok(clean(&["shipm.return"])) };
+    assert_eq!(
+        decide(&cbmc, &[&clean_return], Some(DOUBT)),
+        Outcome::Changed {
+            checks: vec!["shipm.return".into()],
+            inputs,
+            old_return_hex: Some("0f000000".into()),
+            new_return_hex: Some("10000000".into()),
+            old_crashes: false,
+        }
+    );
 }
 
 #[test]
@@ -430,7 +456,7 @@ mod linux {
         let files = common::spike_files();
         let found = cbmc::run(&tc, dir.path(), &files, &Bounds::default(), Duration::from_secs(300)).unwrap();
         let bin = replay::build(&tc, dir.path(), &files, Duration::from_secs(120)).unwrap();
-        decide(&found, &[&|p, side| replay::run(&tc, &bin, &p.inputs, side, Duration::from_secs(60))])
+        decide(&found, &[&|p, side| replay::run(&tc, &bin, &p.inputs, side, Duration::from_secs(60))], None)
     }
 
     #[test]

@@ -134,6 +134,35 @@ fn gen(src: &str, globals: &[Global]) -> Result<String, Unsupported> {
 }
 
 #[test]
+fn records_that_hold_pointers() {
+    let t = Typedefs::from_unit(
+        "typedef unsigned int u32;\n\
+         struct point { int x; int y; };\n\
+         struct view { const char *p; u32 n; };\n\
+         typedef struct { struct view name; int id; } entry;\n\
+         typedef struct { u32 size; struct point corners[4]; } shape;\n\
+         typedef char *str_t;\n\
+         struct holder { str_t s; };\n\
+         struct callback { void (*fn)(int); };\n\
+         union either { long n; struct view v; };\n\
+         typedef unsigned char mac_t[6];\n\
+         struct nic { mac_t addr; };\n\
+         struct outer { struct { int a; char *b; } inner; };\n",
+    )
+    .unwrap();
+    assert!(!t.holds_pointer("struct point"));
+    assert!(t.holds_pointer("struct view"));
+    assert!(t.holds_pointer("entry"), "through a member structure");
+    assert!(!t.holds_pointer("shape"), "an array of plain structures");
+    assert!(t.holds_pointer("struct holder"), "through a pointer typedef");
+    assert!(t.holds_pointer("struct callback"), "a function pointer");
+    assert!(t.holds_pointer("union either"));
+    assert!(!t.holds_pointer("struct nic"), "an array typedef of bytes");
+    assert!(t.holds_pointer("struct outer"), "a structure defined inside another");
+    assert!(t.holds_pointer("struct nowhere"), "not defined in the unit: assume it does");
+}
+
+#[test]
 fn a_changed_parameter_list_is_a_signature_change() {
     // The old copy would be called with the new list: a new parameter, or a
     // wider one, means nothing to it.

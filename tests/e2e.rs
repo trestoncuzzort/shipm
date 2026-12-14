@@ -154,6 +154,13 @@ fn line_macro() {
 }
 
 #[test]
+fn struct_holds_pointer() {
+    // The new copy reads through s.p, which holds arbitrary bytes: its crash
+    // says nothing about a real caller's pointer.
+    run_case("struct_holds_pointer");
+}
+
+#[test]
 fn param_added() {
     // The old copy cannot be called with the new parameter list.
     run_case("param_added");
