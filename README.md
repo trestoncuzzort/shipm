@@ -2,11 +2,11 @@
 
 **Shows what a pull request changes in a C program's behaviour.** For every function a pull request changes, shipm calls the old and the new version with the same inputs and compares what they do. A bounded model checker then either proves that the two versions agree within stated bounds, or finds an input where they differ. Each difference is replayed on real compiled code under sanitizers before it is reported.
 
-> **Status: under construction, built in the open.** Milestone 1 is the `shipm check` command for C. It runs end to end today; the evaluation on real merged fixes comes next. The table under [How it works](#how-it-works) lists what works. Nothing in this README claims more than that.
+> **Status: milestone 1 of 9, built in the open.** Milestone 1 is the `shipm check` command for C. It runs end to end, and on real merged fixes it finds two of three (see [Evaluation](#evaluation-on-real-merged-fixes)). The GitHub Action is next. The table under [How it works](#how-it-works) lists what works. Nothing in this README claims more than that.
 
 ## Why
 
-Maintainers get more pull requests than they can read closely, and more of them are now written by machines. Tools that help with triage detect AI use, check policy, or give a risk score. None of them answers the question a reviewer actually has: *what does this change do to the program?* Tests do not answer it either, because they only cover the cases someone thought of.
+Maintainers get more pull requests than they can read closely, and more of them are now written by machines: about a quarter of new pull requests are estimated to be AI slop ([Linux Foundation, via Help Net Security](https://helpnetsecurity.com/2026/10/26/linux-foundation-open-source-ai-slop)). Tools that help with triage detect AI use, check policy, or give a risk score. None of them answers the question a reviewer actually has: *what does this change do to the program?* Tests do not answer it either, because they only cover the cases someone thought of. Research systems compare old and new versions of a program, but none is a tool a C maintainer can install. The one pull-request action found that runs a model checker on C ([AProver](https://github.com/agentic-prover/aprover)) checks only the new version, and it needs an API key, so it cannot run on pull requests from forks. [docs/design.md](docs/design.md) has the full design, with the evidence for each gap.
 
 shipm answers a narrower question that can be checked: **for which inputs does the new version of a function behave differently from the old one?** The answer is a proof (within bounds), a concrete input, or an honest "unknown".
 
@@ -34,18 +34,52 @@ Each changed function gets one outcome:
 | `both_misbehave` | Both versions fail the same kind of check on the same input. This is a finding about the old code too. |
 | `unknown` | With a reason: an unsupported type, a time cap, missing build information, or a difference that did not replay. |
 
-## Try it
+## Install
 
-On Ubuntu 24.04 or WSL (`tools/install-linux-deps.sh` installs CBMC 6.11.0, gcc and bubblewrap):
+On Ubuntu 24.04 (or WSL):
 
 ```sh
-cargo build --release
-./target/release/shipm check main..my-branch --compile-commands build/compile_commands.json
+bash tools/install-linux-deps.sh   # CBMC 6.11.0 (SHA-256 checked), gcc, bubblewrap
+cargo install --path .
+```
+
+## Use
+
+```sh
+shipm check main..my-branch --compile-commands build/compile_commands.json
 ```
 
 Projects without a `compile_commands.json` can pass flags instead, as in `--cflags "-std=c11 -Iinclude"`. shipm writes `out/report.md`, `out/receipt.json` and each generated harness under `out/harness/`. It exits with 0 when the check finished, whatever the outcomes, and with 2 on a missing tool or a bad input. With `--fail-on-change`, it exits with 3 when a function changed or newly crashes.
 
-These lines are real reports on the end-to-end fixtures in `tests/e2e/cases`. CI runs each of them on every push:
+This is the whole `report.md` for the `off_by_one` fixture, where `i >= 8` became `i > 8`:
+
+```markdown
+**shipm** `3ba8e63304e3..c080b4f65361`: 1 changed.
+
+### Changed
+
+- `clamp_index` in `src/case.c`: the return value differs for `i = 8`: the old version returns `7`, the new one `8`.
+
+Bounds: loops unwound up to 17 times, 8 elements behind each pointer parameter, 8 answers per outside function per version. "Same" holds within these bounds; "bounded" marks a function where one was reached, so paths past it were not explored.
+
+<details><summary>Inputs</summary>
+
+`clamp_index` in `src/case.c`:
+
+- i = `8`
+
+</details>
+
+<details><summary>What "same" does not cover</summary>
+
+- Changes outside every function (macros, global variables, types) are not traced to the functions that use them.
+- (15 more lines: every limit of the check, listed in full in each report and receipt.)
+
+shipm 0.1.0, CBMC 6.11.0, gcc (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0.
+</details>
+```
+
+These lines are real reports on the other end-to-end fixtures in `tests/e2e/cases`. CI runs each of them on every push:
 
 ```
 - `clamp_index` in `src/case.c`: the return value differs for `i = 8`: the old version returns `7`, the new one `8`.
@@ -60,6 +94,18 @@ These lines are real reports on the end-to-end fixtures in `tests/e2e/cases`. CI
 
 The first line is an off-by-one (`i >= 8` became `i > 8`). The second is an overflow fix. The third is a bounds check the change removed. The fourth and fifth are shaped like two real fixes this project evaluates on: a UTF-8 decoder that stopped accepting the lead byte `0xFF` (from libuv), and a printer that stopped failing on an empty byte string (from msgpack-c). The fifth calls the real `snprintf` in its replay. The sixth and seventh hold only if the outside function can really give the answer the stand-in gave. The receipt holds the same facts for machines: the commits, the tool versions, the bounds, the limits, each counterexample's input bytes and a SHA-256 of each harness. Two runs on the same commits give the same bytes.
 
+## Evaluation on real merged fixes
+
+A merged bug fix changes what its function does for some input, so on the fix's function the right answer is `changed`. [Eval run 49196440063](https://github.com/trestoncuzzort/shipm/actions/runs/49196440063) ran `shipm eval` on three merged fixes, each checked on the project's own code and build flags:
+
+| Fix | shipm | Input found | Seconds |
+|---|---|---|---|
+| [libuv #5414](https://github.com/libuv/libuv/pull/5414): reject truncated UTF-8 | `changed` | lead byte `0xF7` with two bytes left: old `32061`, new `-1` | 2 |
+| [msgpack-c #1209](https://github.com/msgpack/msgpack-c/pull/1209): print an empty BIN object | `changed` | type BIN, size 0: old `0`, new `2` (replayed with glibc's `snprintf`) | 93 |
+| [json-c #992](https://github.com/json-c/json-c/pull/992): compare numbers in JSON Patch tests | `unknown` | pointers to structures are not supported yet | 0 |
+
+These three fixes are pull requests by this repository's author, and shipm gained features after reading them, so this is a development set, not a detection rate. A held-out set is next. [evals/README.md](evals/README.md) has the details and the case format.
+
 ## How it works
 
 | Step | What happens | Status |
@@ -73,7 +119,7 @@ The first line is an off-by-one (`i >= 8` became `i > 8`). The second is an over
 | 7. Replay | Each counterexample is compiled with gcc `-fsanitize=address,undefined` and run inside bubblewrap. The linker drops the functions the harness never reaches, so the rest of a real file may call code from other files. gcc also preprocesses both revisions, in the same sandbox: clang cannot compile gcc-preprocessed glibc headers, and CBMC cannot read clang-preprocessed ones. The sandbox has no network. It holds only the system's program folders, read-only, and one work folder, so home folders and keys are not there to read. CBMC runs in the same sandbox, with its memory capped. | done |
 | 8. Verdict | Failed harness checks are replayed with both copies. Failed safety checks are replayed with each copy alone, which tells whether the change adds a crash, fixes one, or leaves one in place. A difference that does not replay is never reported as `changed`. Each finding is replayed first against the real C library with no stand-ins, when the code links without them, so a difference that holds with the real `snprintf` is `changed`, not `conditional`. | done |
 | 9. Report and receipt | `shipm check BASE..HEAD` runs steps 1 to 8 for each changed function. It writes a short Markdown report and a JSON receipt with sorted keys and no times or machine paths, so it is byte-identical across runs on the same commits. Thirteen fixture repositories, one or more per outcome, run end to end in CI. | done |
-| 10. Evaluation | Real merged C fixes from open-source projects, each with a known failing input. | next |
+| 10. Evaluation | `shipm eval` runs the check on real merged C fixes, each with a known changed input, and CI runs it on demand and weekly. See [Evaluation](#evaluation-on-real-merged-fixes). | done |
 
 ### A generated harness
 
@@ -130,14 +176,19 @@ These limits are stated here so that they are never hidden in a result. A functi
 - Not yet supported: pointers to structures, returned structures, function pointers, `long double`, functions that return a pointer, and concurrency.
 - Every `same` holds within its bounds: loops unwound 17 times, 8 elements per buffer, and 8 calls per outside function.
 
-## Roadmap
+## Status and roadmap
 
-1. **Command line for C** (in progress): `shipm check BASE..HEAD` on a local repository with `compile_commands.json`, evaluated on real merged fixes.
-2. **GitHub Action for fork pull requests:** a digest-pinned container with no network after the build. It comes with a public suite of attacks that runs in shipm's own CI: prompt-injection text and hostile build scripts.
+shipm is at milestone 1 of 9. The GitHub Action is next.
+
+1. **Command line for C** (this one): `shipm check BASE..HEAD` on a local repository with `compile_commands.json`, evaluated on real merged fixes.
+2. **GitHub Action for fork pull requests:** a digest-pinned container with no network after the build. It comes with a public suite of attacks that runs in shipm's own CI: prompt-injection text and hostile build scripts. Then an equivalence set, to measure false alarms on commits that claim to change nothing.
 3. **A small local model on the CI machine** that drafts preconditions and stand-ins where the deterministic path cannot. Every draft is checked, and every assumption it adds is printed in the report. The model never decides a verdict.
 4. **shipm-bench:** coding agents fix real bugs, and shipm grades each fix by comparing it with the merged human fix.
 5. **Embedded C:** Zephyr (`native_sim`), Betaflight and INAV.
 6. **Rust with Kani** (old against new for `unsafe` code), and an MCP server, so a coding agent can check its own patch before it opens a pull request.
+7. **C++ (the subset CBMC handles), PX4 and ArduPilot**, through their SITL builds.
+8. **QLoRA:** tune the small model on replay-checked preconditions, and publish the result either way.
+9. **Real users:** receipts on the author's own outgoing pull requests, then offers to maintainers.
 
 ## Building and testing
 

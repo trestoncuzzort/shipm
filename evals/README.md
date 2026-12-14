@@ -5,7 +5,20 @@ Each case is a C bug fix that an open-source project reviewed and merged. The fi
 ## Results
 
 <!-- results -->
-Not run on CI yet.
+From [eval run 49196440063](https://github.com/trestoncuzzort/shipm/actions/runs/49196440063) on GitHub's `ubuntu-24.04` runner, at commit `b323709`:
+
+**2 of 3 merged fixes found as expected.**
+
+| Case | Function | Expected | shipm | Seconds |
+|---|---|---|---|---|
+| [json-c](https://github.com/json-c/json-c/pull/992) | `json_patch_apply_test` | changed | unknown: unsupported type: parameter res: struct json_object ** (no) | 0 |
+| [libuv](https://github.com/libuv/libuv/pull/5414) | `uv__utf8_decode1_slow` | changed | changed (yes) | 2 |
+| [msgpack-c](https://github.com/msgpack/msgpack-c/pull/1209) | `msgpack_object_print_buffer` | changed | changed (yes) | 93 |
+
+The inputs shipm found, from the reports of that run:
+
+- **libuv:** the lead byte `a = 247` (`0xF7`, which announces a four-byte sequence) with only two bytes left (`pe = buffer start + 2`). The old decoder returns `32061`; the fixed one rejects the sequence with `-1` (`4294967295` as `unsigned`).
+- **msgpack-c:** an object of type 8 (`MSGPACK_OBJECT_BIN`) with size 0, printed into an 8-byte buffer. The old version returns `0` (failure); the fixed one prints `""` and returns `2`. The replay ran against glibc's real `snprintf`, not a stand-in.
 <!-- /results -->
 
 `results.json` in this folder is the record of that run: for each case, the outcome, the reason when there is one, whether it matched, and the seconds `shipm check` took (the clone and the build are not counted).

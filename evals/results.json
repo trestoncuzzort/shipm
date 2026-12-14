@@ -1,0 +1,35 @@
+[
+  {
+    "case": "json-c",
+    "expect": "changed",
+    "file": "json_patch.c",
+    "function": "json_patch_apply_test",
+    "matched": false,
+    "outcome": "unknown",
+    "pull_request": "https://github.com/json-c/json-c/pull/992",
+    "reason": "unsupported type: parameter res: struct json_object **",
+    "seconds": 0
+  },
+  {
+    "case": "libuv",
+    "expect": "changed",
+    "file": "src/idna.c",
+    "function": "uv__utf8_decode1_slow",
+    "matched": true,
+    "outcome": "changed",
+    "pull_request": "https://github.com/libuv/libuv/pull/5414",
+    "reason": null,
+    "seconds": 2
+  },
+  {
+    "case": "msgpack-c",
+    "expect": "changed",
+    "file": "src/objectc.c",
+    "function": "msgpack_object_print_buffer",
+    "matched": true,
+    "outcome": "changed",
+    "pull_request": "https://github.com/msgpack/msgpack-c/pull/1209",
+    "reason": null,
+    "seconds": 93
+  }
+]
