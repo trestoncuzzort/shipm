@@ -175,6 +175,19 @@ impl Typedefs {
         }
     }
 
+    /// The built-in number type that type text written with a typedef name
+    /// stands for (`u32` gives `unsigned int`, an enum gives `enum`). `None`
+    /// when the text names a built-in type itself, or names no integer or
+    /// floating-point type.
+    pub fn base_type(&self, type_text: &str) -> Option<String> {
+        let (words, stars) = split_type(type_text.trim())?;
+        if stars != 0 {
+            return None;
+        }
+        let (base, added, under) = self.resolve(&words, 0)?;
+        (added == 0 && matches!(base, Base::Int | Base::Float) && under != words).then(|| under.join(" "))
+    }
+
     /// Follows typedef names down to a base type. Gives its kind, the
     /// pointer levels the typedefs added, and the words right under the
     /// pointer a typedef added (the element type of `typedef u8 *bytes`).

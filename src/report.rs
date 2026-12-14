@@ -299,7 +299,7 @@ fn value_of(f: &FunctionReceipt, input: &InputValue) -> String {
         .strip_prefix("shipm_in_")
         .and_then(|k| k.parse::<usize>().ok())
         .and_then(|k| f.parameters.get(k))
-        .map(|p| p.c_type.as_str());
+        .map(|p| read_as(&p.c_type, &p.base_type));
     match c_type {
         Some(t) => format!("`{}`", decode(&input.bytes_hex, t)),
         None => format!("bytes `{}`", input.bytes_hex),
@@ -307,7 +307,17 @@ fn value_of(f: &FunctionReceipt, input: &InputValue) -> String {
 }
 
 fn ret(f: &FunctionReceipt, hex: &str) -> String {
-    format!("`{}`", decode(hex, &f.return_type))
+    format!("`{}`", decode(hex, read_as(&f.return_type, &f.return_base_type)))
+}
+
+/// The type a value's bytes are read as: what a typedef name stands for,
+/// when the receipt says.
+fn read_as<'a>(c_type: &'a str, base_type: &'a str) -> &'a str {
+    if base_type.is_empty() {
+        c_type
+    } else {
+        base_type
+    }
 }
 
 /// A value from its bytes (little-endian, as the harness stored it), read

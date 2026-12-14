@@ -50,7 +50,8 @@ fn function(name: &str, outcome: Outcome) -> FunctionReceipt {
         path: "src/a.c".into(),
         name: name.into(),
         return_type: "int".into(),
-        parameters: vec![Parameter { name: "i".into(), c_type: "int".into() }],
+        return_base_type: String::new(),
+        parameters: vec![Parameter { name: "i".into(), c_type: "int".into(), base_type: String::new() }],
         outcome,
         harness_sha256: None,
         stand_ins: vec![],
@@ -146,6 +147,26 @@ fn text_from_tools_cannot_change_the_markdown() {
     assert!(!text.contains("\n- injected") && !text.contains("\n### heading"), "{text}");
     let crash = text.lines().find(|l| l.contains("`crashy`")).unwrap();
     assert!(crash.contains("fails ``UndefinedBehaviorSanitizer: load of `v` for @team <b> (new.c:3)``"), "{crash}");
+}
+
+#[test]
+fn typedef_values_read_as_the_type_they_stand_for() {
+    // u32 is a project's name for unsigned int: 0xffffffff is 4294967295,
+    // never -1, in the arguments, the return values and the inputs.
+    let input = InputValue { name: "shipm_in_0".into(), bytes_hex: "ffffffff".into() };
+    let mut f = function("wrap", changed(&["shipm.return"], vec![input], Some("00000000"), Some("feffffff")));
+    f.return_type = "u32".into();
+    f.return_base_type = "unsigned int".into();
+    f.parameters = vec![Parameter { name: "x".into(), c_type: "u32".into(), base_type: "unsigned int".into() }];
+    let text = markdown(&receipt(vec![f]));
+    assert!(
+        text.contains(
+            "- `wrap` in `src/a.c`: the return value differs for `x = 4294967295`: the old version returns `0`, \
+             the new one `4294967294`."
+        ),
+        "{text}"
+    );
+    assert!(text.contains("- x = `4294967295`"), "{text}");
 }
 
 #[test]

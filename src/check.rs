@@ -147,11 +147,17 @@ pub fn check(opts: &Options, progress: &mut dyn FnMut(&str)) -> Result<Checked> 
                 path: cf.path.clone(),
                 name: cf.name.clone(),
                 return_type: signature.map(|f| f.return_type.clone()).unwrap_or_default(),
+                return_base_type: compared.return_base_type,
                 parameters: signature
                     .map(|f| {
                         f.params
                             .iter()
-                            .map(|p| Parameter { name: p.name.clone(), c_type: p.type_text.clone() })
+                            .enumerate()
+                            .map(|(k, p)| Parameter {
+                                name: p.name.clone(),
+                                c_type: p.type_text.clone(),
+                                base_type: compared.base_types.get(k).cloned().unwrap_or_default(),
+                            })
                             .collect()
                     })
                     .unwrap_or_default(),
@@ -190,11 +196,22 @@ struct Compared {
     harness: Option<String>,
     stand_ins: Vec<String>,
     library_models: Vec<String>,
+    /// What the return type and each parameter's type stand for, when the
+    /// unit names them through a typedef (see `Parameter::base_type`).
+    return_base_type: String,
+    base_types: Vec<String>,
 }
 
 impl Compared {
     fn outcome(outcome: Outcome) -> Compared {
-        Compared { outcome, harness: None, stand_ins: Vec::new(), library_models: Vec::new() }
+        Compared {
+            outcome,
+            harness: None,
+            stand_ins: Vec::new(),
+            library_models: Vec::new(),
+            return_base_type: String::new(),
+            base_types: Vec::new(),
+        }
     }
 
     fn unknown(reason: impl Into<String>) -> Compared {
@@ -389,6 +406,8 @@ impl Run<'_> {
             harness: Some(format!("{harness_text}{stand_in_text}")),
             stand_ins: outside,
             library_models,
+            return_base_type: types.base_type(&f.return_type).unwrap_or_default(),
+            base_types: f.params.iter().map(|p| types.base_type(&p.type_text).unwrap_or_default()).collect(),
         })
     }
 

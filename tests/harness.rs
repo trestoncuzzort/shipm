@@ -106,6 +106,28 @@ fn typedefs_resolve_through_chains() {
 }
 
 #[test]
+fn typedef_names_give_the_number_type_they_stand_for() {
+    // The report reads a value's bytes by this type: u32 is unsigned.
+    let types = Typedefs::from_unit(
+        "typedef unsigned int __u32;\n\
+         typedef __u32 u32;\n\
+         typedef long ssz;\n\
+         typedef double real;\n\
+         typedef u32 *words;\n\
+         typedef enum { RED } color_t;\n",
+    )
+    .unwrap();
+    assert_eq!(types.base_type("u32").as_deref(), Some("unsigned int"));
+    assert_eq!(types.base_type("const u32").as_deref(), Some("unsigned int"));
+    assert_eq!(types.base_type("ssz").as_deref(), Some("long"));
+    assert_eq!(types.base_type("real").as_deref(), Some("double"));
+    assert_eq!(types.base_type("color_t").as_deref(), Some("enum"));
+    assert_eq!(types.base_type("unsigned int"), None, "a built-in type stands for itself");
+    assert_eq!(types.base_type("words"), None, "a pointer is no number");
+    assert_eq!(types.base_type("u32 *"), None);
+}
+
+#[test]
 fn global_kinds() {
     let t = Typedefs::default();
     assert_eq!(global_kind("static int counter;", &t), GlobalKind::Tracked);

@@ -352,3 +352,17 @@ fn bad_range_exits_2() {
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
 }
+
+#[test]
+fn typedef_values_read_as_their_type() {
+    // u32 stands for unsigned int: the step below 0 is 4294967295, not -1.
+    let dir = fixture_repo("typedef_unsigned");
+    let out = shipm_check(dir.path(), &["--cflags", "-std=c11"]);
+    assert_eq!(only_outcome(dir.path(), &out)["outcome"], "changed");
+    let r = receipt(dir.path());
+    let f = &r["functions"][0];
+    assert_eq!(f["return_base_type"], "unsigned int", "{r:#}");
+    assert_eq!(f["parameters"][0]["base_type"], "unsigned int", "{r:#}");
+    let report = fs::read_to_string(dir.path().join("out/report.md")).unwrap();
+    assert!(report.contains("for `x = 0`: the old version returns `0`, the new one `4294967295`."), "{report}");
+}

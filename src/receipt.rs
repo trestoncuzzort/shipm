@@ -75,6 +75,12 @@ pub struct FunctionRef {
 pub struct Parameter {
     pub name: String,
     pub c_type: String,
+    /// The built-in number type `c_type` stands for when it is a typedef
+    /// name (`u32` gives `unsigned int`), read from the preprocessed unit;
+    /// empty when `c_type` names one itself or is no number. The report reads
+    /// a value's bytes by it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub base_type: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -83,6 +89,9 @@ pub struct FunctionReceipt {
     pub name: String,
     /// The signature as the head revision writes it.
     pub return_type: String,
+    /// What `return_type` stands for, as [`Parameter::base_type`] is.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub return_base_type: String,
     pub parameters: Vec<Parameter>,
     pub outcome: Outcome,
     /// SHA-256 of the generated harness and stand-ins, when one was made.
