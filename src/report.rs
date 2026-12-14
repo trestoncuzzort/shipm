@@ -188,9 +188,14 @@ fn entry(f: &FunctionReceipt) -> String {
             }
             _ => format!("{who}: {}{} with the stand-ins' answers.", differ(checks), on(inputs)),
         },
-        Outcome::BothMisbehave { inputs, sanitizer } => {
-            format!("{who}: both versions fail {}{}.", code(sanitizer), on(inputs))
-        }
+        // The harness may have passed an input no real caller does (an
+        // index it leaves free): say the change keeps it, not that both are
+        // wrong.
+        Outcome::BothMisbehave { inputs, sanitizer } => format!(
+            "{who}: both versions fail {}{}; not a difference, and it matters only if a caller can pass this input.",
+            code(sanitizer),
+            on(inputs)
+        ),
         Outcome::Unknown { reason } => format!("{who}: {}.", plain(reason)),
         Outcome::Same { bounded, reason } => {
             let mut notes = Vec::new();

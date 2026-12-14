@@ -189,3 +189,20 @@ fn harness_files_never_collide() {
     assert_eq!(a.harness_file(), "src/a_b.c--f.c");
     assert_eq!(b.harness_file(), "src_a/b.c--f.c");
 }
+
+#[test]
+fn both_misbehave_reads_as_kept_not_as_wrong() {
+    // The harness leaves an index free that real callers may never pass:
+    // the line must say the change keeps the crash, not that both are wrong.
+    let input = InputValue { name: "shipm_in_0".into(), bytes_hex: "09000000".into() };
+    let sanitizer = "UndefinedBehaviorSanitizer: index 9 out of bounds for type 'int [8]' (new.c:4)";
+    let outcome = Outcome::BothMisbehave { inputs: vec![input], sanitizer: sanitizer.into() };
+    let text = markdown(&receipt(vec![function("at", outcome)]));
+    assert!(
+        text.contains(&format!(
+            "- `at` in `src/a.c`: both versions fail `{sanitizer}` for `i = 9`; not a difference, and it matters \
+             only if a caller can pass this input."
+        )),
+        "{text}"
+    );
+}

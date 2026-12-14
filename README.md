@@ -31,7 +31,7 @@ Each changed function gets one outcome:
 | `changed` | An input where the versions differ, replayed for real, with both outputs. `old_crashes: true` marks a fix: the old version fails a sanitizer check on that input and the new one does not. |
 | `conditional` | A difference that replays only with the stand-ins' answers for code outside the file. It is real if that code can return those answers. |
 | `new_crash` | An input where the new version fails a memory-safety or undefined-behaviour check and the old version does not. |
-| `both_misbehave` | Both versions fail the same kind of check on the same input. This is a finding about the old code too. |
+| `both_misbehave` | Both versions fail the same kind of check on the same input. The change keeps that behaviour, so it is not a difference. It matters only if a real caller can pass that input, because the harness leaves inputs such as indexes free. |
 | `unknown` | With a reason: an unsupported type, a time cap, missing build information, or a difference that did not replay. |
 
 ## Install
