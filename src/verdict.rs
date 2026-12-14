@@ -134,6 +134,11 @@ fn classify(p: &Property, replay: Replay) -> Result<Option<Outcome>> {
     }
     let old = replay(p, Side::Old)?;
     let new = replay(p, Side::New)?;
+    // Each copy either finished or a sanitizer stopped it: a copy that hung
+    // or stopped short says nothing about what it would have done.
+    if !settled(&old) || !settled(&new) {
+        return Ok(None);
+    }
     // A crash on a stand-in's answer holds only if the outside code can
     // give that answer.
     let needs_stand_in = |run: &ReplayRun| run.stub_used && crash(run).is_some();
@@ -163,6 +168,11 @@ fn is_check(p: &Property) -> bool {
 /// The replay ran to its end on exactly the inputs given.
 fn clean(run: &ReplayRun) -> bool {
     run.finished && run.sanitizer_error.is_none() && run.problems.is_empty()
+}
+
+/// The run finished, or a sanitizer stopped it, on exactly the inputs given.
+fn settled(run: &ReplayRun) -> bool {
+    clean(run) || crash(run).is_some()
 }
 
 /// The sanitizer report of a run that a sanitizer stopped, on exactly the

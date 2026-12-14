@@ -180,6 +180,36 @@ fn crash_only_in_the_old_copy_is_a_change_that_fixes_it() {
     );
 }
 
+/// A replay stopped at its time cap: it never finished, and no sanitizer
+/// stopped it.
+fn hung() -> ReplayRun {
+    ReplayRun { timed_out: true, ..ReplayRun::default() }
+}
+
+#[test]
+fn a_new_crash_needs_the_old_copy_to_finish() {
+    let cbmc = result(vec![prop("f.overflow.3", "arithmetic overflow", "f", Status::Failure)]);
+    let not_reproduced = Outcome::Unknown { reason: "not reproduced".into() };
+    let (outcome, _) = decide_with(&cbmc, |_, side| Ok(if side == Side::New { crashed(OVERFLOW) } else { hung() }));
+    assert_eq!(outcome, not_reproduced);
+    // An old copy that stopped short (abort, exit) did not finish either.
+    let (outcome, _) =
+        decide_with(&cbmc, |_, side| Ok(if side == Side::New { crashed(OVERFLOW) } else { ReplayRun::default() }));
+    assert_eq!(outcome, not_reproduced);
+    // The same holds when the crash needs a stand-in's answer.
+    let (outcome, _) = decide_with(&cbmc, |_, side| {
+        Ok(if side == Side::New { ReplayRun { stub_used: true, ..crashed(OVERFLOW) } } else { hung() })
+    });
+    assert_eq!(outcome, not_reproduced);
+}
+
+#[test]
+fn a_fix_needs_the_new_copy_to_finish() {
+    let cbmc = result(vec![prop("f__shipm_old.overflow.1", "arithmetic overflow", "f__shipm_old", Status::Failure)]);
+    let (outcome, _) = decide_with(&cbmc, |_, side| Ok(if side == Side::Old { crashed(OVERFLOW) } else { hung() }));
+    assert_eq!(outcome, Outcome::Unknown { reason: "not reproduced".into() });
+}
+
 #[test]
 fn crash_that_does_not_replay_is_dropped() {
     let cbmc = result(vec![prop("f.overflow.3", "arithmetic overflow", "f", Status::Failure)]);
