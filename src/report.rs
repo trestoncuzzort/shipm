@@ -4,7 +4,7 @@
 
 use std::fmt::Write as _;
 
-use crate::ctypes::{classify, Kind};
+use crate::ctypes::{classify, is_unsigned, Kind};
 use crate::model::{InputValue, Outcome};
 use crate::receipt::{FunctionReceipt, Receipt};
 
@@ -117,9 +117,14 @@ fn entry(f: &FunctionReceipt) -> String {
             line.push('.');
             line
         }
-        Outcome::Conditional { checks, inputs } => {
-            format!("{who}: {}{} with the stand-ins' answers.", differ(checks), on(inputs))
-        }
+        // A conditional crash carries the sanitizer's report where checks
+        // carry names that start with "shipm.".
+        Outcome::Conditional { checks, inputs } => match checks.as_slice() {
+            [sanitizer] if !sanitizer.starts_with("shipm.") => {
+                format!("{who}: crashes{} with the stand-ins' answers: `{sanitizer}`.", on(inputs))
+            }
+            _ => format!("{who}: {}{} with the stand-ins' answers.", differ(checks), on(inputs)),
+        },
         Outcome::BothMisbehave { inputs, sanitizer } => {
             format!("{who}: both versions fail `{sanitizer}`{}.", on(inputs))
         }
@@ -148,6 +153,8 @@ fn differ(checks: &[String]) -> String {
                 "the calls to outside code".to_string()
             } else if let Some(p) = c.strip_prefix("shipm.param.") {
                 format!("the buffer behind {p}")
+            } else if let Some(p) = c.strip_prefix("shipm.cursor.") {
+                format!("where {p} stops")
             } else if let Some(g) = c.strip_prefix("shipm.global.") {
                 format!("the global {g}")
             } else {
@@ -188,7 +195,7 @@ fn inputs(o: &Outcome) -> &[InputValue] {
 fn arguments(f: &FunctionReceipt, inputs: &[InputValue]) -> String {
     inputs
         .iter()
-        .filter(|i| i.name.starts_with("shipm_in_"))
+        .filter(|i| i.name.starts_with("shipm_in_") || i.name.starts_with("shipm_end_"))
         .map(|i| format!("`{} = {}`", label(f, &i.name), value_of(f, i).trim_matches('`')))
         .collect::<Vec<_>>()
         .join(", ")
@@ -205,6 +212,8 @@ fn label(f: &FunctionReceipt, name: &str) -> String {
         param(k).unwrap_or_else(|| name.to_string())
     } else if let Some(k) = name.strip_prefix("shipm_buf_") {
         param(k).map(|p| format!("the buffer behind {p}")).unwrap_or_else(|| name.to_string())
+    } else if let Some(k) = name.strip_prefix("shipm_end_") {
+        param(k).unwrap_or_else(|| name.to_string())
     } else if let Some(g) = name.strip_prefix("shipm_init_") {
         format!("{g} at the start")
     } else if let Some(callee) = name.strip_prefix("shipm_rets_") {
@@ -215,6 +224,9 @@ fn label(f: &FunctionReceipt, name: &str) -> String {
 }
 
 fn value_of(f: &FunctionReceipt, input: &InputValue) -> String {
+    if input.name.starts_with("shipm_end_") {
+        return format!("`buffer start + {}`", decode(&input.bytes_hex, "unsigned int"));
+    }
     let c_type = input
         .name
         .strip_prefix("shipm_in_")
@@ -251,13 +263,6 @@ pub fn decode(hex: &str, c_type: &str) -> String {
         Kind::Float { .. } if bytes.len() == 8 => f64::from_le_bytes(bytes[..8].try_into().unwrap()).to_string(),
         _ => format!("0x{hex}"),
     }
-}
-
-fn is_unsigned(c_type: &str) -> bool {
-    c_type.split_whitespace().any(|w| w == "unsigned" || w == "_Bool" || w == "bool")
-        || c_type.starts_with("uint")
-        || c_type.starts_with("__uint")
-        || matches!(c_type, "size_t" | "char16_t" | "char32_t" | "wint_t")
 }
 
 fn short(sha: &str) -> &str {

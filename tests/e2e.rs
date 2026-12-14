@@ -128,6 +128,26 @@ fn struct_param() {
 }
 
 #[test]
+fn utf8_truncated() {
+    run_case("utf8_truncated");
+}
+
+#[test]
+fn struct_by_value() {
+    run_case("struct_by_value");
+}
+
+#[test]
+fn print_empty_bin() {
+    run_case("print_empty_bin");
+}
+
+#[test]
+fn crash_needs_stand_in() {
+    run_case("crash_needs_stand_in");
+}
+
+#[test]
 fn receipt_is_deterministic() {
     let dir = fixture_repo("off_by_one");
     let first = shipm_check(dir.path(), &["--cflags", "-std=c11"]);

@@ -296,10 +296,13 @@ impl Run<'_> {
         fs::write(dir.join("new.c"), format!("{new_text}{harness_text}{stand_in_text}"))?;
 
         let found = cbmc::run(&self.tc, dir, &files, bounds, self.opts.time_cap)?;
-        // The replay is built the first time a finding needs one.
-        let built: RefCell<Option<Result<PathBuf, String>>> = RefCell::new(None);
-        let replay = |p: &Property, side: Side| -> Result<ReplayRun> {
-            let mut slot = built.borrow_mut();
+        // Each replay is built the first time a finding needs it. The
+        // library replay leaves the stand-ins out, so outside calls reach the
+        // real C library; it links only when that is all the outside code
+        // there is, and it goes first: what it shows needs no stand-in.
+        let with_stubs_bin: RefCell<Option<Result<PathBuf, String>>> = RefCell::new(None);
+        let with_stubs = |p: &Property, side: Side| -> Result<ReplayRun> {
+            let mut slot = with_stubs_bin.borrow_mut();
             let bin = slot.get_or_insert_with(|| {
                 replay::build(&self.tc, dir, &files, REPLAY_BUILD_CAP).map_err(|e| format!("{e:#}"))
             });
@@ -308,7 +311,31 @@ impl Run<'_> {
                 Err(e) => Err(anyhow!("{e}")),
             }
         };
-        let mut outcome = decide(&found, &replay);
+        let library_bin: RefCell<Option<Result<PathBuf, String>>> = RefCell::new(None);
+        let with_library = |p: &Property, side: Side| -> Result<ReplayRun> {
+            let mut slot = library_bin.borrow_mut();
+            let bin = slot.get_or_insert_with(|| {
+                let lib = dir.join("library");
+                let hooks = stubs::generate(&[], &new_text, bounds, &types).map_err(|u| u.0)?;
+                let write = || -> Result<PathBuf> {
+                    fs::create_dir_all(&lib)?;
+                    fs::write(lib.join("harness_runtime.h"), RUNTIME_H)?;
+                    fs::write(lib.join("old.c"), &old_text)?;
+                    fs::write(lib.join("new.c"), format!("{new_text}{harness_text}{hooks}"))?;
+                    replay::build(&self.tc, &lib, &files, REPLAY_BUILD_CAP)
+                };
+                write().map_err(|e| format!("{e:#}"))
+            });
+            match bin {
+                Ok(bin) => replay::run(&self.tc, bin, &p.inputs, side, REPLAY_RUN_CAP),
+                Err(e) => Err(anyhow!("{e}")),
+            }
+        };
+        let mut outcome = if outside.is_empty() {
+            decide(&found, &[&with_stubs])
+        } else {
+            decide(&found, &[&with_library, &with_stubs])
+        };
         if let Outcome::Unknown { reason } = &mut outcome {
             *reason = self.scrub(reason, dir);
         }

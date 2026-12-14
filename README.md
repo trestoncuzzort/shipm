@@ -51,11 +51,14 @@ These lines are real reports on the end-to-end fixtures in `tests/e2e/cases`. CI
 - `clamp_index` in `src/case.c`: the return value differs for `i = 8`: the old version returns `7`, the new one `8`.
 - `add_clamped` in `src/case.c`: a fix. The old version fails `arithmetic overflow on signed + in a + b` for `a = 2080374815`, `b = 133971912`; the new version returns `2147483647`.
 - `get_or_default` in `src/case.c`: the new version fails `AddressSanitizer: SEGV in get_or_default (new.c:5)` for `i = 268435456`; the old version does not.
+- `decode_tail` in `src/case.c`: the return value and where p stops differ for `pe = buffer start + 2`, `a = 255`: the old version returns `2024`, the new one `4294967295`.
+- `print_blob` in `src/case.c`: the return value and the buffer behind buffer differ for `buffer_size = 7`, `o = 0x05000000000000000800002000000081`: the old version returns `0`, the new one `2`.
 - `lookup_masked` in `src/case.c`: the return value differs for `k = 0` with the stand-ins' answers.
-- `manhattan` in `src/case.c`: unsupported type: parameter p: struct point.
+- `read_at` in `src/case.c`: crashes for `k = 0` with the stand-ins' answers: `UndefinedBehaviorSanitizer: index 4 out of bounds for type 'int [4]' (new.c:8)`.
+- `manhattan` in `src/case.c`: unsupported type: parameter p: const struct point *.
 ```
 
-The first line is an off-by-one (`i >= 8` became `i > 8`). The second is an overflow fix. The third is a bounds check the change removed. The receipt holds the same facts for machines: the commits, the tool versions, the bounds, the limits, each counterexample's input bytes and a SHA-256 of each harness. Two runs on the same commits give the same bytes.
+The first line is an off-by-one (`i >= 8` became `i > 8`). The second is an overflow fix. The third is a bounds check the change removed. The fourth and fifth are shaped like two real fixes this project evaluates on: a UTF-8 decoder that stopped accepting the lead byte `0xFF` (from libuv), and a printer that stopped failing on an empty byte string (from msgpack-c). The fifth calls the real `snprintf` in its replay. The sixth and seventh hold only if the outside function can really give the answer the stand-in gave. The receipt holds the same facts for machines: the commits, the tool versions, the bounds, the limits, each counterexample's input bytes and a SHA-256 of each harness. Two runs on the same commits give the same bytes.
 
 ## How it works
 
@@ -64,12 +67,12 @@ The first line is an off-by-one (`i >= 8` became `i > 8`). The second is an over
 | 1. Changed functions | `git diff -U0 -M` gives the changed lines. tree-sitter-c maps them to function definitions. Edits that only touch whitespace or comments are skipped, because shipm compares token hashes. | done |
 | 2. Build flags | Reads `compile_commands.json` and keeps only the flags that affect preprocessing. Each revision is preprocessed in its own git worktree with the same flags. | done |
 | 3. Two copies, one program | Every function and global the old unit defines is renamed with the `__shipm_old` suffix. The renaming works on source text, using the parse tree of the preprocessed unit. `__func__` keeps its original value, and the `static` functions and variables the harness needs are made linkable. | done |
-| 4. Differential harness | Generated C, appended to the new unit. The same source builds for CBMC, where its inputs can take any value, or for replay, where it reads concrete inputs. | done |
+| 4. Differential harness | Generated C, appended to the new unit. The same source builds for CBMC, where its inputs can take any value, or for replay, where it reads concrete inputs. It reads the C idioms real parsers use: a cursor (`const char **p`) is compared by the buffer's contents and by where it stops, a pointer after it is the buffer's end, an integer named like a length stays within the buffer, and a structure passed by value is input bytes. | done |
 | 5. Outside calls | Functions defined outside the unit become shared stand-ins. For its *k*-th call, the old and the new version get the same answer, so a difference can only come from the changed code. The calls themselves are compared in order, with their integer and floating-point arguments. C library functions that CBMC models exactly (memory, strings, allocation) keep CBMC's models. | done |
 | 6. Model checking | CBMC 6.11.0, refused at any other version, with flags fixed by a spike whose outputs are committed as test fixtures. A time cap stops CBMC and everything it started. Each counterexample becomes named input bytes, ready for replay. | done |
 | 7. Replay | Each counterexample is compiled with gcc `-fsanitize=address,undefined` and run inside bubblewrap. gcc also preprocesses both revisions, in the same sandbox: clang cannot compile gcc-preprocessed glibc headers, and CBMC cannot read clang-preprocessed ones. The sandbox has no network. It holds only the system's program folders, read-only, and one work folder, so home folders and keys are not there to read. CBMC runs in the same sandbox, with its memory capped. | done |
-| 8. Verdict | Failed harness checks are replayed with both copies. Failed safety checks are replayed with each copy alone, which tells whether the change adds a crash, fixes one, or leaves one in place. A difference that does not replay is never reported as `changed`. | done |
-| 9. Report and receipt | `shipm check BASE..HEAD` runs steps 1 to 8 for each changed function. It writes a short Markdown report and a JSON receipt with sorted keys and no times or machine paths, so it is byte-identical across runs on the same commits. Nine fixture repositories, one or more per outcome, run end to end in CI. | done |
+| 8. Verdict | Failed harness checks are replayed with both copies. Failed safety checks are replayed with each copy alone, which tells whether the change adds a crash, fixes one, or leaves one in place. A difference that does not replay is never reported as `changed`. Each finding is replayed first against the real C library with no stand-ins, when the code links without them, so a difference that holds with the real `snprintf` is `changed`, not `conditional`. | done |
+| 9. Report and receipt | `shipm check BASE..HEAD` runs steps 1 to 8 for each changed function. It writes a short Markdown report and a JSON receipt with sorted keys and no times or machine paths, so it is byte-identical across runs on the same commits. Thirteen fixture repositories, one or more per outcome, run end to end in CI. | done |
 | 10. Evaluation | Real merged C fixes from open-source projects, each with a known failing input. | next |
 
 ### A generated harness
@@ -117,12 +120,14 @@ These limits are stated here so that they are never hidden in a result. A functi
 
 - A change outside every function (a macro, a global variable, a type) is not yet traced to the functions that use it.
 
-- Parameters and return values can be integers, enums, `bool`, `float` and `double`, or pointers to those types. Typedefs are resolved, so `u8` and `uint32_t` work too.
-- A pointer parameter points to a buffer of 8 elements and is never NULL. A plain `char *` buffer ends with a zero byte.
+- Parameters and return values can be integers, enums, `bool`, `float` and `double`, or pointers to those types. Parameters can also be pointers to such pointers (cursors) and structures or unions passed by value. Typedefs are resolved, so `u8` and `uint32_t` work too.
+- A pointer parameter points to a buffer of 8 elements and is never NULL. A plain `char *` buffer ends with a zero byte, unless an end pointer bounds it. A cursor starts at the front of its own buffer.
+- An integer parameter named like a length (`n`, or a name ending in `len`, `length`, `size`, `count`, `cap`, `capacity`, `bytes` or `sz`) is at most 8 when the function has a buffer.
+- A structure passed by value holds arbitrary bytes, pointers inside it included, and a counterexample shows it as those bytes.
 - Supported globals are integer and floating-point variables and arrays of them.
 - A stand-in for an outside function writes nothing through its pointer arguments. Only its integer and floating-point arguments are compared.
 - A path that calls `exit` or `abort` ends there and is not compared.
-- Not yet supported: structs, pointers to pointers, function pointers, `long double`, functions that return a pointer, and concurrency.
+- Not yet supported: pointers to structures, returned structures, function pointers, `long double`, functions that return a pointer, and concurrency.
 - Every `same` holds within its bounds: loops unwound 17 times, 8 elements per buffer, and 8 calls per outside function.
 
 ## Roadmap

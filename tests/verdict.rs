@@ -44,8 +44,20 @@ fn decide_with(cbmc: &CbmcResult, answer: impl Fn(&str, Side) -> Result<ReplayRu
         calls.borrow_mut().push((p.id.clone(), side));
         answer(&p.id, side)
     };
-    let outcome = decide(cbmc, &replay);
+    let outcome = decide(cbmc, &[&replay]);
     (outcome, calls.into_inner())
+}
+
+/// Decides with two replays: first `library` (the real C library in place
+/// of stand-ins), then `stand_ins`.
+fn decide_with_two(
+    cbmc: &CbmcResult,
+    library: impl Fn(&str, Side) -> Result<ReplayRun>,
+    stand_ins: impl Fn(&str, Side) -> Result<ReplayRun>,
+) -> Outcome {
+    let first = |p: &Property, side: Side| library(&p.id, side);
+    let second = |p: &Property, side: Side| stand_ins(&p.id, side);
+    decide(cbmc, &[&first, &second])
 }
 
 fn no_replay(_: &str, _: Side) -> Result<ReplayRun> {
@@ -237,6 +249,52 @@ fn crash_in_both_with_a_stand_in_is_conditional() {
     assert!(matches!(outcome, Outcome::Conditional { .. }), "{outcome:?}");
 }
 
+#[test]
+fn a_difference_the_library_replay_shows_is_changed() {
+    let cbmc = result(vec![check(1, "shipm.return", Status::Failure)]);
+    let outcome = decide_with_two(
+        &cbmc,
+        |_, _| Ok(clean(&["shipm.return"])),
+        |_, _| panic!("the library replay already reproduced it"),
+    );
+    assert!(matches!(outcome, Outcome::Changed { old_crashes: false, .. }), "{outcome:?}");
+}
+
+#[test]
+fn a_difference_only_the_stand_ins_show_stays_conditional() {
+    let cbmc = result(vec![check(1, "shipm.return", Status::Failure)]);
+    let outcome = decide_with_two(
+        &cbmc,
+        |_, _| Ok(clean(&[])),
+        |_, _| Ok(ReplayRun { stub_used: true, ..clean(&["shipm.return"]) }),
+    );
+    assert!(matches!(outcome, Outcome::Conditional { .. }), "{outcome:?}");
+}
+
+#[test]
+fn one_replay_decides_both_sides_of_a_crash() {
+    let cbmc = result(vec![prop("f.overflow.1", "arithmetic overflow", "f", Status::Failure)]);
+    // The library replay crashes only the new copy; the stand-ins would crash
+    // both. The library's pair of runs decides.
+    let outcome = decide_with_two(
+        &cbmc,
+        |_, side| Ok(if side == Side::New { crashed("UBSan: overflow") } else { clean(&[]) }),
+        |_, _| Ok(ReplayRun { stub_used: true, ..crashed("UBSan: overflow") }),
+    );
+    assert!(matches!(outcome, Outcome::NewCrash { .. }), "{outcome:?}");
+}
+
+#[test]
+fn a_library_replay_error_falls_back_to_the_stand_ins() {
+    let cbmc = result(vec![check(1, "shipm.return", Status::Failure)]);
+    let outcome = decide_with_two(
+        &cbmc,
+        |_, _| Err(anyhow!("timed out")),
+        |_, _| Ok(ReplayRun { stub_used: true, ..clean(&["shipm.return"]) }),
+    );
+    assert!(matches!(outcome, Outcome::Conditional { .. }), "{outcome:?}");
+}
+
 #[cfg(target_os = "linux")]
 mod common;
 
@@ -259,7 +317,7 @@ mod linux {
         let files = common::spike_files();
         let found = cbmc::run(&tc, dir.path(), &files, &Bounds::default(), Duration::from_secs(300)).unwrap();
         let bin = replay::build(&tc, dir.path(), &files, Duration::from_secs(120)).unwrap();
-        decide(&found, &|p, side| replay::run(&tc, &bin, &p.inputs, side, Duration::from_secs(60)))
+        decide(&found, &[&|p, side| replay::run(&tc, &bin, &p.inputs, side, Duration::from_secs(60))])
     }
 
     #[test]

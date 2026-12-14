@@ -72,6 +72,20 @@ fn check_names_read_as_words() {
 }
 
 #[test]
+fn a_conditional_crash_reads_as_a_crash() {
+    let input = InputValue { name: "shipm_in_0".into(), bytes_hex: "00000000".into() };
+    let sanitizer = "UndefinedBehaviorSanitizer: index 4 out of bounds for type 'int [4]' (new.c:8)";
+    let outcome = Outcome::Conditional { checks: vec![sanitizer.into()], inputs: vec![input] };
+    let text = markdown(&receipt(vec![function("read_at", outcome)]));
+    assert!(
+        text.contains(&format!(
+            "- `read_at` in `src/a.c`: crashes for `i = 0` with the stand-ins' answers: `{sanitizer}`."
+        )),
+        "{text}"
+    );
+}
+
+#[test]
 fn bounds_are_printed_beside_same() {
     let text = markdown(&receipt(vec![function("f", Outcome::Same { bounded: true, reason: None })]));
     assert!(text.contains("- `f` in `src/a.c` (bounded)"), "{text}");

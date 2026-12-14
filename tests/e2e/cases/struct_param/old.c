@@ -3,7 +3,7 @@ struct point {
   int y;
 };
 
-int manhattan(struct point p)
+int manhattan(const struct point *p)
 {
-  return (p.x & 255) + (p.y & 255);
+  return (p->x & 255) + (p->y & 255);
 }

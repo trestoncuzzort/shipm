@@ -16,9 +16,14 @@ use crate::model::Outcome;
 use crate::rename::OLD_SUFFIX;
 use crate::replay::{ReplayRun, Side};
 
-/// The outcome for one function. `replay` runs a property's counterexample
-/// on the given side.
-pub fn decide(cbmc: &CbmcResult, replay: &dyn Fn(&Property, Side) -> Result<ReplayRun>) -> Outcome {
+/// A way to run a property's counterexample on the given side.
+pub type Replay<'a> = &'a dyn Fn(&Property, Side) -> Result<ReplayRun>;
+
+/// The outcome for one function. For each failed property the `replays`
+/// are tried in order, and the first whose runs show a finding decides it:
+/// the replay with the real C library in place of stand-ins comes first, so
+/// a difference that holds with the real library is not `conditional`.
+pub fn decide(cbmc: &CbmcResult, replays: &[Replay]) -> Outcome {
     if cbmc.timed_out {
         return Outcome::Unknown { reason: "time cap".into() };
     }
@@ -26,62 +31,31 @@ pub fn decide(cbmc: &CbmcResult, replay: &dyn Fn(&Property, Side) -> Result<Repl
     props.sort_by(|a, b| a.id.cmp(&b.id));
 
     let mut best: Option<(u8, Outcome)> = None;
-    let mut consider = |outcome: Outcome| {
-        let rank = rank(&outcome);
-        if best.as_ref().is_none_or(|(r, _)| rank < *r) {
-            best = Some((rank, outcome));
-        }
-    };
     let mut not_reproduced = false;
     let mut replay_error = None;
 
     for p in props.iter().filter(|p| p.failed() && !p.is_bound()) {
-        if is_check(p) {
-            match replay(p, Side::Both) {
-                Ok(run) if clean(&run) && run.failed_checks.contains(&p.description) => {
-                    consider(if run.stub_used {
-                        Outcome::Conditional { checks: run.failed_checks, inputs: p.inputs.clone() }
-                    } else {
-                        Outcome::Changed {
-                            checks: run.failed_checks,
-                            inputs: p.inputs.clone(),
-                            old_return_hex: run.old_return_hex,
-                            new_return_hex: run.new_return_hex,
-                            old_crashes: false,
-                        }
-                    });
+        let (mut found, mut ran, mut error) = (None, false, None);
+        for replay in replays {
+            match classify(p, *replay) {
+                Ok(Some(outcome)) => {
+                    found = Some(outcome);
+                    break;
                 }
-                Ok(_) => not_reproduced = true,
-                Err(e) => replay_error = replay_error.or(Some(e.to_string())),
+                Ok(None) => ran = true,
+                // The last replay's error: the one every other falls back to.
+                Err(e) => error = Some(e.to_string()),
             }
-            continue;
         }
-        let (old, new) = match (replay(p, Side::Old), replay(p, Side::New)) {
-            (Ok(old), Ok(new)) => (old, new),
-            (Err(e), _) | (_, Err(e)) => {
-                replay_error = replay_error.or(Some(e.to_string()));
-                continue;
+        match found {
+            Some(outcome) => {
+                let rank = rank(&outcome);
+                if best.as_ref().is_none_or(|(r, _)| rank < *r) {
+                    best = Some((rank, outcome));
+                }
             }
-        };
-        // A crash on a stand-in's answer holds only if the outside code can
-        // give that answer.
-        let needs_stand_in = |run: &ReplayRun| run.stub_used && crash(run).is_some();
-        if needs_stand_in(&old) || needs_stand_in(&new) {
-            let sanitizer = crash(&new).or_else(|| crash(&old)).unwrap_or_default();
-            consider(Outcome::Conditional { checks: vec![sanitizer], inputs: p.inputs.clone() });
-            continue;
-        }
-        match (crash(&old), crash(&new)) {
-            (None, Some(sanitizer)) => consider(Outcome::NewCrash { inputs: p.inputs.clone(), sanitizer }),
-            (Some(_), Some(sanitizer)) => consider(Outcome::BothMisbehave { inputs: p.inputs.clone(), sanitizer }),
-            (Some(_), None) => consider(Outcome::Changed {
-                checks: vec![p.description.replace(OLD_SUFFIX, "")],
-                inputs: p.inputs.clone(),
-                old_return_hex: None,
-                new_return_hex: new.new_return_hex,
-                old_crashes: true,
-            }),
-            (None, None) => not_reproduced = true,
+            None if ran => not_reproduced = true,
+            None => replay_error = replay_error.or(error),
         }
     }
 
@@ -99,6 +73,50 @@ pub fn decide(cbmc: &CbmcResult, replay: &dyn Fn(&Property, Side) -> Result<Repl
     }
     let bounded = props.iter().any(|p| p.is_bound() && p.status != Status::Success);
     Outcome::Same { bounded, reason: None }
+}
+
+/// What one replay's runs show for `p`: a finding, or `None` when they do
+/// not reproduce it. A failed harness check runs both copies; a failed
+/// safety property runs each copy alone, to tell which one crashes.
+fn classify(p: &Property, replay: Replay) -> Result<Option<Outcome>> {
+    if is_check(p) {
+        let run = replay(p, Side::Both)?;
+        if !clean(&run) || !run.failed_checks.contains(&p.description) {
+            return Ok(None);
+        }
+        return Ok(Some(if run.stub_used {
+            Outcome::Conditional { checks: run.failed_checks, inputs: p.inputs.clone() }
+        } else {
+            Outcome::Changed {
+                checks: run.failed_checks,
+                inputs: p.inputs.clone(),
+                old_return_hex: run.old_return_hex,
+                new_return_hex: run.new_return_hex,
+                old_crashes: false,
+            }
+        }));
+    }
+    let old = replay(p, Side::Old)?;
+    let new = replay(p, Side::New)?;
+    // A crash on a stand-in's answer holds only if the outside code can
+    // give that answer.
+    let needs_stand_in = |run: &ReplayRun| run.stub_used && crash(run).is_some();
+    if needs_stand_in(&old) || needs_stand_in(&new) {
+        let sanitizer = crash(&new).or_else(|| crash(&old)).unwrap_or_default();
+        return Ok(Some(Outcome::Conditional { checks: vec![sanitizer], inputs: p.inputs.clone() }));
+    }
+    Ok(match (crash(&old), crash(&new)) {
+        (None, Some(sanitizer)) => Some(Outcome::NewCrash { inputs: p.inputs.clone(), sanitizer }),
+        (Some(_), Some(sanitizer)) => Some(Outcome::BothMisbehave { inputs: p.inputs.clone(), sanitizer }),
+        (Some(_), None) => Some(Outcome::Changed {
+            checks: vec![p.description.replace(OLD_SUFFIX, "")],
+            inputs: p.inputs.clone(),
+            old_return_hex: None,
+            new_return_hex: new.new_return_hex,
+            old_crashes: true,
+        }),
+        (None, None) => None,
+    })
 }
 
 /// A check the harness makes (not a bound).

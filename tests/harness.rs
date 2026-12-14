@@ -47,14 +47,22 @@ fn classify_pointers() {
     assert_eq!(classify("int *"), ptr("int"));
     assert_eq!(classify("double*"), ptr("double"));
     assert_eq!(classify("const void *"), ptr("void"));
-    assert_eq!(classify("char **"), unsupported("char **"));
     assert_eq!(classify("struct s *"), unsupported("struct s *"));
+    assert_eq!(classify("char ***"), unsupported("char ***"));
 }
 
 #[test]
-fn classify_struct_unsupported() {
-    assert_eq!(classify("struct s"), unsupported("struct s"));
-    assert_eq!(classify("union u"), unsupported("union u"));
+fn classify_cursors() {
+    assert_eq!(classify("char **"), Kind::Cursor { elem: "char".into() });
+    assert_eq!(classify("const char **"), Kind::Cursor { elem: "char".into() });
+    assert_eq!(classify("const uint8_t **"), Kind::Cursor { elem: "uint8_t".into() });
+    assert_eq!(classify("struct s **"), unsupported("struct s **"));
+}
+
+#[test]
+fn classify_struct_by_value_is_a_record() {
+    assert_eq!(classify("struct s"), Kind::Record { c_type: "struct s".into() });
+    assert_eq!(classify("const union u"), Kind::Record { c_type: "union u".into() });
     assert_eq!(classify("int (*)(int)"), unsupported("int (*)(int)"));
     assert_eq!(classify("my_handle"), unsupported("my_handle"), "unknown names stay unsupported");
 }
@@ -78,8 +86,8 @@ fn typedefs_resolve_through_chains() {
     assert_eq!(types.classify("real"), Kind::Float { c_type: "real".into() });
     assert_eq!(types.classify("u8 *"), ptr("u8"));
     assert_eq!(types.classify("bytes"), ptr("u8"), "the pointer comes from the typedef");
-    assert_eq!(types.classify("bytes *"), unsupported("bytes *"));
-    assert_eq!(types.classify("s_t"), unsupported("s_t"));
+    assert_eq!(types.classify("bytes *"), Kind::Cursor { elem: "u8".into() });
+    assert_eq!(types.classify("s_t"), Kind::Record { c_type: "s_t".into() });
     assert_eq!(types.classify("callback"), unsupported("callback"));
     assert_eq!(types.classify("quad"), unsupported("quad"));
 }
@@ -155,11 +163,59 @@ fn golden_global() {
 }
 
 #[test]
-fn struct_param_unsupported() {
-    assert_eq!(
-        gen("int f(struct s v) { return 0; }", &[]),
-        Err(Unsupported("parameter v: struct s".into()))
-    );
+fn struct_param_is_an_opaque_input() {
+    let out = gen("int f(struct s v) { return 0; }", &[]).unwrap();
+    // Bytes in, so a counterexample names them as bytes too.
+    assert!(out.contains("  SHIPM_INPUT_BUF(unsigned char, shipm_in_0, sizeof(struct s));\n"), "{out}");
+    assert!(out.contains("  struct s shipm_rec_0;\n"), "{out}");
+    assert!(out.contains("  memcpy(&shipm_rec_0, shipm_in_0, sizeof shipm_rec_0);\n"), "{out}");
+    assert!(out.contains("shipm_out_old = f__shipm_old(shipm_rec_0);"), "{out}");
+    assert!(out.contains("shipm_out_new = f(shipm_rec_0);"), "{out}");
+    assert!(!out.contains("shipm.param."), "a copy passed by value is not an output: {out}");
+}
+
+#[test]
+fn struct_pointer_and_struct_return_unsupported() {
+    assert_eq!(gen("int f(struct s *v) { return 0; }", &[]), Err(Unsupported("parameter v: struct s *".into())));
+    assert_eq!(gen("struct s f(int a) { struct s v; return v; }", &[]), Err(Unsupported("return type struct s".into())));
+}
+
+#[test]
+fn cursor_with_end_pointer_shares_one_buffer() {
+    let out = gen("unsigned dec(const char **p, const char *pe, unsigned a) { return a; }", &[]).unwrap();
+    for line in [
+        "  SHIPM_INPUT_BUF(char, shipm_buf_0, 8);\n",
+        "  const char *shipm_cur_0_old = shipm_buf_0_old;\n",
+        "  const char *shipm_cur_0 = shipm_buf_0;\n",
+        "  SHIPM_INPUT(unsigned int, shipm_end_1);\n",
+        "  SHIPM_ASSUME(shipm_end_1 <= 8);\n",
+        "    shipm_out_old = dec__shipm_old(&shipm_cur_0_old, shipm_buf_0_old + shipm_end_1, shipm_in_2);\n",
+        "    shipm_out_new = dec(&shipm_cur_0, shipm_buf_0 + shipm_end_1, shipm_in_2);\n",
+        "    shipm_at_0_old = SHIPM_OFFSET(shipm_cur_0_old, shipm_buf_0_old, sizeof shipm_buf_0_old);\n",
+        "  SHIPM_CHECK(shipm_at_0_old == shipm_at_0, \"shipm.cursor.p\");\n",
+        "  SHIPM_CHECK(memcmp(shipm_buf_0_old, shipm_buf_0, sizeof shipm_buf_0) == 0, \"shipm.param.p\");\n",
+    ] {
+        assert!(out.contains(line), "missing {line:?} in:\n{out}");
+    }
+    assert!(!out.contains("SHIPM_ASSUME(shipm_buf_0[7] == 0)"), "an end pointer bounds the string: {out}");
+}
+
+#[test]
+fn cursor_without_end_reads_a_string() {
+    let out = gen("int skip(char **s) { return 0; }", &[]).unwrap();
+    assert!(out.contains("  SHIPM_ASSUME(shipm_buf_0[7] == 0);\n"), "{out}");
+    assert!(out.contains("  char *shipm_cur_0 = shipm_buf_0;\n"), "{out}");
+}
+
+#[test]
+fn length_parameters_stay_within_their_buffer() {
+    let out = gen("int put(char *buffer, unsigned long buffer_size, int v) { return v; }", &[]).unwrap();
+    assert!(out.contains("  SHIPM_ASSUME(shipm_in_1 <= 8);\n"), "{out}");
+    assert!(!out.contains("SHIPM_ASSUME(shipm_in_2"), "v is not a length: {out}");
+    let out = gen("int sum(int n, const int *xs) { return n; }", &[]).unwrap();
+    assert!(out.contains("  SHIPM_ASSUME(shipm_in_0 >= 0 && shipm_in_0 <= 8);\n"), "{out}");
+    let out = gen("int fib(int n) { return n; }", &[]).unwrap();
+    assert!(!out.contains("SHIPM_ASSUME"), "no buffer, so n is not a length: {out}");
 }
 
 #[test]

@@ -49,6 +49,11 @@ void shipm_report_stub(void);
 #define SHIPM_VALUE(what, p, n) shipm_report_value((what), (p), (n))
 #define SHIPM_RUN_OLD shipm_run_old
 #define SHIPM_RUN_NEW shipm_run_new
+/* Where pointer p stands in the buffer at base of size bytes, or -1 when it
+ * left it (integer arithmetic: p may point into another object). */
+#define SHIPM_OFFSET(p, base, size) \
+  ((unsigned long)(p) - (unsigned long)(base) <= (unsigned long)(size) \
+     ? (long)((unsigned long)(p) - (unsigned long)(base)) : -1L)
 #else
 #define SHIPM_STUB_USED() (shipm_stub_used = 1)
 #define SHIPM_INPUT(T, name) T name
@@ -61,6 +66,9 @@ void shipm_report_stub(void);
 #define SHIPM_VALUE(what, p, n) ((void)0)
 #define SHIPM_RUN_OLD 1
 #define SHIPM_RUN_NEW 1
+#define SHIPM_OFFSET(p, base, size) \
+  ((__CPROVER_same_object((p), (base)) && __CPROVER_POINTER_OFFSET(p) >= 0 \
+    && __CPROVER_POINTER_OFFSET(p) <= (long)(size)) ? (long)__CPROVER_POINTER_OFFSET(p) : -1L)
 #endif
 
 #endif /* SHIPM_HARNESS_RUNTIME_H */

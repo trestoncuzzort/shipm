@@ -22,6 +22,12 @@ pub enum Kind {
     Float { c_type: String },
     /// A pointer to an `Int`, `Float` or `void` type: a buffer.
     Ptr { elem: String },
+    /// A pointer to a pointer to an `Int`, `Float` or `void` type: a cursor
+    /// the function moves along a buffer (`const char **p`).
+    Cursor { elem: String },
+    /// A structure or union passed by value; `c_type` as written, without
+    /// qualifiers. Its bytes are an input like any other.
+    Record { c_type: String },
     Void,
     Unsupported(String),
 }
@@ -93,6 +99,12 @@ impl Typedefs {
             (0, Base::Void) => Kind::Void,
             (1, Base::Int | Base::Float | Base::Void) => {
                 Kind::Ptr { elem: if stars == 1 { own } else { under.join(" ") } }
+            }
+            (2, Base::Int | Base::Float | Base::Void) => {
+                Kind::Cursor { elem: if added == 0 { own } else { under.join(" ") } }
+            }
+            (0, Base::Other) if matches!(under.first().map(String::as_str), Some("struct" | "union")) => {
+                Kind::Record { c_type: own }
             }
             _ => unsupported(),
         }
@@ -181,6 +193,23 @@ pub fn global_kind(decl: &str, types: &Typedefs) -> GlobalKind {
         Kind::Ptr { .. } => GlobalKind::Unsupported("pointer".into()),
         _ => GlobalKind::Unsupported(type_text.split_whitespace().collect::<Vec<_>>().join(" ")),
     }
+}
+
+/// Whether an integer type is unsigned, from its name alone (`unsigned
+/// long`, `uint32_t`, `size_t`, `bool`). Unknown names count as signed.
+pub fn is_unsigned(c_type: &str) -> bool {
+    c_type.split_whitespace().any(|w| w == "unsigned" || w == "_Bool" || w == "bool")
+        || c_type.starts_with("uint")
+        || c_type.starts_with("__uint")
+        || c_type.starts_with("u_int")
+        || matches!(c_type, "size_t" | "uintptr_t" | "uintmax_t" | "char16_t" | "char32_t" | "wint_t")
+}
+
+/// Whether a parameter's name says it holds a length or a count: `n`, or a
+/// name ending in len, length, size, count, cap, capacity, bytes or sz.
+pub fn is_length_name(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    n == "n" || ["len", "length", "size", "count", "cap", "capacity", "bytes", "sz"].iter().any(|s| n.ends_with(s))
 }
 
 /// A declaration of `name` with the type `type_text` as the parser gives

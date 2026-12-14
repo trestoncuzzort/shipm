@@ -7,7 +7,7 @@
 
 use std::fmt::Write as _;
 
-use crate::ctypes::{declare, global_kind, GlobalKind, Kind, Typedefs};
+use crate::ctypes::{declare, global_kind, is_length_name, is_unsigned, GlobalKind, Kind, Typedefs};
 use crate::model::{CFunction, Unsupported};
 use crate::rename::OLD_SUFFIX;
 
@@ -47,10 +47,37 @@ pub struct Global {
 }
 
 enum Arg {
+    /// One input passed by value to both copies: an integer or a float.
+    /// Nothing to compare after the call.
     Scalar { c_type: String },
+    /// A structure or union passed by value, read as bytes (CBMC then
+    /// names a counterexample's bytes, not its members) and copied in.
+    Record { c_type: String },
     /// A buffer of `Bounds::buf_len` elements; `nul` ends a plain `char`
     /// buffer with a zero, since those are strings far more often than not.
     Buffer { elem: String, nul: bool, label: String },
+    /// A cursor (`const char **p`) pointing to a local pointer that starts
+    /// at its own buffer. `decl_type` declares that local pointer. Compared
+    /// by the buffer's contents and by where the cursor ends.
+    Cursor { elem: String, nul: bool, label: String, decl_type: String },
+    /// A pointer right after a cursor, of the same element type: the end of
+    /// the cursor's buffer, at offset input `shipm_end_<k>` from its start.
+    End { cursor: usize },
+}
+
+/// The element type a buffer of `elem` is made of: bytes for `void`.
+fn buffer_elem(elem: &str) -> String {
+    if elem == "void" { "unsigned char".to_string() } else { elem.to_string() }
+}
+
+/// The type a cursor parameter of type `type_text` points to, as a
+/// declaration of `name`: `const char **` gives `const char *name`.
+fn cursor_local(type_text: &str, name: &str) -> String {
+    let t = type_text.trim_end();
+    match t.strip_suffix('*') {
+        Some(pointee) => declare(pointee.trim_end(), name),
+        None => format!("__typeof__(*(({t})0)) {name}"),
+    }
 }
 
 /// The harness for `f`. Parameters that are integers or floats get one
@@ -73,17 +100,42 @@ pub fn generate(
         let label = if p.name.is_empty() { format!("p{k}") } else { p.name.clone() };
         let arg = match types.classify(&p.type_text) {
             Kind::Int { c_type } | Kind::Float { c_type } => Arg::Scalar { c_type },
-            Kind::Ptr { elem } => match elem.as_str() {
-                "void" => Arg::Buffer { elem: "unsigned char".into(), nul: false, label },
-                "char" => Arg::Buffer { elem, nul: true, label },
-                _ => Arg::Buffer { elem, nul: false, label },
-            },
+            Kind::Record { c_type } => Arg::Record { c_type },
+            Kind::Ptr { elem } => {
+                let elem = buffer_elem(&elem);
+                match args.last_mut() {
+                    // The end of the cursor's buffer: the cursor needs no
+                    // final zero then.
+                    Some(Arg::Cursor { elem: cursor_elem, nul, .. }) if *cursor_elem == elem => {
+                        *nul = false;
+                        Arg::End { cursor: k - 1 }
+                    }
+                    _ => Arg::Buffer { nul: elem == "char", elem, label },
+                }
+            }
+            Kind::Cursor { elem } => {
+                let elem = buffer_elem(&elem);
+                Arg::Cursor { nul: elem == "char", elem, label, decl_type: p.type_text.clone() }
+            }
             Kind::Void | Kind::Unsupported(_) => {
                 return Err(Unsupported(format!("parameter {label}: {}", p.type_text)));
             }
         };
         args.push(arg);
     }
+    // An integer named like a length (n, len, size...) stays within the
+    // buffers, so the function never reads past them because of it.
+    let has_buffer = args.iter().any(|a| matches!(a, Arg::Buffer { .. } | Arg::Cursor { .. }));
+    let lengths: Vec<(usize, bool)> = f
+        .params
+        .iter()
+        .enumerate()
+        .filter(|_| has_buffer)
+        .filter_map(|(k, p)| match types.classify(&p.type_text) {
+            Kind::Int { c_type } if is_length_name(&p.name) => Some((k, is_unsigned(&c_type))),
+            _ => None,
+        })
+        .collect();
     let ret = types.classify(&f.return_type);
     let out_type = match &ret {
         Kind::Int { c_type } | Kind::Float { c_type } => Some(c_type.clone()),
@@ -127,13 +179,33 @@ pub fn generate(
         match arg {
             Arg::Scalar { c_type } => {
                 let _ = writeln!(s, "  SHIPM_INPUT({c_type}, shipm_in_{k});");
+                if let Some((_, unsigned)) = lengths.iter().find(|(j, _)| *j == k) {
+                    if *unsigned {
+                        let _ = writeln!(s, "  SHIPM_ASSUME(shipm_in_{k} <= {n});");
+                    } else {
+                        let _ = writeln!(s, "  SHIPM_ASSUME(shipm_in_{k} >= 0 && shipm_in_{k} <= {n});");
+                    }
+                }
             }
-            Arg::Buffer { elem, nul, .. } => {
+            Arg::Buffer { elem, nul, .. } | Arg::Cursor { elem, nul, .. } => {
                 let _ = writeln!(s, "  SHIPM_INPUT_BUF({elem}, shipm_buf_{k}, {n});");
                 if *nul {
                     let _ = writeln!(s, "  SHIPM_ASSUME(shipm_buf_{k}[{}] == 0);", n.saturating_sub(1));
                 }
                 let _ = writeln!(s, "  {elem} shipm_buf_{k}_old[{n}];");
+                if let Arg::Cursor { decl_type, .. } = arg {
+                    let _ = writeln!(s, "  {} = shipm_buf_{k}_old;", cursor_local(decl_type, &format!("shipm_cur_{k}_old")));
+                    let _ = writeln!(s, "  {} = shipm_buf_{k};", cursor_local(decl_type, &format!("shipm_cur_{k}")));
+                }
+            }
+            Arg::End { .. } => {
+                let _ = writeln!(s, "  SHIPM_INPUT(unsigned int, shipm_end_{k});");
+                let _ = writeln!(s, "  SHIPM_ASSUME(shipm_end_{k} <= {n});");
+            }
+            Arg::Record { c_type } => {
+                let _ = writeln!(s, "  SHIPM_INPUT_BUF(unsigned char, shipm_in_{k}, sizeof({c_type}));");
+                let _ = writeln!(s, "  {c_type} shipm_rec_{k};");
+                let _ = writeln!(s, "  memcpy(&shipm_rec_{k}, shipm_in_{k}, sizeof shipm_rec_{k});");
             }
         }
     }
@@ -144,7 +216,12 @@ pub fn generate(
         let _ = writeln!(s, "  {t} shipm_out_old;\n  {t} shipm_out_new;");
     }
     for (k, arg) in args.iter().enumerate() {
-        if let Arg::Buffer { .. } = arg {
+        if let Arg::Cursor { .. } = arg {
+            let _ = writeln!(s, "  long shipm_at_{k}_old;\n  long shipm_at_{k};");
+        }
+    }
+    for (k, arg) in args.iter().enumerate() {
+        if let Arg::Buffer { .. } | Arg::Cursor { .. } = arg {
             let _ = writeln!(s, "  memcpy(shipm_buf_{k}_old, shipm_buf_{k}, sizeof shipm_buf_{k});");
         }
     }
@@ -165,11 +242,14 @@ pub fn generate(
         _ => {}
     }
     for (k, arg) in args.iter().enumerate() {
-        if let Arg::Buffer { label, .. } = arg {
+        if let Arg::Buffer { label, .. } | Arg::Cursor { label, .. } = arg {
             let _ = writeln!(
                 s,
                 "  SHIPM_CHECK(memcmp(shipm_buf_{k}_old, shipm_buf_{k}, sizeof shipm_buf_{k}) == 0, \"shipm.param.{label}\");"
             );
+        }
+        if let Arg::Cursor { label, .. } = arg {
+            let _ = writeln!(s, "  SHIPM_CHECK(shipm_at_{k}_old == shipm_at_{k}, \"shipm.cursor.{label}\");");
         }
     }
     for g in &tracked {
@@ -201,7 +281,10 @@ fn run_side(s: &mut String, copy: Copy, f: &CFunction, args: &[Arg], has_out: bo
         .enumerate()
         .map(|(k, arg)| match arg {
             Arg::Scalar { .. } => format!("shipm_in_{k}"),
+            Arg::Record { .. } => format!("shipm_rec_{k}"),
             Arg::Buffer { .. } => format!("shipm_buf_{k}{buf_suffix}"),
+            Arg::Cursor { .. } => format!("&shipm_cur_{k}{buf_suffix}"),
+            Arg::End { cursor } => format!("shipm_buf_{cursor}{buf_suffix} + shipm_end_{k}"),
         })
         .collect();
     let call = format!("{}{suffix}({})", f.name, call_args.join(", "));
@@ -214,7 +297,13 @@ fn run_side(s: &mut String, copy: Copy, f: &CFunction, args: &[Arg], has_out: bo
         let _ = writeln!(s, "    {call};");
     }
     for (k, arg) in args.iter().enumerate() {
-        if let Arg::Buffer { label, .. } = arg {
+        if let Arg::Cursor { label, .. } = arg {
+            let (at, cur, buf) =
+                (format!("shipm_at_{k}{buf_suffix}"), format!("shipm_cur_{k}{buf_suffix}"), format!("shipm_buf_{k}{buf_suffix}"));
+            let _ = writeln!(s, "    {at} = SHIPM_OFFSET({cur}, {buf}, sizeof {buf});");
+            let _ = writeln!(s, "    SHIPM_VALUE(\"cursor.{label}.{tag}\", &{at}, sizeof {at});");
+        }
+        if let Arg::Buffer { label, .. } | Arg::Cursor { label, .. } = arg {
             let buf = format!("shipm_buf_{k}{buf_suffix}");
             let _ = writeln!(s, "    SHIPM_VALUE(\"param.{label}.{tag}\", {buf}, sizeof {buf});");
         }

@@ -212,7 +212,11 @@ fn is_input_name(lhs: &str) -> bool {
         lhs.strip_prefix(prefix)
             .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
     };
-    numbered("shipm_in_") || numbered("shipm_buf_") || named("shipm_init_") || named("shipm_rets_")
+    numbered("shipm_in_")
+        || numbered("shipm_buf_")
+        || numbered("shipm_end_")
+        || named("shipm_init_")
+        || named("shipm_rets_")
 }
 
 /// The bytes of a trace value, little-endian. Values without a bit
