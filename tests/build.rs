@@ -122,6 +122,35 @@ fn flags_into_the_repository_become_repository_relative() {
 }
 
 #[test]
+fn response_files_are_read_where_the_build_wrote_them() {
+    // CMake and others put long flag lists in an @file, which gcc reads
+    // (nested ones too); so does shipm, or their header folders are lost.
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("flags.rsp"), "-Iinc -DX=1 '-DY=a b' @more.rsp\n").unwrap();
+    std::fs::write(dir.path().join("more.rsp"), "-std=c11\n").unwrap();
+    let db_path = dir.path().join("compile_commands.json");
+    let entry = serde_json::json!([{
+        "directory": dir.path().display().to_string(),
+        "file": "a.c",
+        "command": "cc @flags.rsp -c a.c",
+    }]);
+    std::fs::write(&db_path, entry.to_string()).unwrap();
+    let db = CompileDb::load(&db_path, dir.path()).unwrap();
+    assert_eq!(db.flags_for("a.c").unwrap(), strings(&["-Iinc", "-DX=1", "-DY=a b", "-std=c11"]));
+}
+
+#[test]
+fn cflags_read_response_files_and_leave_plugins_out() {
+    // A gcc plugin acts on compiling, never on preprocessing, and would load
+    // code from a file the sandbox does not hold.
+    let dir = tempfile::tempdir().unwrap();
+    let rsp = dir.path().join("cflags.rsp");
+    std::fs::write(&rsp, "-DFROM_FILE -Iinc\n").unwrap();
+    let cflags = format!("-fplugin=/opt/p.so -fplugin-arg-p-key=v -DZ '@{}'", rsp.display());
+    assert_eq!(build_info(None, Some(&cflags), "a.c"), BuildInfo::Flags(strings(&["-DZ", "-DFROM_FILE", "-Iinc"])));
+}
+
+#[test]
 fn missing_database_file_is_an_error_naming_it() {
     let err = CompileDb::load(Path::new("/no/such/compile_commands.json"), Path::new("/x")).unwrap_err();
     assert!(format!("{err:#}").contains("compile_commands.json"));
@@ -244,6 +273,19 @@ mod linux {
         let out = pp(dir.path(), "a.c", &[], None).unwrap();
         assert!(out.contains("int l = 0;"), "{out}");
         assert!(out.contains(r#"d = "Jan  1 1970", *t = "00:00:00", *s = "Thu Jan  1 00:00:00 1970";"#), "{out}");
+    }
+
+    #[test]
+    fn a_specs_file_outside_the_repository_is_read() {
+        // -specs=/path names a file gcc reads; the sandbox must hold it.
+        let root = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let specs = elsewhere.path().join("board.specs");
+        fs::write(&specs, "").unwrap();
+        let worktree = tempfile::tempdir().unwrap();
+        let args = vec![format!("-specs={}", specs.display()), "a.c".into()];
+        let reads = sandbox_reads(&args, worktree.path(), root.path(), &CheckoutFiles::default());
+        assert_eq!(reads, vec![elsewhere.path().to_path_buf()]);
     }
 
     #[test]

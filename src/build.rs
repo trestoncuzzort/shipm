@@ -29,7 +29,7 @@ pub enum BuildInfo {
 /// followed by `cflags`; `Missing` when neither says anything.
 pub fn build_info(db: Option<&CompileDb>, cflags: Option<&str>, repo_relative: &str) -> BuildInfo {
     let from_db = db.and_then(|d| d.flags_for(repo_relative));
-    let extra = cflags.map(split_command);
+    let extra = cflags.map(cflag_words);
     match (from_db, extra) {
         (None, None) => BuildInfo::Missing,
         (Some(mut flags), extra) => {
@@ -38,6 +38,36 @@ pub fn build_info(db: Option<&CompileDb>, cflags: Option<&str>, repo_relative: &
         }
         (None, Some(extra)) => BuildInfo::Flags(extra),
     }
+}
+
+/// The words of `--cflags`: each `@file` replaced by the words in it (read
+/// from the current folder, as the shell that ran shipm would), and gcc
+/// plugins (`-fplugin=`, `-fplugin-arg-`) left out: they act on compiling,
+/// never on preprocessing, and would load code from a file the sandbox does
+/// not hold.
+fn cflag_words(cflags: &str) -> Vec<String> {
+    let mut words = expand_response_files(split_command(cflags), Path::new("."));
+    words.retain(|w| !w.starts_with("-fplugin"));
+    words
+}
+
+/// `args` with each `@file` word replaced by the words in that file, read
+/// relative to `dir`, as gcc reads a response file (nested ones too, eight
+/// deep). A file that cannot be read stays a word, and gcc then names it.
+fn expand_response_files(args: Vec<String>, dir: &Path) -> Vec<String> {
+    fn expand(args: Vec<String>, dir: &Path, depth: u32, out: &mut Vec<String>) {
+        for arg in args {
+            let text =
+                arg.strip_prefix('@').filter(|_| depth < 8).and_then(|f| std::fs::read_to_string(dir.join(f)).ok());
+            match text {
+                Some(text) => expand(split_command(&text), dir, depth + 1, out),
+                None => out.push(arg),
+            }
+        }
+    }
+    let mut out = Vec::new();
+    expand(args, dir, 0, &mut out);
+    out
 }
 
 /// Flags whose value is a directory searched for headers.
@@ -84,6 +114,8 @@ impl CompileDb {
                     (None, Some(c)) => split_command(&c),
                     (None, None) => Vec::new(),
                 };
+                // A response file is read from the folder the build ran in.
+                let args = expand_response_files(args, Path::new(&e.directory));
                 let directory = posix(&e.directory);
                 let abs = join_norm(&directory, &posix(&e.file));
                 Entry { file: relative_to(&root, &abs).unwrap_or(abs), directory, args }
@@ -324,7 +356,7 @@ pub fn sandbox_reads(args: &[String], worktree: &Path, root: &Path, files: &Chec
     let stays_inside = |p: &Path| p.canonicalize().is_ok_and(|real| real.starts_with(&real_root));
     let mut reads = BTreeSet::new();
     for arg in args {
-        let text = ["-I", "-isystem", "-iquote", "-idirafter"]
+        let text = ["-I", "-isystem", "-iquote", "-idirafter", "-specs=", "--specs="]
             .iter()
             .find_map(|flag| arg.strip_prefix(flag).filter(|rest| rest.starts_with('/')))
             .unwrap_or(arg);
