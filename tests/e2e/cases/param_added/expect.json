@@ -1,0 +1,1 @@
+{"function": "scale", "outcome": "unknown", "reason_starts_with": "signature changed: int scale(int v) became int scale(int v, int k)"}

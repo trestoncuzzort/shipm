@@ -1,6 +1,22 @@
 use std::path::Path;
 
-use shipm::cbmc::{parse_json, InputValue, Property, Status};
+use shipm::cbmc::{parse_json, type_conflict, InputValue, Property, Status};
+
+#[test]
+fn a_type_conflict_reads_as_what_changed() {
+    // goto-cc's own words, from a struct that gained a member and a global
+    // that went from int to long between the versions.
+    let function = "goto-cc failed:   signed int y;\n}\nold.c:2:1: error: conflicting function declarations \
+                    'sum__shipm_old'\nold definition in module 'new' file new.c line 11";
+    assert_eq!(
+        type_conflict(function, "sum").as_deref(),
+        Some("signature changed: a type it uses is defined differently in each version")
+    );
+    let global = "goto-cc failed: old.c:1:1: error: conflicting types for variable 'total__shipm_old'\nold \
+                  definition in module 'new' file new.c line 13";
+    assert_eq!(type_conflict(global, "add").as_deref(), Some("global total has a different type in each version"));
+    assert_eq!(type_conflict("goto-cc failed: new.c:3:1: error: syntax error", "add"), None);
+}
 
 fn fixture(name: &str) -> Vec<Property> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/cbmc").join(name);

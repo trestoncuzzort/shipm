@@ -7,7 +7,7 @@
 
 use std::fmt::Write as _;
 
-use crate::ctypes::{declare, global_kind, is_length_name, is_unsigned, GlobalKind, Kind, Typedefs};
+use crate::ctypes::{declare, global_kind, is_length_name, is_unsigned, unqualified, GlobalKind, Kind, Typedefs};
 use crate::model::{CFunction, Unsupported};
 use crate::rename::OLD_SUFFIX;
 
@@ -84,6 +84,41 @@ fn cursor_local(type_text: &str, name: &str) -> String {
     }
 }
 
+/// Why the old copy cannot be called the way the new one is, or `None`. The
+/// harness calls both with the new version's parameter list, so both must
+/// take and return the same types; names, spacing and qualifiers aside.
+pub fn signature_change(old: &CFunction, new: &CFunction) -> Option<String> {
+    let types = |f: &CFunction| {
+        let mut types = vec![unqualified(&f.return_type)];
+        types.extend(f.params.iter().map(|p| unqualified(&p.type_text)));
+        types
+    };
+    (types(old) != types(new)).then(|| {
+        format!(
+            "signature changed: {} {}({}) became {} {}({})",
+            old.return_type,
+            old.name,
+            param_list(old),
+            new.return_type,
+            new.name,
+            param_list(new)
+        )
+    })
+}
+
+/// The parameters as a declaration lists them: `int v, int k`, or `void`.
+fn param_list(f: &CFunction) -> String {
+    if f.params.is_empty() {
+        return "void".to_string();
+    }
+    let params: Vec<String> = f
+        .params
+        .iter()
+        .map(|p| if p.type_text == "..." { "...".to_string() } else { declare(&p.type_text, &p.name) })
+        .collect();
+    params.join(", ")
+}
+
 /// The harness for `f`. Parameters that are integers or floats get one
 /// shared input each, pointers to them a buffer per copy with the same
 /// starting bytes; tracked globals start from the same value in both
@@ -158,12 +193,7 @@ pub fn generate(f: &CFunction, globals: &[Global], bounds: &Bounds, types: &Type
         f.name
     );
     s.push_str("#include \"harness_runtime.h\"\nint shipm_side;\nint shipm_stub_used;\n");
-    let params = if f.params.is_empty() {
-        "void".to_string()
-    } else {
-        f.params.iter().map(|p| declare(&p.type_text, &p.name)).collect::<Vec<_>>().join(", ")
-    };
-    let _ = writeln!(s, "{} {}{OLD_SUFFIX}({params});", f.return_type, f.name);
+    let _ = writeln!(s, "{} {}{OLD_SUFFIX}({});", f.return_type, f.name, param_list(f));
     for g in &tracked {
         let name = &g.name;
         if !g.defined_in_new {

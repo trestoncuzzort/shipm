@@ -154,6 +154,23 @@ fn line_macro() {
 }
 
 #[test]
+fn param_added() {
+    // The old copy cannot be called with the new parameter list.
+    run_case("param_added");
+}
+
+#[test]
+fn global_type_changed() {
+    run_case("global_type_changed");
+}
+
+#[test]
+fn struct_layout_changed() {
+    // Same text in the signature, a different struct behind it.
+    run_case("struct_layout_changed");
+}
+
+#[test]
 fn only_compares_the_one_function_named() {
     let dir = fixture_repo("off_by_one");
     let opts = |name: &str| shipm::check::Options {

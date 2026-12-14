@@ -2,7 +2,7 @@ use std::path::Path;
 
 use shipm::cfuncs::functions;
 use shipm::ctypes::{classify, global_kind, GlobalKind, Kind, Typedefs};
-use shipm::harness::{generate, Bounds, Global};
+use shipm::harness::{generate, signature_change, Bounds, Global};
 use shipm::model::{CFunction, Unsupported};
 
 fn int(t: &str) -> Kind {
@@ -131,6 +131,36 @@ fn only_function(src: &str) -> CFunction {
 
 fn gen(src: &str, globals: &[Global]) -> Result<String, Unsupported> {
     generate(&only_function(src), globals, &Bounds::default(), &Typedefs::default())
+}
+
+#[test]
+fn a_changed_parameter_list_is_a_signature_change() {
+    // The old copy would be called with the new list: a new parameter, or a
+    // wider one, means nothing to it.
+    let old = only_function("int scale(int v) { return v * 3; }");
+    let added = only_function("int scale(int v, int k) { return v * k; }");
+    assert_eq!(
+        signature_change(&old, &added).as_deref(),
+        Some("signature changed: int scale(int v) became int scale(int v, int k)")
+    );
+    let widened = only_function("long scale(long v) { return v * 3; }");
+    assert_eq!(
+        signature_change(&old, &widened).as_deref(),
+        Some("signature changed: int scale(int v) became long scale(long v)")
+    );
+    let none = only_function("int tick() { return 1; }");
+    let some = only_function("int tick(int step) { return step; }");
+    assert_eq!(
+        signature_change(&none, &some).as_deref(),
+        Some("signature changed: int tick(void) became int tick(int step)")
+    );
+}
+
+#[test]
+fn names_spacing_and_qualifiers_are_not_a_signature_change() {
+    let old = only_function("int count(char *s, unsigned n) { return 0; }");
+    let new = only_function("int count(const char* text, unsigned  limit) { return 0; }");
+    assert_eq!(signature_change(&old, &new), None);
 }
 
 #[test]

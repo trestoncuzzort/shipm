@@ -237,6 +237,14 @@ pub fn is_unsigned(c_type: &str) -> bool {
         || matches!(c_type, "size_t" | "uintptr_t" | "uintmax_t" | "char16_t" | "char32_t" | "wint_t")
 }
 
+/// Type text without its qualifiers and with regular spacing: `const char*`
+/// and `char *` both give `char *`. What a value is, for telling whether two
+/// versions of a function take the same arguments.
+pub fn unqualified(type_text: &str) -> String {
+    let spaced = type_text.replace('*', " * ");
+    spaced.split_whitespace().filter(|w| !QUALIFIERS.contains(w)).collect::<Vec<_>>().join(" ")
+}
+
 /// Whether a parameter's name says it holds a length or a count: `n`, or a
 /// name ending in len, length, size, count, cap, capacity, bytes or sz.
 pub fn is_length_name(name: &str) -> bool {

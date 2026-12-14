@@ -12,6 +12,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde_json::Value;
 
 use crate::harness::Bounds;
+use crate::rename::OLD_SUFFIX;
 use crate::sandbox;
 use crate::tools::Toolchain;
 
@@ -107,6 +108,20 @@ pub fn undefined_functions(tc: &Toolchain, workdir: &Path, files: &[PathBuf]) ->
         .filter(|l| !l.is_empty() && !l.starts_with("Reading GOTO program"))
         .map(str::to_string)
         .collect())
+}
+
+/// What a goto-cc error says about the two versions, when it is a type
+/// conflict between them; `None` for any other error. The harness declares
+/// the old copy of `target`, and of each compared global, with the new
+/// version's types, so goto-cc refuses the link when a type they use (a
+/// typedef, a structure) is defined differently in the old unit.
+pub fn type_conflict(error: &str, target: &str) -> Option<String> {
+    if error.contains(&format!("conflicting function declarations '{target}{OLD_SUFFIX}'")) {
+        return Some("signature changed: a type it uses is defined differently in each version".into());
+    }
+    let after = error.split("conflicting types for variable '").nth(1)?;
+    let global = after.split('\'').next()?.strip_suffix(OLD_SUFFIX)?;
+    Some(format!("global {global} has a different type in each version"))
 }
 
 /// Compiles `files` (paths relative to `workdir`) with goto-cc and runs

@@ -242,8 +242,11 @@ impl Run<'_> {
         let Some(f) = functions(&new)?.into_iter().find(|f| f.name == name) else {
             return Ok(Compared::unknown("not found in the head revision after preprocessing"));
         };
-        if !functions(&old)?.iter().any(|f| f.name == name) {
+        let Some(old_f) = functions(&old)?.into_iter().find(|f| f.name == name) else {
             return Ok(Compared::unknown("not found in the base revision after preprocessing"));
+        };
+        if let Some(why) = harness::signature_change(&old_f, &f) {
+            return Ok(Compared::unknown(why));
         }
         let types = Typedefs::from_unit(&new)?;
         let old_unit = Unit::parse(old)?;
@@ -294,7 +297,15 @@ impl Run<'_> {
 
         let mut used = new_unit.names_used(name);
         used.extend(old_unit.names_used(name));
-        let undefined = cbmc::undefined_functions(&self.tc, dir, &files)?;
+        // The first link of both units: where a type that differs between
+        // the versions shows.
+        let undefined = match cbmc::undefined_functions(&self.tc, dir, &files) {
+            Ok(undefined) => undefined,
+            Err(e) => match cbmc::type_conflict(&format!("{e:#}"), name) {
+                Some(why) => return Ok(Compared::unknown(why)),
+                None => return Err(e),
+            },
+        };
         let outside = stubs::outside_functions(&undefined, &used);
         let library_models = stubs::library_models(&undefined, &used);
         let stand_in_text = match stubs::generate(&outside, &new_text, bounds, &types) {

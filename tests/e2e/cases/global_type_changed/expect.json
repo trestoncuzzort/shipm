@@ -1,0 +1,1 @@
+{"function": "add", "outcome": "unknown", "reason_starts_with": "global total has a different type in each version"}
