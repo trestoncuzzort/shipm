@@ -125,10 +125,9 @@ pub fn check(opts: &Options, progress: &mut dyn FnMut(&str)) -> Result<Checked> 
                     removed.push(fref);
                     continue;
                 }
-                FunctionChange::NoTokenChange => Compared::outcome(Outcome::Same {
-                    bounded: false,
-                    reason: Some("no token change".into()),
-                }),
+                FunctionChange::NoTokenChange => {
+                    Compared::outcome(Outcome::Same { bounded: false, reason: Some("no token change".into()) })
+                }
                 FunctionChange::Modified if run.started.elapsed() > opts.run_cap => Compared::unknown("run cap"),
                 FunctionChange::Modified => run.compare(&fc.path, &fc.old_path, &cf.name),
             };
@@ -143,7 +142,10 @@ pub fn check(opts: &Options, progress: &mut dyn FnMut(&str)) -> Result<Checked> 
                 return_type: signature.map(|f| f.return_type.clone()).unwrap_or_default(),
                 parameters: signature
                     .map(|f| {
-                        f.params.iter().map(|p| Parameter { name: p.name.clone(), c_type: p.type_text.clone() }).collect()
+                        f.params
+                            .iter()
+                            .map(|p| Parameter { name: p.name.clone(), c_type: p.type_text.clone() })
+                            .collect()
                     })
                     .unwrap_or_default(),
                 harness_sha256: compared.harness.as_ref().map(|t| hex::encode(Sha256::digest(t.as_bytes()))),

@@ -12,7 +12,11 @@ use shipm::receipt::FunctionRef;
 use shipm::report;
 
 #[derive(Parser)]
-#[command(name = "shipm", version, about = "Shows what a change does to a C program's behaviour, function by function.")]
+#[command(
+    name = "shipm",
+    version,
+    about = "Shows what a change does to a C program's behaviour, function by function."
+)]
 struct Cli {
     #[command(subcommand)]
     command: Commands,

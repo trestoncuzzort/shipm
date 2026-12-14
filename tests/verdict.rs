@@ -111,12 +111,10 @@ fn difference_that_needs_a_stand_in_is_conditional() {
 #[test]
 fn unreproduced_difference_is_unknown() {
     let cbmc = result(vec![check(1, "shipm.return", Status::Failure)]);
-    assert_eq!(
-        decide_with(&cbmc, |_, _| Ok(clean(&[]))).0,
-        Outcome::Unknown { reason: "not reproduced".into() }
-    );
+    assert_eq!(decide_with(&cbmc, |_, _| Ok(clean(&[]))).0, Outcome::Unknown { reason: "not reproduced".into() });
     // A replay that reports the check but had to guess an input proves nothing.
-    let doubtful = |_: &str, _| Ok(ReplayRun { problems: vec!["input shipm_in_0 missing".into()], ..clean(&["shipm.return"]) });
+    let doubtful =
+        |_: &str, _| Ok(ReplayRun { problems: vec!["input shipm_in_0 missing".into()], ..clean(&["shipm.return"]) });
     assert_eq!(decide_with(&cbmc, doubtful).0, Outcome::Unknown { reason: "not reproduced".into() });
 }
 
@@ -131,11 +129,16 @@ const OVERFLOW: &str = "UndefinedBehaviorSanitizer: signed integer overflow (new
 
 #[test]
 fn crash_only_in_the_new_copy_is_new_crash() {
-    let failed = prop("f.pointer_dereference.5", "dereference failure: pointer outside object bounds", "f", Status::Failure);
+    let failed =
+        prop("f.pointer_dereference.5", "dereference failure: pointer outside object bounds", "f", Status::Failure);
     let inputs = failed.inputs.clone();
     let cbmc = result(vec![failed]);
     let (outcome, calls) = decide_with(&cbmc, |_, side| {
-        Ok(if side == Side::New { crashed("AddressSanitizer: stack-buffer-overflow in f (new.c:9)") } else { clean(&[]) })
+        Ok(if side == Side::New {
+            crashed("AddressSanitizer: stack-buffer-overflow in f (new.c:9)")
+        } else {
+            clean(&[])
+        })
     });
     assert_eq!(
         outcome,
@@ -156,12 +159,15 @@ fn crash_in_both_copies_is_both_misbehave() {
 
 #[test]
 fn crash_only_in_the_old_copy_is_a_change_that_fixes_it() {
-    let failed =
-        prop("f__shipm_old.overflow.1", "arithmetic overflow on signed + in g__shipm_old + a", "f__shipm_old", Status::Failure);
+    let failed = prop(
+        "f__shipm_old.overflow.1",
+        "arithmetic overflow on signed + in g__shipm_old + a",
+        "f__shipm_old",
+        Status::Failure,
+    );
     let inputs = failed.inputs.clone();
     let cbmc = result(vec![failed]);
-    let (outcome, _) =
-        decide_with(&cbmc, |_, side| Ok(if side == Side::Old { crashed(OVERFLOW) } else { clean(&[]) }));
+    let (outcome, _) = decide_with(&cbmc, |_, side| Ok(if side == Side::Old { crashed(OVERFLOW) } else { clean(&[]) }));
     assert_eq!(
         outcome,
         Outcome::Changed {
@@ -189,10 +195,7 @@ fn timeout_is_unknown_time_cap() {
 #[test]
 fn undecided_check_is_never_same() {
     let cbmc = result(vec![check(1, "shipm.return", Status::Unknown)]);
-    assert_eq!(
-        decide_with(&cbmc, no_replay).0,
-        Outcome::Unknown { reason: "cbmc left shipm.return undecided".into() }
-    );
+    assert_eq!(decide_with(&cbmc, no_replay).0, Outcome::Unknown { reason: "cbmc left shipm.return undecided".into() });
 }
 
 #[test]
@@ -217,7 +220,8 @@ fn precedence_changed_over_both_misbehave_over_conditional() {
         check(1, "shipm.return", Status::Failure),
         prop("f.overflow.3", "arithmetic overflow", "f", Status::Failure),
     ]);
-    let changed_and_both = |id: &str, _| Ok(if id == "f.overflow.3" { crashed(OVERFLOW) } else { clean(&["shipm.return"]) });
+    let changed_and_both =
+        |id: &str, _| Ok(if id == "f.overflow.3" { crashed(OVERFLOW) } else { clean(&["shipm.return"]) });
     assert!(matches!(decide_with(&cbmc, changed_and_both).0, Outcome::Changed { .. }));
     let conditional_and_both = |id: &str, _| {
         Ok(if id == "f.overflow.3" {
@@ -234,7 +238,9 @@ fn crash_that_needs_a_stand_in_is_conditional() {
     let cbmc = result(vec![prop("f.pointer_dereference.1", "dereference failure", "f", Status::Failure)]);
     let (outcome, _) = decide_with(&cbmc, |_, side| {
         Ok(match side {
-            Side::New => ReplayRun { stub_used: true, ..crashed("AddressSanitizer: heap-buffer-overflow in f (new.c:9)") },
+            Side::New => {
+                ReplayRun { stub_used: true, ..crashed("AddressSanitizer: heap-buffer-overflow in f (new.c:9)") }
+            }
             _ => clean(&[]),
         })
     });

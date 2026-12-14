@@ -17,17 +17,27 @@ use crate::cfuncs::parse;
 pub enum Kind {
     /// Integer types, `bool`, `char` and enums; `c_type` is the type as
     /// written, without qualifiers.
-    Int { c_type: String },
+    Int {
+        c_type: String,
+    },
     /// `float` and `double` (not `long double`).
-    Float { c_type: String },
+    Float {
+        c_type: String,
+    },
     /// A pointer to an `Int`, `Float` or `void` type: a buffer.
-    Ptr { elem: String },
+    Ptr {
+        elem: String,
+    },
     /// A pointer to a pointer to an `Int`, `Float` or `void` type: a cursor
     /// the function moves along a buffer (`const char **p`).
-    Cursor { elem: String },
+    Cursor {
+        elem: String,
+    },
     /// A structure or union passed by value; `c_type` as written, without
     /// qualifiers. Its bytes are an input like any other.
-    Record { c_type: String },
+    Record {
+        c_type: String,
+    },
     Void,
     Unsupported(String),
 }
@@ -44,8 +54,17 @@ pub enum GlobalKind {
 
 /// Qualifiers that do not change what a value is for comparison.
 const QUALIFIERS: &[&str] = &[
-    "const", "volatile", "restrict", "__restrict", "__restrict__", "__const", "__const__", "__volatile",
-    "__volatile__", "_Atomic", "__extension__",
+    "const",
+    "volatile",
+    "restrict",
+    "__restrict",
+    "__restrict__",
+    "__const",
+    "__const__",
+    "__volatile",
+    "__volatile__",
+    "_Atomic",
+    "__extension__",
 ];
 
 /// Words that make up the built-in integer types.
@@ -54,8 +73,22 @@ const INT_WORDS: &[&str] =
 
 /// Common integer typedefs, for text read without the unit's typedefs.
 const KNOWN_INT_NAMES: &[&str] = &[
-    "size_t", "ssize_t", "ptrdiff_t", "intptr_t", "uintptr_t", "intmax_t", "uintmax_t", "wchar_t", "wint_t",
-    "char16_t", "char32_t", "off_t", "time_t", "pid_t", "__int128_t", "__uint128_t",
+    "size_t",
+    "ssize_t",
+    "ptrdiff_t",
+    "intptr_t",
+    "uintptr_t",
+    "intmax_t",
+    "uintmax_t",
+    "wchar_t",
+    "wint_t",
+    "char16_t",
+    "char32_t",
+    "off_t",
+    "time_t",
+    "pid_t",
+    "__int128_t",
+    "__uint128_t",
 ];
 
 /// Classifies type text without typedef information.
@@ -140,8 +173,7 @@ pub fn global_kind(decl: &str, types: &Typedefs) -> GlobalKind {
     let Some(d) = root.named_children(&mut cursor).find(|n| n.kind() == "declaration") else {
         return unreadable();
     };
-    let (Some(type_node), Some(mut node)) = (d.child_by_field_name("type"), d.child_by_field_name("declarator"))
-    else {
+    let (Some(type_node), Some(mut node)) = (d.child_by_field_name("type"), d.child_by_field_name("declarator")) else {
         return unreadable();
     };
     if node.kind() == "init_declarator" {
@@ -275,8 +307,7 @@ fn is_stdint(word: &str) -> bool {
     matches!(rest, "8_t" | "16_t" | "32_t" | "64_t")
 }
 
-const PREPROC_CONTAINERS: &[&str] =
-    &["preproc_if", "preproc_ifdef", "preproc_else", "preproc_elif", "preproc_elifdef"];
+const PREPROC_CONTAINERS: &[&str] = &["preproc_if", "preproc_ifdef", "preproc_else", "preproc_elif", "preproc_elifdef"];
 
 fn collect_typedefs(parent: Node, src: &[u8], map: &mut HashMap<String, Option<(Vec<String>, usize)>>) {
     let mut cursor = parent.walk();

@@ -49,9 +49,8 @@ mod linux {
     #[test]
     fn run_with_timeout_stops_children_too() {
         let start = Instant::now();
-        let done =
-            run_with_timeout(Command::new("sh").args(["-c", "sleep 10; echo late"]), Duration::from_millis(200))
-                .unwrap();
+        let done = run_with_timeout(Command::new("sh").args(["-c", "sleep 10; echo late"]), Duration::from_millis(200))
+            .unwrap();
         assert!(done.timed_out);
         assert!(start.elapsed() < Duration::from_secs(5), "a child kept the output pipe open");
         assert!(done.output.stdout.is_empty());

@@ -67,7 +67,11 @@ enum Arg {
 
 /// The element type a buffer of `elem` is made of: bytes for `void`.
 fn buffer_elem(elem: &str) -> String {
-    if elem == "void" { "unsigned char".to_string() } else { elem.to_string() }
+    if elem == "void" {
+        "unsigned char".to_string()
+    } else {
+        elem.to_string()
+    }
 }
 
 /// The type a cursor parameter of type `type_text` points to, as a
@@ -85,12 +89,7 @@ fn cursor_local(type_text: &str, name: &str) -> String {
 /// starting bytes; tracked globals start from the same value in both
 /// copies. After both copies run, the return values, the buffers, the
 /// tracked globals and the outside calls are compared.
-pub fn generate(
-    f: &CFunction,
-    globals: &[Global],
-    bounds: &Bounds,
-    types: &Typedefs,
-) -> Result<String, Unsupported> {
+pub fn generate(f: &CFunction, globals: &[Global], bounds: &Bounds, types: &Typedefs) -> Result<String, Unsupported> {
     let n = bounds.buf_len;
     let mut args = Vec::new();
     for (k, p) in f.params.iter().enumerate() {
@@ -194,7 +193,11 @@ pub fn generate(
                 }
                 let _ = writeln!(s, "  {elem} shipm_buf_{k}_old[{n}];");
                 if let Arg::Cursor { decl_type, .. } = arg {
-                    let _ = writeln!(s, "  {} = shipm_buf_{k}_old;", cursor_local(decl_type, &format!("shipm_cur_{k}_old")));
+                    let _ = writeln!(
+                        s,
+                        "  {} = shipm_buf_{k}_old;",
+                        cursor_local(decl_type, &format!("shipm_cur_{k}_old"))
+                    );
                     let _ = writeln!(s, "  {} = shipm_buf_{k};", cursor_local(decl_type, &format!("shipm_cur_{k}")));
                 }
             }
@@ -298,8 +301,11 @@ fn run_side(s: &mut String, copy: Copy, f: &CFunction, args: &[Arg], has_out: bo
     }
     for (k, arg) in args.iter().enumerate() {
         if let Arg::Cursor { label, .. } = arg {
-            let (at, cur, buf) =
-                (format!("shipm_at_{k}{buf_suffix}"), format!("shipm_cur_{k}{buf_suffix}"), format!("shipm_buf_{k}{buf_suffix}"));
+            let (at, cur, buf) = (
+                format!("shipm_at_{k}{buf_suffix}"),
+                format!("shipm_cur_{k}{buf_suffix}"),
+                format!("shipm_buf_{k}{buf_suffix}"),
+            );
             let _ = writeln!(s, "    {at} = SHIPM_OFFSET({cur}, {buf}, sizeof {buf});");
             let _ = writeln!(s, "    SHIPM_VALUE(\"cursor.{label}.{tag}\", &{at}, sizeof {at});");
         }

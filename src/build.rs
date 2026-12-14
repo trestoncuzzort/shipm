@@ -68,10 +68,8 @@ impl CompileDb {
     /// Reads a `compile_commands.json`. `repo_root` is the checkout its paths
     /// refer to.
     pub fn load(path: &Path, repo_root: &Path) -> Result<CompileDb> {
-        let text = std::fs::read_to_string(path)
-            .with_context(|| format!("reading {}", path.display()))?;
-        let raw: Vec<RawEntry> =
-            serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+        let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        let raw: Vec<RawEntry> = serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
         let root = posix(&repo_root.to_string_lossy());
         let entries = raw
             .into_iter()
@@ -104,8 +102,8 @@ impl CompileDb {
             if a == "-include-pch" {
                 // A precompiled header (clang): built for one tree, not ours.
                 args.next();
-            } else if let Some((flag, value)) = match_flag(a, DIR_FLAGS, &mut args)
-                .or_else(|| match_flag(a, FILE_FLAGS, &mut args))
+            } else if let Some((flag, value)) =
+                match_flag(a, DIR_FLAGS, &mut args).or_else(|| match_flag(a, FILE_FLAGS, &mut args))
             {
                 let path = self.rewrite(&entry.directory, &value);
                 if flag == "-I" {
@@ -164,11 +162,7 @@ pub fn preprocess(
     fallback_root: Option<&Path>,
 ) -> Result<String> {
     let args = preprocess_args(worktree, file, flags, fallback_root);
-    let out = Command::new(cc)
-        .args(&args)
-        .current_dir(worktree)
-        .output()
-        .with_context(|| format!("running {cc}"))?;
+    let out = Command::new(cc).args(&args).current_dir(worktree).output().with_context(|| format!("running {cc}"))?;
     if !out.status.success() {
         bail!("preprocessing {file} failed: {}", first_lines(&out.stderr));
     }

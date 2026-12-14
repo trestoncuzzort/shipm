@@ -54,7 +54,8 @@ fn first_line_counts_each_outcome_most_serious_first() {
 #[test]
 fn changed_entry_reads_as_a_call_with_both_results() {
     let input = InputValue { name: "shipm_in_0".into(), bytes_hex: "08000000".into() };
-    let r = receipt(vec![function("clamp", changed(&["shipm.return"], vec![input], Some("07000000"), Some("08000000")))]);
+    let r =
+        receipt(vec![function("clamp", changed(&["shipm.return"], vec![input], Some("07000000"), Some("08000000")))]);
     let text = markdown(&r);
     assert!(
         text.contains(
@@ -89,7 +90,10 @@ fn a_conditional_crash_reads_as_a_crash() {
 fn bounds_are_printed_beside_same() {
     let text = markdown(&receipt(vec![function("f", Outcome::Same { bounded: true, reason: None })]));
     assert!(text.contains("- `f` in `src/a.c` (bounded)"), "{text}");
-    assert!(text.contains("loops unwound up to 17 times, 8 elements behind each pointer parameter, 8 answers"), "{text}");
+    assert!(
+        text.contains("loops unwound up to 17 times, 8 elements behind each pointer parameter, 8 answers"),
+        "{text}"
+    );
 }
 
 #[test]

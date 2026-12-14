@@ -66,9 +66,19 @@ pub struct CbmcResult {
 pub fn flags(bounds: &Bounds) -> Vec<String> {
     let unwind = bounds.unwind.to_string();
     [
-        "--function", "shipm_harness", "--unwind", &unwind, "--unwinding-assertions",
-        "--unwindset", "memcmp.0:1025", "--bounds-check", "--pointer-check",
-        "--div-by-zero-check", "--signed-overflow-check", "--json-ui", "--trace",
+        "--function",
+        "shipm_harness",
+        "--unwind",
+        &unwind,
+        "--unwinding-assertions",
+        "--unwindset",
+        "memcmp.0:1025",
+        "--bounds-check",
+        "--pointer-check",
+        "--div-by-zero-check",
+        "--signed-overflow-check",
+        "--json-ui",
+        "--trace",
     ]
     .iter()
     .map(|s| s.to_string())
@@ -102,7 +112,13 @@ pub fn undefined_functions(tc: &Toolchain, workdir: &Path, files: &[PathBuf]) ->
 /// Compiles `files` (paths relative to `workdir`) with goto-cc and runs
 /// CBMC on them in the sandbox, with its memory capped and stopped at
 /// `timeout`.
-pub fn run(tc: &Toolchain, workdir: &Path, files: &[PathBuf], bounds: &Bounds, timeout: Duration) -> Result<CbmcResult> {
+pub fn run(
+    tc: &Toolchain,
+    workdir: &Path,
+    files: &[PathBuf],
+    bounds: &Bounds,
+    timeout: Duration,
+) -> Result<CbmcResult> {
     goto_cc(tc, workdir, files, "harness.goto")?;
     let mut argv = vec![path(&tc.prlimit), format!("--as={MEMORY_CAP_BYTES}"), "--".into(), path(&tc.cbmc)];
     argv.push("harness.goto".into());
@@ -153,12 +169,7 @@ pub fn parse_json(text: &str) -> Result<Vec<Property>> {
         }
         bail!("cbmc reported no results: {}", errors.join("; "));
     };
-    results
-        .as_array()
-        .ok_or_else(|| anyhow!("cbmc's result is not a list"))?
-        .iter()
-        .map(property)
-        .collect()
+    results.as_array().ok_or_else(|| anyhow!("cbmc's result is not a list"))?.iter().map(property).collect()
 }
 
 fn property(p: &Value) -> Result<Property> {
@@ -170,12 +181,8 @@ fn property(p: &Value) -> Result<Property> {
         "FAILURE" => Status::Failure,
         _ => Status::Unknown,
     };
-    let function = p
-        .get("sourceLocation")
-        .and_then(|l| l.get("function"))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
+    let function =
+        p.get("sourceLocation").and_then(|l| l.get("function")).and_then(Value::as_str).unwrap_or("").to_string();
     let inputs = match p.get("trace").and_then(Value::as_array) {
         Some(trace) if status == Status::Failure => trace_inputs(trace),
         _ => Vec::new(),
@@ -205,9 +212,8 @@ fn trace_inputs(trace: &[Value]) -> Vec<InputValue> {
 }
 
 fn is_input_name(lhs: &str) -> bool {
-    let numbered = |prefix: &str| {
-        lhs.strip_prefix(prefix).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-    };
+    let numbered =
+        |prefix: &str| lhs.strip_prefix(prefix).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
     let named = |prefix: &str| {
         lhs.strip_prefix(prefix)
             .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))

@@ -168,8 +168,7 @@ fn replay_build_failure_names_the_compiler_error() {
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("harness_runtime.h"), RUNTIME_H).unwrap();
     fs::write(dir.path().join("new.c"), "int f(void) { return undeclared_name; }\n").unwrap();
-    let err = replay::build(&tc, dir.path(), &[PathBuf::from("new.c")], Duration::from_secs(120))
-        .unwrap_err()
-        .to_string();
+    let err =
+        replay::build(&tc, dir.path(), &[PathBuf::from("new.c")], Duration::from_secs(120)).unwrap_err().to_string();
     assert!(err.contains("undeclared_name"), "{err}");
 }

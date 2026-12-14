@@ -131,11 +131,10 @@ impl Unit {
     }
 
     pub fn reachable(&self, root: &str) -> Reach {
-        let by_name: HashMap<&str, Vec<&FnDef>> =
-            self.functions.iter().fold(HashMap::new(), |mut map, f| {
-                map.entry(f.name.as_str()).or_default().push(f);
-                map
-            });
+        let by_name: HashMap<&str, Vec<&FnDef>> = self.functions.iter().fold(HashMap::new(), |mut map, f| {
+            map.entry(f.name.as_str()).or_default().push(f);
+            map
+        });
         let mut reach = Reach::default();
         if !by_name.contains_key(root) {
             return reach;
@@ -197,12 +196,7 @@ impl Unit {
     /// variables), so code in another unit can link to them. Other names
     /// keep their specifiers.
     pub fn strip_static(&self, names: &[&str]) -> String {
-        let mut spans: Vec<Span> = names
-            .iter()
-            .filter_map(|n| self.linkage.get(*n))
-            .flatten()
-            .copied()
-            .collect();
+        let mut spans: Vec<Span> = names.iter().filter_map(|n| self.linkage.get(*n)).flatten().copied().collect();
         spans.sort_by_key(|s| s.start);
         let mut out = String::with_capacity(self.text.len());
         let mut last = 0;
@@ -235,8 +229,7 @@ struct Index {
 
 /// Kinds that hold file-scope items inside preprocessor conditionals (only
 /// in unpreprocessed text, as in tests).
-const PREPROC_CONTAINERS: &[&str] =
-    &["preproc_if", "preproc_ifdef", "preproc_else", "preproc_elif", "preproc_elifdef"];
+const PREPROC_CONTAINERS: &[&str] = &["preproc_if", "preproc_ifdef", "preproc_else", "preproc_elif", "preproc_elifdef"];
 
 impl Index {
     fn items(&mut self, parent: Node, src: &[u8]) {
@@ -246,10 +239,8 @@ impl Index {
                 "function_definition" => {
                     if let Some(name) = function_name(item, src) {
                         self.add_linkage(&name, item, src);
-                        self.functions.push(FnDef {
-                            name,
-                            span: Span { start: item.start_byte(), end: item.end_byte() },
-                        });
+                        self.functions
+                            .push(FnDef { name, span: Span { start: item.start_byte(), end: item.end_byte() } });
                     }
                 }
                 "declaration" => self.declaration(item, src),
@@ -281,14 +272,10 @@ impl Index {
             }
             let declarator = text(src, inner.start_byte(), inner.end_byte());
             if is_extern && !has_init {
-                self.externs
-                    .entry(name)
-                    .or_insert_with(|| format!("{} {declarator};", prefix.trim_end()));
+                self.externs.entry(name).or_insert_with(|| format!("{} {declarator};", prefix.trim_end()));
             } else {
                 let prefix = if is_extern { prefix.replacen("extern", "", 1) } else { prefix.to_string() };
-                self.definitions
-                    .entry(name)
-                    .or_insert_with(|| format!("{} {declarator};", prefix.trim()));
+                self.definitions.entry(name).or_insert_with(|| format!("{} {declarator};", prefix.trim()));
             }
         }
     }
@@ -308,10 +295,7 @@ impl Index {
             while matches!(src.get(end), Some(b' ' | b'\t')) {
                 end += 1;
             }
-            self.linkage
-                .entry(name.to_string())
-                .or_default()
-                .push(Span { start: child.start_byte(), end });
+            self.linkage.entry(name.to_string()).or_default().push(Span { start: child.start_byte(), end });
         }
     }
 }

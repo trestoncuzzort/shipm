@@ -67,8 +67,13 @@ pub fn build(tc: &Toolchain, workdir: &Path, files: &[PathBuf], timeout: Duratio
     let mut argv: Vec<String> = [
         // -fno-builtin: a call reaches the stand-in or the C library, never
         // a copy the compiler expanded in place.
-        "-g", "-O0", "-fno-omit-frame-pointer", "-fno-builtin", "-fsanitize=address,undefined",
-        "-fno-sanitize-recover=undefined", "-DSHIPM_REPLAY",
+        "-g",
+        "-O0",
+        "-fno-omit-frame-pointer",
+        "-fno-builtin",
+        "-fsanitize=address,undefined",
+        "-fno-sanitize-recover=undefined",
+        "-DSHIPM_REPLAY",
     ]
     .iter()
     .map(|s| s.to_string())

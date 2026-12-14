@@ -98,7 +98,14 @@ fn no_stand_ins_still_defines_hooks() {
 #[test]
 fn outside_functions_keep_library_models_and_drop_unused() {
     let undefined = set(&[
-        "ext", "memcpy", "strlen", "__CPROVER_assert", "shipm_stubs_begin", "rand", "__builtin_expect", "log_it",
+        "ext",
+        "memcpy",
+        "strlen",
+        "__CPROVER_assert",
+        "shipm_stubs_begin",
+        "rand",
+        "__builtin_expect",
+        "log_it",
     ]);
     let used = set(&["ext", "memcpy", "strlen", "a", "x", "log_it", "__builtin_expect"]);
     assert_eq!(outside_functions(&undefined, &used), vec!["ext".to_string(), "log_it".to_string()]);

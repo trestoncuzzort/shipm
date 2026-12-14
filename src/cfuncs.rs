@@ -10,9 +10,7 @@ use crate::model::{CFunction, CParam};
 /// recovers, and callers decide what an error node means for them.
 pub fn parse(src: &str) -> Result<Tree> {
     let mut parser = Parser::new();
-    parser
-        .set_language(&tree_sitter_c::LANGUAGE.into())
-        .map_err(|e| anyhow!("loading the C grammar: {e}"))?;
+    parser.set_language(&tree_sitter_c::LANGUAGE.into()).map_err(|e| anyhow!("loading the C grammar: {e}"))?;
     parser.parse(src, None).ok_or_else(|| anyhow!("the C parser returned no tree"))
 }
 
@@ -39,8 +37,7 @@ pub fn prototypes(src: &str) -> Result<Vec<CFunction>> {
 }
 
 /// Kinds that hold file-scope items inside preprocessor conditionals.
-const PREPROC_CONTAINERS: &[&str] =
-    &["preproc_if", "preproc_ifdef", "preproc_else", "preproc_elif", "preproc_elifdef"];
+const PREPROC_CONTAINERS: &[&str] = &["preproc_if", "preproc_ifdef", "preproc_else", "preproc_elif", "preproc_elifdef"];
 
 fn collect(node: Node, src: &[u8], out: &mut Vec<CFunction>) {
     let mut cursor = node.walk();
@@ -88,9 +85,8 @@ fn prototype(decl: Node, declarator: Node, src: &[u8]) -> Option<CFunction> {
         }
     };
     let mut cursor = decl.walk();
-    let is_static = decl
-        .children(&mut cursor)
-        .any(|c| c.kind() == "storage_class_specifier" && text(c, src) == "static");
+    let is_static =
+        decl.children(&mut cursor).any(|c| c.kind() == "storage_class_specifier" && text(c, src) == "static");
     let params = fd.child_by_field_name("parameters").map(|list| parameters(list, src)).unwrap_or_default();
     Some(CFunction {
         name,
@@ -114,15 +110,11 @@ fn function(def: Node, src: &[u8]) -> Option<CFunction> {
     let name = identifier_in(decl.child_by_field_name("declarator")?, src)?;
 
     let mut cursor = def.walk();
-    let is_static = def
-        .children(&mut cursor)
-        .any(|c| c.kind() == "storage_class_specifier" && text(c, src) == "static");
+    let is_static =
+        def.children(&mut cursor).any(|c| c.kind() == "storage_class_specifier" && text(c, src) == "static");
     let base = type_words(def, src);
 
-    let params = decl
-        .child_by_field_name("parameters")
-        .map(|list| parameters(list, src))
-        .unwrap_or_default();
+    let params = decl.child_by_field_name("parameters").map(|list| parameters(list, src)).unwrap_or_default();
 
     Some(CFunction {
         name,
@@ -225,8 +217,7 @@ fn parameter(decl: Node, src: &[u8]) -> CParam {
                 name = text(n, src);
                 node = None;
             }
-            "pointer_declarator" | "abstract_pointer_declarator" | "array_declarator"
-            | "abstract_array_declarator" => {
+            "pointer_declarator" | "abstract_pointer_declarator" | "array_declarator" | "abstract_array_declarator" => {
                 depth += 1;
                 node = n.child_by_field_name("declarator");
             }

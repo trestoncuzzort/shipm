@@ -99,8 +99,6 @@ impl Receipt {
 
     /// Whether any function changed or newly crashes: what `--fail-on-change` fails on.
     pub fn has_change(&self) -> bool {
-        self.functions
-            .iter()
-            .any(|f| matches!(f.outcome, Outcome::Changed { .. } | Outcome::NewCrash { .. }))
+        self.functions.iter().any(|f| matches!(f.outcome, Outcome::Changed { .. } | Outcome::NewCrash { .. }))
     }
 }

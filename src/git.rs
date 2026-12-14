@@ -46,8 +46,17 @@ impl Repo {
         run_git(
             &self.root,
             &[
-                "diff", "-U0", "-M", "--no-color", "--no-ext-diff", "--src-prefix=a/",
-                "--dst-prefix=b/", base, head, "--", "*.c",
+                "diff",
+                "-U0",
+                "-M",
+                "--no-color",
+                "--no-ext-diff",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
+                base,
+                head,
+                "--",
+                "*.c",
             ],
         )
     }
@@ -109,11 +118,7 @@ fn run_git(dir: &Path, args: &[&str]) -> Result<String> {
         .output()
         .context("running git (is it installed?)")?;
     if !out.status.success() {
-        bail!(
-            "git {} failed: {}",
-            args.join(" "),
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
+        bail!("git {} failed: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim());
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }

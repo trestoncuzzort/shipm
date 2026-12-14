@@ -42,13 +42,11 @@ impl Toolchain {
             .ok_or_else(|| anyhow!("cbmc not found on PATH: shipm needs CBMC {PINNED_CBMC} ({install})"))?;
         let version = cbmc_version(&cbmc)?;
         if version != PINNED_CBMC {
-            bail!(
-                "found CBMC {version} at {}, but shipm is pinned to CBMC {PINNED_CBMC} ({install})",
-                cbmc.display()
-            );
+            bail!("found CBMC {version} at {}, but shipm is pinned to CBMC {PINNED_CBMC} ({install})", cbmc.display());
         }
         let need = |tool: &str, why: &str| {
-            which(tool, path).ok_or_else(|| anyhow!("{tool} not found on PATH: {why} (CBMC {PINNED_CBMC} setup: {install})"))
+            which(tool, path)
+                .ok_or_else(|| anyhow!("{tool} not found on PATH: {why} (CBMC {PINNED_CBMC} setup: {install})"))
         };
         Ok(Toolchain {
             cbmc,

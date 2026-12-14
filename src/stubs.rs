@@ -19,11 +19,51 @@ use crate::model::{CFunction, Unsupported};
 /// memory through their arguments, or allocate it, so a stand-in that only
 /// returns a number would get them wrong; CBMC models them exactly.
 const LIBRARY_MODELS: &[&str] = &[
-    "memcpy", "memmove", "memset", "memcmp", "memchr", "strlen", "strnlen", "strcmp", "strncmp",
-    "strcasecmp", "strncasecmp", "strcpy", "strncpy", "strcat", "strncat", "strchr", "strrchr", "strstr",
-    "strdup", "malloc", "calloc", "realloc", "free", "abs", "labs", "llabs", "isalnum", "isalpha",
-    "isblank", "iscntrl", "isdigit", "isgraph", "islower", "isprint", "ispunct", "isspace", "isupper",
-    "isxdigit", "tolower", "toupper", "__assert_fail", "abort", "exit", "_Exit", "__errno_location",
+    "memcpy",
+    "memmove",
+    "memset",
+    "memcmp",
+    "memchr",
+    "strlen",
+    "strnlen",
+    "strcmp",
+    "strncmp",
+    "strcasecmp",
+    "strncasecmp",
+    "strcpy",
+    "strncpy",
+    "strcat",
+    "strncat",
+    "strchr",
+    "strrchr",
+    "strstr",
+    "strdup",
+    "malloc",
+    "calloc",
+    "realloc",
+    "free",
+    "abs",
+    "labs",
+    "llabs",
+    "isalnum",
+    "isalpha",
+    "isblank",
+    "iscntrl",
+    "isdigit",
+    "isgraph",
+    "islower",
+    "isprint",
+    "ispunct",
+    "isspace",
+    "isupper",
+    "isxdigit",
+    "tolower",
+    "toupper",
+    "__assert_fail",
+    "abort",
+    "exit",
+    "_Exit",
+    "__errno_location",
 ];
 
 /// The undefined functions that need a stand-in: those the compared
@@ -43,11 +83,7 @@ pub fn outside_functions(undefined: &BTreeSet<String>, used: &BTreeSet<String>) 
 /// The undefined functions the compared functions use that are left to
 /// CBMC's own models of the C library.
 pub fn library_models(undefined: &BTreeSet<String>, used: &BTreeSet<String>) -> Vec<String> {
-    undefined
-        .iter()
-        .filter(|name| used.contains(*name) && LIBRARY_MODELS.contains(&name.as_str()))
-        .cloned()
-        .collect()
+    undefined.iter().filter(|name| used.contains(*name) && LIBRARY_MODELS.contains(&name.as_str())).cloned().collect()
 }
 
 struct Arg {
@@ -60,12 +96,7 @@ struct Arg {
 /// they are appended to), followed by the two hooks every harness calls:
 /// `shipm_stubs_begin` fills the shared answers and `shipm_calls_equal`
 /// says whether both copies made the same calls.
-pub fn generate(
-    outside: &[String],
-    unit_text: &str,
-    bounds: &Bounds,
-    types: &Typedefs,
-) -> Result<String, Unsupported> {
+pub fn generate(outside: &[String], unit_text: &str, bounds: &Bounds, types: &Typedefs) -> Result<String, Unsupported> {
     let n = bounds.max_calls;
     let declared = prototypes(unit_text).map_err(|e| Unsupported(format!("reading prototypes: {e}")))?;
     let mut by_name: HashMap<&str, &CFunction> = HashMap::new();
@@ -88,8 +119,9 @@ pub fn generate(
     }
     let mut answers = Vec::new();
     for (id, name) in outside.iter().enumerate() {
-        let proto =
-            by_name.get(name.as_str()).ok_or_else(|| Unsupported(format!("outside function {name} has no prototype")))?;
+        let proto = by_name
+            .get(name.as_str())
+            .ok_or_else(|| Unsupported(format!("outside function {name} has no prototype")))?;
         let ret = match types.classify(&proto.return_type) {
             Kind::Int { c_type } => Some(c_type),
             Kind::Float { c_type } => Some(c_type),

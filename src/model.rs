@@ -19,7 +19,10 @@ pub enum Outcome {
     /// bound was reached (a loop unwound to its limit, or a stand-in called
     /// more often than it answers), so paths beyond it were not explored.
     /// `reason` says why when nothing needed checking.
-    Same { bounded: bool, reason: Option<String> },
+    Same {
+        bounded: bool,
+        reason: Option<String>,
+    },
     /// A replayed input where the versions differ. `old_crashes`: the old
     /// version fails a sanitizer check there and the new one does not (a fix).
     Changed {
@@ -31,12 +34,23 @@ pub enum Outcome {
     },
     /// A difference that replays only with a stand-in's answer for outside
     /// code: it holds if that code can return what the stand-in returned.
-    Conditional { checks: Vec<String>, inputs: Vec<InputValue> },
+    Conditional {
+        checks: Vec<String>,
+        inputs: Vec<InputValue>,
+    },
     /// The new version fails a sanitizer check on an input where the old one does not.
-    NewCrash { inputs: Vec<InputValue>, sanitizer: String },
+    NewCrash {
+        inputs: Vec<InputValue>,
+        sanitizer: String,
+    },
     /// Both versions fail a sanitizer check on the same input.
-    BothMisbehave { inputs: Vec<InputValue>, sanitizer: String },
-    Unknown { reason: String },
+    BothMisbehave {
+        inputs: Vec<InputValue>,
+        sanitizer: String,
+    },
+    Unknown {
+        reason: String,
+    },
 }
 
 /// A span of lines, 1-based and inclusive at both ends.

@@ -20,8 +20,21 @@ fn unsupported(t: &str) -> Kind {
 #[test]
 fn classify_integer_types() {
     for t in [
-        "int", "unsigned", "unsigned int", "long long unsigned int", "signed char", "char", "short",
-        "_Bool", "bool", "size_t", "ssize_t", "uint8_t", "int64_t", "uint_fast16_t", "uintptr_t",
+        "int",
+        "unsigned",
+        "unsigned int",
+        "long long unsigned int",
+        "signed char",
+        "char",
+        "short",
+        "_Bool",
+        "bool",
+        "size_t",
+        "ssize_t",
+        "uint8_t",
+        "int64_t",
+        "uint_fast16_t",
+        "uintptr_t",
     ] {
         assert_eq!(classify(t), int(t), "{t}");
     }
@@ -104,10 +117,7 @@ fn global_kinds() {
     assert_eq!(global_kind("extern FILE *stderr;", &t), GlobalKind::Unsupported("pointer".into()));
     assert_eq!(global_kind("const char *p;", &t), GlobalKind::Unsupported("pointer".into()));
     assert_eq!(global_kind("int (*hook)(int);", &t), GlobalKind::Unsupported("pointer".into()));
-    assert_eq!(
-        global_kind("static struct { int x; } s;", &t),
-        GlobalKind::Unsupported("struct { int x; }".into())
-    );
+    assert_eq!(global_kind("static struct { int x; } s;", &t), GlobalKind::Unsupported("struct { int x; }".into()));
 }
 
 fn golden(name: &str) -> String {
@@ -177,7 +187,10 @@ fn struct_param_is_an_opaque_input() {
 #[test]
 fn struct_pointer_and_struct_return_unsupported() {
     assert_eq!(gen("int f(struct s *v) { return 0; }", &[]), Err(Unsupported("parameter v: struct s *".into())));
-    assert_eq!(gen("struct s f(int a) { struct s v; return v; }", &[]), Err(Unsupported("return type struct s".into())));
+    assert_eq!(
+        gen("struct s f(int a) { struct s v; return v; }", &[]),
+        Err(Unsupported("return type struct s".into()))
+    );
 }
 
 #[test]
@@ -220,10 +233,7 @@ fn length_parameters_stay_within_their_buffer() {
 
 #[test]
 fn pointer_return_unsupported() {
-    assert_eq!(
-        gen("char *f(int a) { return 0; }", &[]),
-        Err(Unsupported("return type char *".into()))
-    );
+    assert_eq!(gen("char *f(int a) { return 0; }", &[]), Err(Unsupported("return type char *".into())));
 }
 
 #[test]
@@ -234,10 +244,7 @@ fn variadic_unsupported() {
 #[test]
 fn pointer_global_unsupported() {
     let globals = [global("name", "const char *name;", true, true)];
-    assert_eq!(
-        gen("int f(int a) { return a; }", &globals),
-        Err(Unsupported("global name: pointer".into()))
-    );
+    assert_eq!(gen("int f(int a) { return a; }", &globals), Err(Unsupported("global name: pointer".into())));
 }
 
 #[test]
@@ -273,9 +280,19 @@ mod linux {
     const REPLAY_MAIN: &str = "#define SHIPM_REPLAY_MAIN\n#include \"harness_runtime.h\"\n";
     /// The CBMC flags pinned by the Task 0 spike.
     const CBMC_FLAGS: &[&str] = &[
-        "--function", "shipm_harness", "--unwind", "17", "--unwinding-assertions",
-        "--unwindset", "memcmp.0:1025", "--bounds-check", "--pointer-check",
-        "--div-by-zero-check", "--signed-overflow-check", "--json-ui", "--trace",
+        "--function",
+        "shipm_harness",
+        "--unwind",
+        "17",
+        "--unwinding-assertions",
+        "--unwindset",
+        "memcmp.0:1025",
+        "--bounds-check",
+        "--pointer-check",
+        "--div-by-zero-check",
+        "--signed-overflow-check",
+        "--json-ui",
+        "--trace",
     ];
 
     struct Case {
@@ -411,11 +428,7 @@ mod linux {
     fn replay(new_unit: &str, args: &[&str]) -> String {
         let dir = tempfile::tempdir().unwrap();
         lay_out(dir.path(), new_unit, GLOBAL_OLD, &golden("harness_global.c"));
-        run(
-            dir.path(),
-            "cc",
-            &["-DSHIPM_REPLAY", "-o", "replay", "new.c", "old.c", "stubs.c", "replay_main.c"],
-        );
+        run(dir.path(), "cc", &["-DSHIPM_REPLAY", "-o", "replay", "new.c", "old.c", "stubs.c", "replay_main.c"]);
         let out = run(dir.path(), "./replay", args);
         String::from_utf8(out.stdout).unwrap()
     }
@@ -438,7 +451,10 @@ mod linux {
         let out = replay(GLOBAL_NEW, &with_side("both"));
         // counter = 5 + 3 = 8; return 8 + 3 = 11; table[3] = verbose = 9.
         assert!(out.contains("{\"value\":\"return.old\",\"hex\":\"0b000000\"}\n"), "{out}");
-        assert!(out.contains("{\"value\":\"global.table.new\",\"hex\":\"00000000000000000000000009000000\"}\n"), "{out}");
+        assert!(
+            out.contains("{\"value\":\"global.table.new\",\"hex\":\"00000000000000000000000009000000\"}\n"),
+            "{out}"
+        );
         assert!(out.contains("{\"check\":\"shipm.return\",\"ok\":true}\n"), "{out}");
         assert!(out.contains("{\"check\":\"shipm.global.counter\",\"ok\":true}\n"), "{out}");
         assert!(out.ends_with("{\"stub_used\":false}\n{\"done\":true}\n"), "{out}");

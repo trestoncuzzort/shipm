@@ -94,7 +94,11 @@ fn entry(f: &FunctionReceipt) -> String {
     let who = format!("`{}` in `{}`", f.name, f.path);
     let on = |inputs: &[InputValue]| {
         let args = arguments(f, inputs);
-        if args.is_empty() { String::new() } else { format!(" for {args}") }
+        if args.is_empty() {
+            String::new()
+        } else {
+            format!(" for {args}")
+        }
     };
     match &f.outcome {
         Outcome::NewCrash { inputs, sanitizer } => {
@@ -137,7 +141,11 @@ fn entry(f: &FunctionReceipt) -> String {
             if let Some(why) = reason {
                 notes.push(why.clone());
             }
-            if notes.is_empty() { who } else { format!("{who} ({})", notes.join(", ")) }
+            if notes.is_empty() {
+                who
+            } else {
+                format!("{who} ({})", notes.join(", "))
+            }
         }
     }
 }
@@ -204,9 +212,9 @@ fn arguments(f: &FunctionReceipt, inputs: &[InputValue]) -> String {
 /// What a harness input stands for, in the function's own words.
 fn label(f: &FunctionReceipt, name: &str) -> String {
     let param = |k: &str| {
-        k.parse::<usize>()
-            .ok()
-            .and_then(|k| f.parameters.get(k).map(|p| if p.name.is_empty() { format!("parameter {k}") } else { p.name.clone() }))
+        k.parse::<usize>().ok().and_then(|k| {
+            f.parameters.get(k).map(|p| if p.name.is_empty() { format!("parameter {k}") } else { p.name.clone() })
+        })
     };
     if let Some(k) = name.strip_prefix("shipm_in_") {
         param(k).unwrap_or_else(|| name.to_string())

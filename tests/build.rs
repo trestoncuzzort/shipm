@@ -57,10 +57,7 @@ fn unknown_file_is_none() {
 
 #[test]
 fn cflags_override_used_when_no_db() {
-    assert_eq!(
-        build_info(None, Some("-DX=1 -Iinc"), "a.c"),
-        BuildInfo::Flags(strings(&["-DX=1", "-Iinc"]))
-    );
+    assert_eq!(build_info(None, Some("-DX=1 -Iinc"), "a.c"), BuildInfo::Flags(strings(&["-DX=1", "-Iinc"])));
     assert_eq!(build_info(None, None, "a.c"), BuildInfo::Missing);
 
     let db = CompileDb::load(&fixture("basic.json"), Path::new("/home/u/proj")).unwrap();

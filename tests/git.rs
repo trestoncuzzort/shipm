@@ -85,12 +85,7 @@ fn worktree_is_checked_out_and_removed_on_drop() {
         wt.path().to_path_buf()
     };
     assert!(!path.exists());
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(dir.path())
-        .args(["worktree", "list", "--porcelain"])
-        .output()
-        .unwrap();
+    let out = Command::new("git").arg("-C").arg(dir.path()).args(["worktree", "list", "--porcelain"]).output().unwrap();
     let listing = String::from_utf8_lossy(&out.stdout);
     assert_eq!(listing.matches("worktree ").count(), 1, "{listing}");
 }
