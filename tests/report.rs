@@ -125,6 +125,30 @@ fn bounds_are_printed_beside_same() {
 }
 
 #[test]
+fn text_from_tools_cannot_change_the_markdown() {
+    // Reasons and sanitizer reports are copied from compiler, CBMC and
+    // sanitizer output, which code under check can shape; the report is
+    // posted where GitHub renders it, so none of it may become markup, a
+    // second list item or a mention.
+    let reason = "cc1: error: `x` in __init__ <img src=x> | [a](b) @octocat\n- injected\n### heading";
+    let sanitizer = "UndefinedBehaviorSanitizer: load of `v` for @team <b> (new.c:3)";
+    let input = InputValue { name: "shipm_in_0".into(), bytes_hex: "00000000".into() };
+    let r = receipt(vec![
+        function("weird", Outcome::Unknown { reason: reason.into() }),
+        function("crashy", Outcome::NewCrash { inputs: vec![input], sanitizer: sanitizer.into() }),
+    ]);
+    let text = markdown(&r);
+    let unknown = text.lines().find(|l| l.contains("`weird`")).unwrap();
+    assert_eq!(
+        unknown,
+        r"- `weird` in `src/a.c`: cc1: error: \`x\` in \_\_init\_\_ \<img src=x\> \| \[a\](b) `@octocat` / - injected / ### heading."
+    );
+    assert!(!text.contains("\n- injected") && !text.contains("\n### heading"), "{text}");
+    let crash = text.lines().find(|l| l.contains("`crashy`")).unwrap();
+    assert!(crash.contains("fails ``UndefinedBehaviorSanitizer: load of `v` for @team <b> (new.c:3)``"), "{crash}");
+}
+
+#[test]
 fn decode_reads_values_by_type() {
     assert_eq!(decode("ffffffff", "int"), "-1");
     assert_eq!(decode("ffffffff", "unsigned int"), "4294967295");

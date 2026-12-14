@@ -47,13 +47,14 @@ pub fn markdown(r: &Receipt) -> String {
     if !r.added.is_empty() || !r.removed.is_empty() || !r.unchecked_headers.is_empty() {
         s.push_str("\n### Not compared\n\n");
         for f in &r.added {
-            let _ = writeln!(s, "- `{}` in `{}`: added", f.name, f.path);
+            let _ = writeln!(s, "- {} in {}: added", code(&f.name), code(&f.path));
         }
         for f in &r.removed {
-            let _ = writeln!(s, "- `{}` in `{}`: removed", f.name, f.path);
+            let _ = writeln!(s, "- {} in {}: removed", code(&f.name), code(&f.path));
         }
         for path in &r.unchecked_headers {
-            let _ = writeln!(s, "- `{path}`: a changed header, not checked (shipm compares functions in `.c` files)");
+            let _ =
+                writeln!(s, "- {}: a changed header, not checked (shipm compares functions in `.c` files)", code(path));
         }
     }
 
@@ -70,7 +71,7 @@ pub fn markdown(r: &Receipt) -> String {
     if !with_inputs.is_empty() {
         s.push_str("\n<details><summary>Inputs</summary>\n\n");
         for f in with_inputs {
-            let _ = writeln!(s, "`{}` in `{}`:\n", f.name, f.path);
+            let _ = writeln!(s, "{} in {}:\n", code(&f.name), code(&f.path));
             for input in inputs(&f.outcome) {
                 let _ = writeln!(s, "- {} = {}", label(f, &input.name), value_of(f, input));
             }
@@ -97,9 +98,58 @@ fn section(s: &mut String, r: &Receipt, title: &str, word: &str) {
     }
 }
 
+/// `text` on one line: its lines joined with " / ", so text from a tool
+/// never starts a list item or a heading of its own.
+fn one_line(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    lines.join(" / ")
+}
+
+/// Text from a tool (a compiler's error, CBMC's words), safe in running
+/// Markdown: on one line, every character that could start markup escaped,
+/// and each `@name` in a code span, where GitHub mentions nobody.
+fn plain(text: &str) -> String {
+    let text = one_line(text);
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        let mention = |c: &char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '/');
+        match c {
+            '@' if chars.peek().is_some_and(mention) => {
+                let mut name = String::from("@");
+                while let Some(n) = chars.next_if(mention) {
+                    name.push(n);
+                }
+                out.push_str(&code(&name));
+            }
+            '\\' | '`' | '*' | '_' | '[' | ']' | '<' | '>' | '|' | '~' | '&' => {
+                out.push('\\');
+                out.push(c);
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// `text` as a code span on one line, fenced with more backticks than any
+/// run inside it, so nothing in it is read as Markdown.
+fn code(text: &str) -> String {
+    let text = one_line(text);
+    let mut longest = 0;
+    let mut run = 0;
+    for c in text.chars() {
+        run = if c == '`' { run + 1 } else { 0 };
+        longest = longest.max(run);
+    }
+    let fence = "`".repeat(longest + 1);
+    let pad = if text.starts_with('`') || text.ends_with('`') { " " } else { "" };
+    format!("{fence}{pad}{text}{pad}{fence}")
+}
+
 /// One line about one function.
 fn entry(f: &FunctionReceipt) -> String {
-    let who = format!("`{}` in `{}`", f.name, f.path);
+    let who = format!("{} in {}", code(&f.name), code(&f.path));
     let on = |inputs: &[InputValue]| {
         let args = arguments(f, inputs);
         if args.is_empty() {
@@ -110,14 +160,15 @@ fn entry(f: &FunctionReceipt) -> String {
     };
     match &f.outcome {
         Outcome::NewCrash { inputs, sanitizer } => {
-            format!("{who}: the new version fails `{sanitizer}`{}; the old version does not.", on(inputs))
+            format!("{who}: the new version fails {}{}; the old version does not.", code(sanitizer), on(inputs))
         }
         Outcome::Changed { checks, inputs, old_crashes: true, new_return_hex, .. } => {
             let after = match new_return_hex {
                 Some(hex) => format!("the new version returns {}", ret(f, hex)),
                 None => "the new version does not".to_string(),
             };
-            format!("{who}: a fix. The old version fails `{}`{}; {after}.", checks.join("`, `"), on(inputs))
+            let fails: Vec<String> = checks.iter().map(|c| code(c)).collect();
+            format!("{who}: a fix. The old version fails {}{}; {after}.", fails.join(", "), on(inputs))
         }
         Outcome::Changed { checks, inputs, old_return_hex, new_return_hex, .. } => {
             let mut line = format!("{who}: {}{}", differ(checks), on(inputs));
@@ -133,21 +184,21 @@ fn entry(f: &FunctionReceipt) -> String {
         // carry names that start with "shipm.".
         Outcome::Conditional { checks, inputs } => match checks.as_slice() {
             [sanitizer] if !sanitizer.starts_with("shipm.") => {
-                format!("{who}: crashes{} with the stand-ins' answers: `{sanitizer}`.", on(inputs))
+                format!("{who}: crashes{} with the stand-ins' answers: {}.", on(inputs), code(sanitizer))
             }
             _ => format!("{who}: {}{} with the stand-ins' answers.", differ(checks), on(inputs)),
         },
         Outcome::BothMisbehave { inputs, sanitizer } => {
-            format!("{who}: both versions fail `{sanitizer}`{}.", on(inputs))
+            format!("{who}: both versions fail {}{}.", code(sanitizer), on(inputs))
         }
-        Outcome::Unknown { reason } => format!("{who}: {reason}."),
+        Outcome::Unknown { reason } => format!("{who}: {}.", plain(reason)),
         Outcome::Same { bounded, reason } => {
             let mut notes = Vec::new();
             if *bounded {
                 notes.push("bounded".to_string());
             }
             if let Some(why) = reason {
-                notes.push(why.clone());
+                notes.push(plain(why));
             }
             if notes.is_empty() {
                 who
@@ -174,7 +225,7 @@ fn differ(checks: &[String]) -> String {
             } else if let Some(g) = c.strip_prefix("shipm.global.") {
                 format!("the global {g}")
             } else {
-                format!("`{c}`")
+                code(c)
             }
         })
         .collect();
