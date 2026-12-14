@@ -129,8 +129,8 @@ For each set: outcome counts, recall and false alarms where ground truth exists,
 
 ## Milestones
 
-1. **Command line for C** (this one): changed functions, two copies, harness, CBMC, new-crash check, replay, report and receipt, evaluated on real merged fixes.
-2. **GitHub Action for fork pull requests:** the two-workflow setup, a digest-pinned container, no network after the build, and the public attack suite in shipm's own CI. The equivalence set.
+1. **Command line for C** (this one): changed functions, two copies, harness, CBMC, new-crash check, replay, report and receipt, evaluated on real merged fixes and on refactors (the first five of the equivalence set).
+2. **GitHub Action for fork pull requests:** the two-workflow setup, a digest-pinned container, no network after the build, and the public attack suite in shipm's own CI. A larger equivalence set.
 3. **A small local model on the runner:** preconditions and stand-ins drafted on the free GitHub runner, with its speed, memory and change in `unknown` counts published.
 4. **shipm-bench v0:** coding agents fix the merged C bugs, and each fix is graded against the human fix by shipm, next to what the project's tests alone would have said.
 5. **Embedded C:** Zephyr `native_sim`, Betaflight and INAV SITL builds, and their fixes in shipm-bench.

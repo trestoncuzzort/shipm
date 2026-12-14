@@ -1,7 +1,32 @@
 [
   {
+    "case": "c-ares-dns-flags-arevalid",
+    "expect": "same",
+    "false_alarm": false,
+    "file": "src/lib/ares_dns_mapping.c",
+    "function": "ares_dns_flags_arevalid",
+    "matched": true,
+    "outcome": "same",
+    "pull_request": "https://github.com/c-ares/c-ares/pull/583",
+    "reason": null,
+    "seconds": 1
+  },
+  {
+    "case": "c-ares-log2",
+    "expect": "same",
+    "false_alarm": false,
+    "file": "src/lib/ares_math.c",
+    "function": "ares__log2",
+    "matched": false,
+    "outcome": "unknown",
+    "pull_request": "https://github.com/c-ares/c-ares/pull/583",
+    "reason": "time cap",
+    "seconds": 601
+  },
+  {
     "case": "json-c",
     "expect": "changed",
+    "false_alarm": false,
     "file": "json_patch.c",
     "function": "json_patch_apply_test",
     "matched": false,
@@ -11,25 +36,63 @@
     "seconds": 0
   },
   {
+    "case": "libuv-inet-pton6",
+    "expect": "same",
+    "false_alarm": false,
+    "file": "src/inet.c",
+    "function": "inet_pton6",
+    "matched": true,
+    "outcome": "both_misbehave",
+    "pull_request": "https://github.com/libuv/libuv/pull/4789",
+    "reason": null,
+    "seconds": 65
+  },
+  {
     "case": "libuv",
     "expect": "changed",
+    "false_alarm": false,
     "file": "src/idna.c",
     "function": "uv__utf8_decode1_slow",
     "matched": true,
     "outcome": "changed",
     "pull_request": "https://github.com/libuv/libuv/pull/5414",
     "reason": null,
-    "seconds": 2
+    "seconds": 1
   },
   {
     "case": "msgpack-c",
     "expect": "changed",
+    "false_alarm": false,
     "file": "src/objectc.c",
     "function": "msgpack_object_print_buffer",
     "matched": true,
     "outcome": "changed",
     "pull_request": "https://github.com/msgpack/msgpack-c/pull/1209",
     "reason": null,
-    "seconds": 63
+    "seconds": 60
+  },
+  {
+    "case": "zlib-ng-adler32-combine",
+    "expect": "same",
+    "false_alarm": false,
+    "file": "adler32.c",
+    "function": "adler32_combine_",
+    "matched": false,
+    "outcome": "unknown",
+    "pull_request": "https://github.com/zlib-ng/zlib-ng/pull/2149",
+    "reason": "time cap",
+    "seconds": 600
+  },
+  {
+    "case": "zlib-ng-crc32-braid",
+    "expect": "same",
+    "false_alarm": false,
+    "file": "arch/generic/crc32_braid_c.c",
+    "function": "crc32_braid",
+    "matched": true,
+    "outcome": "same",
+    "pull_request": "https://github.com/zlib-ng/zlib-ng/pull/2072",
+    "reason": null,
+    "seconds": 212
   }
 ]

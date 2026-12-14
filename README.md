@@ -2,7 +2,7 @@
 
 **Shows what a pull request changes in a C program's behaviour.** For every function a pull request changes, shipm calls the old and the new version with the same inputs and compares what they do. A bounded model checker then either proves that the two versions agree within stated bounds, or finds an input where they differ. Each difference is replayed on real compiled code under sanitizers before it is reported.
 
-> **Status: milestone 1 of 9, built in the open.** Milestone 1 is the `shipm check` command for C. It runs end to end, and on real merged fixes it finds two of three (see [Evaluation](#evaluation-on-real-merged-fixes)). The GitHub Action is next. The table under [How it works](#how-it-works) lists what works. Nothing in this README claims more than that.
+> **Status: milestone 1 of 9, built in the open.** Milestone 1 is the `shipm check` command for C. It runs end to end. On real merged commits it finds two of three fixes, and on five refactors from other projects it raises no false alarm (see [Evaluation](#evaluation-on-real-merged-commits)). The GitHub Action is next. The table under [How it works](#how-it-works) lists what works. Nothing in this README claims more than that.
 
 ## Why
 
@@ -96,17 +96,25 @@ These lines are real reports on the other end-to-end fixtures in `tests/e2e/case
 
 The first line is an off-by-one (`i >= 8` became `i > 8`). The second is an overflow fix. The third is a bounds check the change removed. The fourth and fifth are shaped like two real fixes this project evaluates on: a UTF-8 decoder that stopped accepting the lead byte `0xFF` (from libuv), and a printer that stopped failing on an empty byte string (from msgpack-c). The fifth calls the real `snprintf` in its replay. The sixth and seventh hold only if the outside function can really give the answer the stand-in gave. The receipt holds the same facts for machines: the commits, the tool versions, the bounds, the limits, each counterexample's input bytes and a SHA-256 of each harness. Two runs on the same commits give the same bytes.
 
-## Evaluation on real merged fixes
+## Evaluation on real merged commits
 
-A merged bug fix changes what its function does for some input, so on the fix's function the right answer is `changed`. [Eval run 49204084048](https://github.com/trestoncuzzort/shipm/actions/runs/49204084048) ran `shipm eval` on three merged fixes, each checked on the project's own code and build flags:
+A merged bug fix changes what its function does for some input, so on the fix's function the right answer is `changed`. A merged refactor keeps what its function does, so the right answer is `same`, and any finding is a false alarm. Fixes alone would only show that shipm finds bugs; a tool that said `changed` to everything would find them all. [Eval run 49236636989](https://github.com/trestoncuzzort/shipm/actions/runs/49236636989) ran `shipm eval` on both kinds, each checked on the project's own code and build flags:
 
 | Fix | shipm | Input found | Seconds |
 |---|---|---|---|
-| [libuv #5414](https://github.com/libuv/libuv/pull/5414): reject truncated UTF-8 | `changed` | lead byte `0xF7` with two bytes left: old `32061`, new `-1` | 2 |
-| [msgpack-c #1209](https://github.com/msgpack/msgpack-c/pull/1209): print an empty BIN object | `changed` | type BIN, size 0: old `0`, new `2` (replayed with glibc's `snprintf`) | 63 |
+| [libuv #5414](https://github.com/libuv/libuv/pull/5414): reject truncated UTF-8 | `changed` | lead byte `0xF7` with two bytes left: old `32061`, new `-1` | 1 |
+| [msgpack-c #1209](https://github.com/msgpack/msgpack-c/pull/1209): print an empty BIN object | `changed` | type BIN, size 0: old `0`, new `2` (replayed with glibc's `snprintf`) | 60 |
 | [json-c #992](https://github.com/json-c/json-c/pull/992): compare numbers in JSON Patch tests | `unknown` | pointers to structures are not supported yet | 0 |
 
-These three fixes are pull requests by this repository's author, and shipm gained features after reading them, so this is a development set, not a detection rate. A held-out set is next. [evals/README.md](evals/README.md) has the details and the case format.
+| Refactor | shipm | Seconds |
+|---|---|---|
+| [c-ares #583](https://github.com/c-ares/c-ares/pull/583): `~(allflags)` becomes `~allflags` | `same` | 1 |
+| [zlib-ng #2072](https://github.com/zlib-ng/zlib-ng/pull/2072): CRC pre- and post-conditioning folded into one `return` | `same` | 212 |
+| [libuv #4789](https://github.com/libuv/libuv/pull/4789): `sizeof tmp` becomes `sizeof(tmp)` in `inet_pton6` | `both_misbehave`: both overflow the harness's 8-byte buffer alike, so no difference | 65 |
+| [c-ares #583](https://github.com/c-ares/c-ares/pull/583): two identity casts go from `ares__log2` | `unknown: time cap` | 601 |
+| [zlib-ng #2149](https://github.com/zlib-ng/zlib-ng/pull/2149): a cast goes from `adler32_combine_` | `unknown: time cap` | 600 |
+
+No false alarm on five refactors. Both time caps are on functions that multiply or divide 32- and 64-bit values, which a SAT-based checker is known to find hard to prove equal. The three fixes are pull requests by this repository's author, and shipm gained features after reading them, so they are a development set. The refactors are other people's commits, run once with no change to shipm after reading them. Eight cases are not a detection or false-alarm rate. [evals/README.md](evals/README.md) has the details and the case format.
 
 ## How it works
 
@@ -121,7 +129,7 @@ These three fixes are pull requests by this repository's author, and shipm gaine
 | 7. Replay | Each counterexample is compiled with gcc `-fsanitize=address,undefined` and run inside bubblewrap. The linker drops the functions the harness never reaches, so the rest of a real file may call code from other files. gcc also preprocesses both revisions, in the same sandbox: clang cannot compile gcc-preprocessed glibc headers, and CBMC cannot read clang-preprocessed ones. The sandbox has no network. It holds one work folder, the only place it can write. Everything else in it is read-only: the system's program folders, header folders the build names outside the repository, and the headers the build generated in your checkout (a build folder, or an untracked header such as `config.h` beside the sources). The checkout itself, its `.git`, its other untracked files, home folders and keys are not there to read. CBMC runs in the same sandbox. Every tool that reads the pull request's code has its memory capped: the preprocessor, goto-cc and CBMC at 4 GiB of address space, and each replay at 4 GiB of resident memory through the sanitizer's own limit. | done |
 | 8. Verdict | Failed harness checks are replayed with both copies. Failed safety checks are replayed with each copy alone, which tells whether the change adds a crash, fixes one, or leaves one in place. A difference that does not replay is never reported as `changed`. Each finding is replayed first against the real C library with no stand-ins, when the code links without them, so a difference that holds with the real `snprintf` is `changed`, not `conditional`. | done |
 | 9. Report and receipt | `shipm check BASE..HEAD` runs steps 1 to 8 for each changed function. It writes a short Markdown report and a JSON receipt with sorted keys and no times or machine paths, so it is byte-identical across runs on the same commits. Thirteen fixture repositories, one or more per outcome, run end to end in CI. | done |
-| 10. Evaluation | `shipm eval` runs the check on real merged C fixes, each with a known changed input, and CI runs it on demand and weekly. See [Evaluation](#evaluation-on-real-merged-fixes). | done |
+| 10. Evaluation | `shipm eval` runs the check on real merged C commits: fixes, each with a known changed input, and refactors, where any finding counts as a false alarm. CI runs it on demand and weekly. See [Evaluation](#evaluation-on-real-merged-commits). | done |
 
 ### A generated harness
 
@@ -182,8 +190,8 @@ These limits are stated here so that they are never hidden in a result. A functi
 
 shipm is at milestone 1 of 9. The GitHub Action is next.
 
-1. **Command line for C** (this one): `shipm check BASE..HEAD` on a local repository with `compile_commands.json`, evaluated on real merged fixes.
-2. **GitHub Action for fork pull requests:** a digest-pinned container with no network after the build. It comes with a public suite of attacks that runs in shipm's own CI: prompt-injection text and hostile build scripts. Then an equivalence set, to measure false alarms on commits that claim to change nothing.
+1. **Command line for C** (this one): `shipm check BASE..HEAD` on a local repository with `compile_commands.json`, evaluated on real merged fixes and refactors.
+2. **GitHub Action for fork pull requests:** a digest-pinned container with no network after the build. It comes with a public suite of attacks that runs in shipm's own CI: prompt-injection text and hostile build scripts. Then a larger equivalence set, grown from the five refactors milestone 1 started with, to measure false alarms on commits that claim to change nothing.
 3. **A small local model on the CI machine** that drafts preconditions and stand-ins where the deterministic path cannot. Every draft is checked, and every assumption it adds is printed in the report. The model never decides a verdict.
 4. **shipm-bench:** coding agents fix real bugs, and shipm grades each fix by comparing it with the merged human fix.
 5. **Embedded C:** Zephyr (`native_sim`), Betaflight and INAV.
