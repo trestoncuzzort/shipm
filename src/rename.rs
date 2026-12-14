@@ -1,0 +1,334 @@
+//! The old revision's translation unit, renamed so it links beside the new
+//! one, and what a changed function can reach inside its unit.
+//!
+//! One tree-sitter parse per unit builds every index up front; each edit
+//! then copies the text once, front to back, so the cost stays linear in the
+//! size of the unit (preprocessed units carry tens of thousands of header
+//! lines).
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+use anyhow::Result;
+use tree_sitter::Node;
+
+use crate::cfuncs::{function_name, parse};
+
+pub const OLD_SUFFIX: &str = "__shipm_old";
+
+/// Identifiers that stand for the enclosing function's name (C99 and GCC).
+const FUNC_NAME_IDENTS: &[&str] = &["__func__", "__FUNCTION__", "__PRETTY_FUNCTION__"];
+
+/// Specifiers `strip_static` removes. A non-static `inline` definition
+/// provides no external definition in C99, so `inline` goes too.
+const LINKAGE_SPECIFIERS: &[&str] = &["static", "inline", "__inline", "__inline__", "__forceinline"];
+
+/// What a function can reach inside its own unit.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Reach {
+    /// The function itself and every function of the unit it names,
+    /// directly or through others (calls and uses as values alike).
+    pub functions: BTreeSet<String>,
+    /// File-scope variables named in those functions' bodies.
+    pub globals: BTreeSet<String>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Span {
+    start: usize,
+    end: usize,
+}
+
+#[derive(Debug)]
+struct FnDef {
+    name: String,
+    span: Span,
+}
+
+#[derive(Debug)]
+pub struct Unit {
+    text: String,
+    /// Every `identifier` node, in source order. `field_identifier`,
+    /// `type_identifier` and `statement_identifier` are other kinds.
+    idents: Vec<Span>,
+    /// File-scope function definitions, in source order.
+    functions: Vec<FnDef>,
+    variables: BTreeMap<String, String>,
+    /// Variables this unit defines (not only declares `extern`).
+    defined: BTreeSet<String>,
+    /// Byte spans of the `static`/`inline` specifiers in each file-scope
+    /// declaration of a name, each with the blanks after it.
+    linkage: HashMap<String, Vec<Span>>,
+}
+
+impl Unit {
+    pub fn parse(text: String) -> Result<Unit> {
+        let tree = parse(&text)?;
+        let root = tree.root_node();
+        let src = text.as_bytes();
+
+        let mut idents = Vec::new();
+        let mut cursor = root.walk();
+        'walk: loop {
+            let node = cursor.node();
+            if node.kind() == "identifier" {
+                idents.push(Span { start: node.start_byte(), end: node.end_byte() });
+            }
+            if cursor.goto_first_child() {
+                continue;
+            }
+            loop {
+                if cursor.goto_next_sibling() {
+                    continue 'walk;
+                }
+                if !cursor.goto_parent() {
+                    break 'walk;
+                }
+            }
+        }
+
+        let mut index = Index::default();
+        index.items(root, src);
+        let defined = index.definitions.keys().cloned().collect();
+        let mut variables = index.externs;
+        variables.extend(index.definitions);
+
+        Ok(Unit { text, idents, functions: index.functions, variables, defined, linkage: index.linkage })
+    }
+
+    /// File-scope variables this unit defines. The old copy renames these
+    /// (or they would clash with the new unit's definitions) and leaves
+    /// `extern`-only ones alone unless they are tracked: those are defined
+    /// elsewhere (`stderr` in libc), and untracked code still links to them.
+    pub fn defined_variables(&self) -> BTreeSet<String> {
+        self.defined.clone()
+    }
+
+    /// Names of the functions this unit defines.
+    pub fn defined_functions(&self) -> BTreeSet<String> {
+        self.functions.iter().map(|f| f.name.clone()).collect()
+    }
+
+    /// Every file-scope variable, defined here or only declared `extern`,
+    /// with a declaration of it standing alone: the definition when there is
+    /// one (without its initializer, without `extern`), otherwise the first
+    /// `extern` declaration.
+    pub fn file_scope_variables(&self) -> BTreeMap<String, String> {
+        self.variables.clone()
+    }
+
+    pub fn reachable(&self, root: &str) -> Reach {
+        let by_name: HashMap<&str, Vec<&FnDef>> =
+            self.functions.iter().fold(HashMap::new(), |mut map, f| {
+                map.entry(f.name.as_str()).or_default().push(f);
+                map
+            });
+        let mut reach = Reach::default();
+        if !by_name.contains_key(root) {
+            return reach;
+        }
+        let mut queue = vec![root.to_string()];
+        reach.functions.insert(root.to_string());
+        while let Some(name) = queue.pop() {
+            for def in by_name.get(name.as_str()).into_iter().flatten() {
+                for ident in self.idents_in(def.span) {
+                    let id = &self.text[ident.start..ident.end];
+                    if by_name.contains_key(id) && !reach.functions.contains(id) {
+                        reach.functions.insert(id.to_string());
+                        queue.push(id.to_string());
+                    } else if self.variables.contains_key(id) {
+                        reach.globals.insert(id.to_string());
+                    }
+                }
+            }
+        }
+        reach
+    }
+
+    /// The unit with `suffix` appended to every identifier that names a
+    /// function defined here or a member of `globals`. Calls to functions
+    /// defined elsewhere keep their names, so both copies reach the same
+    /// stand-ins. Inside the renamed functions, `__func__` and its GCC
+    /// spellings become the original name as a string literal, so the old
+    /// copy does not see a different name than the new one.
+    pub fn rename_old(&self, suffix: &str, globals: &BTreeSet<String>) -> String {
+        let functions: HashSet<&str> = self.functions.iter().map(|f| f.name.as_str()).collect();
+        let mut out = String::with_capacity(self.text.len() + self.text.len() / 8);
+        let mut last = 0;
+        let mut current = 0; // index of the first function not ending before this identifier
+        for ident in &self.idents {
+            let id = &self.text[ident.start..ident.end];
+            if functions.contains(id) || globals.contains(id) {
+                out.push_str(&self.text[last..ident.end]);
+                out.push_str(suffix);
+                last = ident.end;
+            } else if FUNC_NAME_IDENTS.contains(&id) {
+                while current < self.functions.len() && self.functions[current].span.end <= ident.start {
+                    current += 1;
+                }
+                if let Some(f) = self.functions.get(current).filter(|f| f.span.start <= ident.start) {
+                    out.push_str(&self.text[last..ident.start]);
+                    out.push('"');
+                    out.push_str(&f.name);
+                    out.push('"');
+                    last = ident.end;
+                }
+            }
+        }
+        out.push_str(&self.text[last..]);
+        out
+    }
+
+    /// The unit with `static` and `inline` removed from every file-scope
+    /// declaration of each name in `names` (prototypes, definitions and
+    /// variables), so code in another unit can link to them. Other names
+    /// keep their specifiers.
+    pub fn strip_static(&self, names: &[&str]) -> String {
+        let mut spans: Vec<Span> = names
+            .iter()
+            .filter_map(|n| self.linkage.get(*n))
+            .flatten()
+            .copied()
+            .collect();
+        spans.sort_by_key(|s| s.start);
+        let mut out = String::with_capacity(self.text.len());
+        let mut last = 0;
+        for span in spans {
+            if span.start < last {
+                continue; // the same specifier listed for two names
+            }
+            out.push_str(&self.text[last..span.start]);
+            last = span.end;
+        }
+        out.push_str(&self.text[last..]);
+        out
+    }
+
+    /// The identifiers inside `span`, from the sorted identifier list.
+    fn idents_in(&self, span: Span) -> &[Span] {
+        let from = self.idents.partition_point(|i| i.start < span.start);
+        let to = self.idents.partition_point(|i| i.start < span.end);
+        &self.idents[from..to]
+    }
+}
+
+#[derive(Default)]
+struct Index {
+    functions: Vec<FnDef>,
+    definitions: BTreeMap<String, String>,
+    externs: BTreeMap<String, String>,
+    linkage: HashMap<String, Vec<Span>>,
+}
+
+/// Kinds that hold file-scope items inside preprocessor conditionals (only
+/// in unpreprocessed text, as in tests).
+const PREPROC_CONTAINERS: &[&str] =
+    &["preproc_if", "preproc_ifdef", "preproc_else", "preproc_elif", "preproc_elifdef"];
+
+impl Index {
+    fn items(&mut self, parent: Node, src: &[u8]) {
+        let mut cursor = parent.walk();
+        for item in parent.children(&mut cursor) {
+            match item.kind() {
+                "function_definition" => {
+                    if let Some(name) = function_name(item, src) {
+                        self.add_linkage(&name, item, src);
+                        self.functions.push(FnDef {
+                            name,
+                            span: Span { start: item.start_byte(), end: item.end_byte() },
+                        });
+                    }
+                }
+                "declaration" => self.declaration(item, src),
+                k if PREPROC_CONTAINERS.contains(&k) => self.items(item, src),
+                _ => {}
+            }
+        }
+    }
+
+    fn declaration(&mut self, decl: Node, src: &[u8]) {
+        let mut cursor = decl.walk();
+        let declarators: Vec<Node> = decl.children_by_field_name("declarator", &mut cursor).collect();
+        let Some(first) = declarators.first() else { return };
+        let prefix = text(src, decl.start_byte(), first.start_byte());
+        let is_extern = prefix.split_whitespace().any(|w| w == "extern");
+
+        for d in &declarators {
+            let (inner, has_init) = match d.kind() {
+                "init_declarator" => match d.child_by_field_name("declarator") {
+                    Some(inner) => (inner, true),
+                    None => continue,
+                },
+                _ => (*d, false),
+            };
+            let Some((name, is_function)) = declared_name(inner, src) else { continue };
+            self.add_linkage(&name, decl, src);
+            if is_function {
+                continue;
+            }
+            let declarator = text(src, inner.start_byte(), inner.end_byte());
+            if is_extern && !has_init {
+                self.externs
+                    .entry(name)
+                    .or_insert_with(|| format!("{} {declarator};", prefix.trim_end()));
+            } else {
+                let prefix = if is_extern { prefix.replacen("extern", "", 1) } else { prefix.to_string() };
+                self.definitions
+                    .entry(name)
+                    .or_insert_with(|| format!("{} {declarator};", prefix.trim()));
+            }
+        }
+    }
+
+    /// Records the `static`/`inline` specifiers of `item` under `name`.
+    fn add_linkage(&mut self, name: &str, item: Node, src: &[u8]) {
+        let mut cursor = item.walk();
+        for child in item.children(&mut cursor) {
+            if child.kind() != "storage_class_specifier" {
+                continue;
+            }
+            let word = text(src, child.start_byte(), child.end_byte());
+            if !LINKAGE_SPECIFIERS.contains(&word) {
+                continue;
+            }
+            let mut end = child.end_byte();
+            while matches!(src.get(end), Some(b' ' | b'\t')) {
+                end += 1;
+            }
+            self.linkage
+                .entry(name.to_string())
+                .or_default()
+                .push(Span { start: child.start_byte(), end });
+        }
+    }
+}
+
+/// The name a declarator declares and whether it is a function: the
+/// declarator wrapped directly around the name decides (`int *f(void)`
+/// declares a function, `int (*f)(void)` a pointer).
+fn declared_name(mut node: Node, src: &[u8]) -> Option<(String, bool)> {
+    let mut innermost = "";
+    loop {
+        match node.kind() {
+            "identifier" => {
+                let name = text(src, node.start_byte(), node.end_byte()).to_string();
+                return Some((name, innermost == "function_declarator"));
+            }
+            "parenthesized_declarator" | "attributed_declarator" => {
+                let mut cursor = node.walk();
+                let next = node.named_children(&mut cursor).find(|c| {
+                    !matches!(c.kind(), "attribute_specifier" | "attribute_declaration" | "ms_call_modifier")
+                })?;
+                node = next;
+            }
+            kind @ ("pointer_declarator" | "function_declarator" | "array_declarator") => {
+                innermost = kind;
+                node = node.child_by_field_name("declarator")?;
+            }
+            _ => return None,
+        }
+    }
+}
+
+fn text(src: &[u8], start: usize, end: usize) -> &str {
+    std::str::from_utf8(&src[start..end]).unwrap_or("")
+}

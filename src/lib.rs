@@ -6,3 +6,4 @@ pub mod changed;
 pub mod diffparse;
 pub mod git;
 pub mod model;
+pub mod rename;

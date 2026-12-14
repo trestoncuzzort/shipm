@@ -46,6 +46,12 @@ fn collect(node: Node, src: &[u8], out: &mut Vec<CFunction>) {
     }
 }
 
+/// The name a `function_definition` node defines.
+pub(crate) fn function_name(def: Node, src: &[u8]) -> Option<String> {
+    let (decl, _) = find_function_declarator(def.child_by_field_name("declarator")?)?;
+    identifier_in(decl.child_by_field_name("declarator")?, src)
+}
+
 fn function(def: Node, src: &[u8]) -> Option<CFunction> {
     let (decl, depth) = find_function_declarator(def.child_by_field_name("declarator")?)?;
     let name = identifier_in(decl.child_by_field_name("declarator")?, src)?;

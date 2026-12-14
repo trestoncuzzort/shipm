@@ -22,6 +22,8 @@ jobs:
         run: bash tools/install-linux-deps.sh
       - name: Tests
         run: cargo test --all
+      - name: Timing on a 50,000-line unit (release build)
+        run: cargo test --release --test rename -- --ignored large_unit
 
   spike:
     if: github.event_name == 'workflow_dispatch' && inputs.spike
