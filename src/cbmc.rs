@@ -6,14 +6,14 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::Value;
 
 use crate::harness::Bounds;
-use crate::tools::{run_with_timeout, Toolchain};
+use crate::sandbox;
+use crate::tools::Toolchain;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Status {
@@ -82,19 +82,23 @@ pub fn flags(bounds: &Bounds) -> Vec<String> {
     .collect()
 }
 
+/// CBMC's address-space cap. Past it CBMC fails, and the function's
+/// outcome is `unknown`, instead of the machine running out of memory.
+pub const MEMORY_CAP_BYTES: u64 = 4 << 30;
+
+/// The time cap for goto-cc and goto-instrument, which only compile and list.
+const TOOL_TIMEOUT: Duration = Duration::from_secs(300);
+
 /// Functions without a body once `files` are linked: code outside both
 /// units, CBMC's own internals and the C library functions CBMC models.
 pub fn undefined_functions(tc: &Toolchain, workdir: &Path, files: &[PathBuf]) -> Result<BTreeSet<String>> {
     goto_cc(tc, workdir, files, "undefined.goto")?;
-    let out = Command::new(&tc.goto_instrument)
-        .args(["--list-undefined-functions", "undefined.goto"])
-        .current_dir(workdir)
-        .output()
-        .context("running goto-instrument")?;
-    if !out.status.success() {
-        bail!("goto-instrument failed: {}", tail(&out.stderr));
+    let argv = [path(&tc.goto_instrument), "--list-undefined-functions".into(), "undefined.goto".into()];
+    let done = sandbox::run(tc, workdir, &argv, &[], TOOL_TIMEOUT)?;
+    if done.timed_out || !done.output.status.success() {
+        bail!("goto-instrument failed: {}", tail(&done.output.stderr));
     }
-    Ok(String::from_utf8_lossy(&out.stdout)
+    Ok(String::from_utf8_lossy(&done.output.stdout)
         .lines()
         .map(str::trim)
         .filter(|l| !l.is_empty() && !l.starts_with("Reading GOTO program"))
@@ -103,12 +107,14 @@ pub fn undefined_functions(tc: &Toolchain, workdir: &Path, files: &[PathBuf]) ->
 }
 
 /// Compiles `files` (paths relative to `workdir`) with goto-cc and runs
-/// CBMC on them, stopping it at `timeout`.
+/// CBMC on them in the sandbox, with its memory capped and stopped at
+/// `timeout`.
 pub fn run(tc: &Toolchain, workdir: &Path, files: &[PathBuf], bounds: &Bounds, timeout: Duration) -> Result<CbmcResult> {
     goto_cc(tc, workdir, files, "harness.goto")?;
-    let mut cmd = Command::new(&tc.cbmc);
-    cmd.arg("harness.goto").args(flags(bounds)).current_dir(workdir);
-    let done = run_with_timeout(&mut cmd, timeout)?;
+    let mut argv = vec![path(&tc.prlimit), format!("--as={MEMORY_CAP_BYTES}"), "--".into(), path(&tc.cbmc)];
+    argv.push("harness.goto".into());
+    argv.extend(flags(bounds));
+    let done = sandbox::run(tc, workdir, &argv, &[], timeout)?;
     if done.timed_out {
         return Ok(CbmcResult { properties: Vec::new(), timed_out: true });
     }
@@ -119,16 +125,18 @@ pub fn run(tc: &Toolchain, workdir: &Path, files: &[PathBuf], bounds: &Bounds, t
 }
 
 fn goto_cc(tc: &Toolchain, workdir: &Path, files: &[PathBuf], out_name: &str) -> Result<()> {
-    let out = Command::new(&tc.goto_cc)
-        .args(files)
-        .args(["-o", out_name])
-        .current_dir(workdir)
-        .output()
-        .context("running goto-cc")?;
-    if !out.status.success() {
-        bail!("goto-cc failed: {}", tail(&out.stderr));
+    let mut argv = vec![path(&tc.goto_cc)];
+    argv.extend(files.iter().map(|f| path(f)));
+    argv.extend(["-o".to_string(), out_name.to_string()]);
+    let done = sandbox::run(tc, workdir, &argv, &[], TOOL_TIMEOUT)?;
+    if done.timed_out || !done.output.status.success() {
+        bail!("goto-cc failed: {}", tail(&done.output.stderr));
     }
     Ok(())
+}
+
+fn path(p: &Path) -> String {
+    p.to_string_lossy().into_owned()
 }
 
 /// The last lines of a tool's error output, for error messages.

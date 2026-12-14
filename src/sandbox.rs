@@ -1,0 +1,80 @@
+//! Where untrusted code runs: bubblewrap, with no network and a fresh view
+//! of the file system that holds only the system's program folders (read
+//! only), folders the caller hands over read only, and the work folder,
+//! the one place it can write. Home folders, keys and the rest of the
+//! machine are not there at all, so code from a pull request can neither
+//! send anything out nor read anything worth sending.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+
+use anyhow::Result;
+
+use crate::tools::{run_with_timeout, Finished, Toolchain};
+
+/// The whole environment inside the sandbox. Sanitizers stop at the first
+/// error; leak checking is off (a leak is not a change in behaviour, and
+/// LeakSanitizer cannot trace processes inside the sandbox).
+const ENV: &[(&str, &str)] = &[
+    ("PATH", "/usr/bin:/bin"),
+    ("HOME", "/tmp"),
+    ("TMPDIR", "/tmp"),
+    ("LANG", "C"),
+    ("ASAN_OPTIONS", "detect_leaks=0:halt_on_error=1:abort_on_error=0"),
+    ("UBSAN_OPTIONS", "print_stacktrace=1:halt_on_error=1"),
+];
+
+/// Top-level folders that hold programs and libraries. On merged-/usr
+/// systems they are links into /usr, and stay links inside.
+const SYSTEM_DIRS: &[&str] = &["/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32"];
+
+/// Files from /etc that programs need to start: the compiler links set by
+/// `update-alternatives`, and the dynamic linker's cache.
+const ETC_FILES: &[&str] = &["/etc/alternatives", "/etc/ld.so.cache", "/etc/ld.so.conf", "/etc/ld.so.conf.d"];
+
+/// Runs `argv` inside the sandbox with `workdir` as its current and only
+/// writable folder, and stops it at `timeout`.
+pub fn run(
+    tc: &Toolchain,
+    workdir: &Path,
+    argv: &[String],
+    read_only: &[PathBuf],
+    timeout: Duration,
+) -> Result<Finished> {
+    let mut cmd = Command::new(&tc.bwrap);
+    cmd.args(["--unshare-all", "--die-with-parent", "--new-session", "--cap-drop", "ALL", "--clearenv"]);
+    for (key, value) in ENV {
+        cmd.args(["--setenv", key, value]);
+    }
+    cmd.args(["--ro-bind", "/usr", "/usr"]);
+    for dir in SYSTEM_DIRS {
+        match fs::symlink_metadata(dir) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                cmd.arg("--symlink").arg(fs::read_link(dir)?).arg(dir);
+            }
+            Ok(meta) if meta.is_dir() => {
+                cmd.args(["--ro-bind", dir, dir]);
+            }
+            _ => {}
+        }
+    }
+    for file in ETC_FILES {
+        cmd.args(["--ro-bind-try", file, file]);
+    }
+    // Tools installed outside /usr (a CBMC unpacked by hand, say).
+    let tools = [&tc.cbmc, &tc.goto_cc, &tc.goto_instrument, &tc.clang, &tc.prlimit];
+    for dir in tools.iter().filter_map(|t| t.parent()).filter(|d| !d.starts_with("/usr")) {
+        cmd.arg("--ro-bind").arg(dir).arg(dir);
+    }
+    cmd.args(["--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"]);
+    for dir in read_only {
+        cmd.arg("--ro-bind").arg(dir).arg(dir);
+    }
+    // After the /tmp tmpfs, so a work folder under /tmp stays visible.
+    cmd.arg("--bind").arg(workdir).arg(workdir);
+    cmd.arg("--chdir").arg(workdir);
+    cmd.arg("--").args(argv);
+    run_with_timeout(&mut cmd, timeout)
+}

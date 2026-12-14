@@ -43,7 +43,7 @@ Each changed function gets one outcome (this is the milestone 1 design):
 | 4. Differential harness | Generated C, appended to the new unit. The same source builds for CBMC, where its inputs can take any value, or for replay, where it reads concrete inputs. | done |
 | 5. Outside calls | Functions defined outside the unit become shared stand-ins. For its *k*-th call, the old and the new version get the same answer, so a difference can only come from the changed code. The calls themselves are compared in order, with their integer and floating-point arguments. C library functions that CBMC models exactly (memory, strings, allocation) keep CBMC's models. | done |
 | 6. Model checking | CBMC 6.11.0, refused at any other version, with flags fixed by a spike whose outputs are committed as test fixtures. A time cap stops CBMC and everything it started. Each counterexample becomes named input bytes, ready for replay. | done |
-| 7. Replay | Each counterexample is compiled with clang `-fsanitize=address,undefined` and run inside bubblewrap with no network. | next |
+| 7. Replay | Each counterexample is compiled with clang `-fsanitize=address,undefined` and run inside bubblewrap. The sandbox has no network. It holds only the system's program folders, read-only, and one work folder, so home folders and keys are not there to read. CBMC runs in the same sandbox, with its memory capped. | done |
 | 8. Report and receipt | A short Markdown report, and a JSON receipt that is byte-identical across runs on the same commits. | next |
 | 9. Evaluation | Real merged C fixes from open-source projects, each with a known failing input. | next |
 
@@ -84,7 +84,7 @@ The test suite runs this end to end on Linux. Take a function that updates a glo
 - **Renaming works on source text, not on CBMC's goto programs.** The harness then compiles with ordinary C compilers, so CBMC and the sanitizer replay build the very same text.
 - **Equality rules favour precision.** Memory is compared by contents, never by address. Floating-point values compare bit for bit, except that any NaN equals any NaN. Read-only globals keep their own initializers in each copy and are not compared.
 - **The toolchain is pinned.** CBMC is installed from its release package and checked against a SHA-256 hash. The CBMC flags are fixed by a spike whose JSON outputs are committed as test fixtures, so the parser is tested against real tool output.
-- **Untrusted code runs without network.** The command-line tool runs pull-request code only inside bubblewrap. The planned GitHub Action uses GitHub's two-workflow pattern, so code from a fork never runs near a write token or a secret.
+- **Untrusted code runs without network.** The command-line tool runs pull-request code only inside bubblewrap. The sandbox does not see the rest of the machine: it holds the system's program folders (read-only) and its own work folder, the one place it can write. The planned GitHub Action uses GitHub's two-workflow pattern, so code from a fork never runs near a write token or a secret.
 
 ## Current limits
 

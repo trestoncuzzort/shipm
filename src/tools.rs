@@ -23,6 +23,7 @@ pub struct Toolchain {
     pub goto_instrument: PathBuf,
     pub clang: PathBuf,
     pub bwrap: PathBuf,
+    pub prlimit: PathBuf,
 }
 
 impl Toolchain {
@@ -52,6 +53,7 @@ impl Toolchain {
             goto_instrument: need("goto-instrument", "it ships with CBMC")?,
             clang: need("clang", "replay builds with clang's sanitizers")?,
             bwrap: need("bwrap", "untrusted code only runs inside bubblewrap")?,
+            prlimit: need("prlimit", "it caps CBMC's memory (util-linux)")?,
         })
     }
 }

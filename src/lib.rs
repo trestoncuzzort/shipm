@@ -10,5 +10,7 @@ pub mod git;
 pub mod harness;
 pub mod model;
 pub mod rename;
+pub mod replay;
+pub mod sandbox;
 pub mod stubs;
 pub mod tools;
