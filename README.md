@@ -74,8 +74,8 @@ Bounds: loops unwound up to 17 times, 8 elements behind each pointer parameter, 
 
 <details><summary>What "same" does not cover</summary>
 
-- Changes outside every function (macros, global variables, types) are not traced to the functions that use them.
-- (15 more lines: every limit of the check, listed in full in each report and receipt.)
+- Changes outside every function in a .c file (macros, global variables, types, and anything in a header) are not traced to the functions that use them; a changed header is named in the report.
+- (17 more lines: every limit of the check, listed in full in each report and receipt.)
 
 shipm 0.1.0, CBMC 6.11.0, gcc (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0.
 </details>
@@ -170,7 +170,7 @@ These limits are stated here so that they are never hidden in a result. A functi
 
 - Parameters and return values can be integers, enums, `bool`, `float` and `double`, or pointers to those types. Parameters can also be pointers to such pointers (cursors) and structures or unions passed by value. Typedefs are resolved, so `u8` and `uint32_t` work too.
 - A pointer parameter points to a buffer of 8 elements and is never NULL. A plain `char *` buffer ends with a zero byte, unless an end pointer bounds it. A cursor starts at the front of its own buffer.
-- An integer parameter named like a length (`n`, or a name ending in `len`, `length`, `size`, `count`, `cap`, `capacity`, `bytes` or `sz`) is at most 8 when the function has a buffer.
+- An integer parameter named like a length (`n`, or a name ending in `len`, `length`, `size`, `count`, `cap`, `capacity`, `bytes` or `sz`) is at most 8 when the function has a buffer, and at least 0 when its type is signed. A change in how a negative length is handled is not seen.
 - A structure passed by value holds arbitrary bytes, pointers inside it included, and a counterexample shows it as those bytes.
 - Supported globals are integer and floating-point variables and arrays of them.
 - A stand-in for an outside function writes nothing through its pointer arguments. Only its integer and floating-point arguments are compared.

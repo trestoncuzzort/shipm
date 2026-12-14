@@ -219,6 +219,18 @@ fn headers_the_build_generated_are_still_found() {
 }
 
 #[test]
+fn a_difference_only_at_negative_lengths_is_named_in_the_limits() {
+    // The new version no longer refuses a negative len. The harness holds a
+    // signed length at or above 0, so the check reads "same"; the receipt
+    // must say that negative lengths were not tried.
+    let dir = fixture_repo("negative_length");
+    let outcome = only_outcome(dir.path(), &shipm_check(dir.path(), &["--cflags", "-std=c11"]));
+    assert_eq!(outcome["outcome"], "same", "{outcome:#}");
+    let limits = receipt(dir.path())["limits"].to_string();
+    assert!(limits.contains("a negative length is not tried"), "{limits}");
+}
+
+#[test]
 fn a_change_only_to_a_header_is_named() {
     let dir = fixture_repo("comment_only");
     let repo = dir.path().join("repo");
