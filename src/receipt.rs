@@ -71,6 +71,16 @@ pub struct FunctionRef {
     pub name: String,
 }
 
+impl FunctionRef {
+    /// Where the function's harness is written under `out/harness/`: its
+    /// file's path, folders kept, then `--` and its name (`src/parse.c` and
+    /// `read_header` give `src/parse.c--read_header.c`). A C name holds no
+    /// `-`, so no two functions share a file.
+    pub fn harness_file(&self) -> String {
+        format!("{}--{}.c", self.path, self.name)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Parameter {
     pub name: String,

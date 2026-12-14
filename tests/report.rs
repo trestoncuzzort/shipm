@@ -180,3 +180,12 @@ fn decode_reads_values_by_type() {
     assert_eq!(decode("feff", "int16_t"), "-2");
     assert_eq!(decode("0102", "struct s"), "0x0102");
 }
+
+#[test]
+fn harness_files_never_collide() {
+    // Folders are kept, not flattened: src/a_b.c and src_a/b.c both held f.
+    let a = FunctionRef { path: "src/a_b.c".into(), name: "f".into() };
+    let b = FunctionRef { path: "src_a/b.c".into(), name: "f".into() };
+    assert_eq!(a.harness_file(), "src/a_b.c--f.c");
+    assert_eq!(b.harness_file(), "src_a/b.c--f.c");
+}

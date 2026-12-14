@@ -9,7 +9,6 @@ use clap::{Args, Parser, Subcommand};
 use shipm::check::{self, Options};
 use shipm::eval;
 use shipm::harness::Bounds;
-use shipm::receipt::FunctionRef;
 use shipm::report;
 
 #[derive(Parser)]
@@ -136,15 +135,14 @@ fn run_check(args: &CheckArgs) -> Result<u8> {
     let report = report::markdown(&checked.receipt);
     fs::create_dir_all(args.out.join("harness"))?;
     for (f, text) in &checked.harnesses {
-        fs::write(args.out.join("harness").join(harness_file(f)), text)?;
+        let file = args.out.join("harness").join(f.harness_file());
+        if let Some(dir) = file.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        fs::write(file, text)?;
     }
     fs::write(args.out.join("receipt.json"), checked.receipt.to_json())?;
     fs::write(args.out.join("report.md"), &report)?;
     println!("{}", report.lines().next().unwrap_or_default());
     Ok(if args.fail_on_change && checked.receipt.has_change() { 3 } else { 0 })
-}
-
-/// `src/parse.c` and `read_header` give `src_parse.c--read_header.c`.
-fn harness_file(f: &FunctionRef) -> String {
-    format!("{}--{}.c", f.path.replace('/', "_"), f.name)
 }
