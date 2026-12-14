@@ -366,3 +366,62 @@ fn typedef_values_read_as_their_type() {
     let report = fs::read_to_string(dir.path().join("out/report.md")).unwrap();
     assert!(report.contains("for `x = 0`: the old version returns `0`, the new one `4294967295`."), "{report}");
 }
+
+/// A two-commit repository whose second commit changes each of `files`
+/// (path, old text, new text), inside a folder that also holds `out/`.
+fn repo_with_files(files: &[(&str, &str, &str)]) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    let git = |args: &[&str]| {
+        let status = Command::new("git").args(args).current_dir(&repo).status().unwrap();
+        assert!(status.success(), "git {args:?}");
+    };
+    git(&["init", "-q"]);
+    git(&["config", "user.name", "shipm-test"]);
+    git(&["config", "user.email", "shipm-test@example.invalid"]);
+    for (round, message) in ["old", "new"].iter().enumerate() {
+        for (path, old, new) in files {
+            let file = repo.join(path);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(&file, if round == 0 { old } else { new }).unwrap();
+        }
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", message]);
+    }
+    dir
+}
+
+#[test]
+fn every_file_a_range_changes_is_checked() {
+    // Two files, each with its own f: both are compared, each under its own
+    // path, and each harness keeps its own file.
+    let dir = repo_with_files(&[
+        (
+            "src/a.c",
+            "static unsigned f(unsigned x) { return x; }\nunsigned use_a(unsigned x) { return f(x); }\n",
+            "static unsigned f(unsigned x) { return x + 1u; }\nunsigned use_a(unsigned x) { return f(x); }\n",
+        ),
+        ("lib/a.c", "unsigned f(unsigned x) { return x * 2u; }\n", "unsigned f(unsigned x) { return x + x; }\n"),
+    ]);
+    let out = shipm_check(dir.path(), &["--cflags", "-std=c11"]);
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    let r = receipt(dir.path());
+    let seen: Vec<(String, String, String)> = r["functions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| {
+            let s = |v: &Value| v.as_str().unwrap_or_default().to_string();
+            (s(&f["path"]), s(&f["name"]), s(&f["outcome"]["outcome"]))
+        })
+        .collect();
+    let want = [("lib/a.c", "f", "same"), ("src/a.c", "f", "changed")]
+        .map(|(p, n, o)| (p.to_string(), n.to_string(), o.to_string()))
+        .to_vec();
+    assert_eq!(seen, want, "{r:#}");
+    for file in ["lib/a.c--f.c", "src/a.c--f.c"] {
+        let text = fs::read_to_string(dir.path().join("out/harness").join(file)).unwrap();
+        assert!(text.contains("differential harness for f"), "{file}: {text}");
+    }
+}
