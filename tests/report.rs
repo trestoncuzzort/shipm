@@ -14,7 +14,35 @@ fn receipt(functions: Vec<FunctionReceipt>) -> Receipt {
         functions,
         added: vec![FunctionRef { path: "src/a.c".into(), name: "fresh".into() }],
         removed: vec![],
+        unchecked_headers: vec![],
     }
+}
+
+#[test]
+fn changed_headers_are_named_not_passed_over() {
+    // A pull request that only edits a header changes C code shipm does not
+    // check: the first line must not read as if nothing changed.
+    let mut r = receipt(vec![]);
+    r.added.clear();
+    assert_eq!(
+        markdown(&r).lines().next().unwrap(),
+        "**shipm** `aaaaaaaaaaaa..bbbbbbbbbbbb`: no function in a `.c` file changed."
+    );
+    r.unchecked_headers = vec!["include/ring.h".into()];
+    let text = markdown(&r);
+    assert_eq!(
+        text.lines().next().unwrap(),
+        "**shipm** `aaaaaaaaaaaa..bbbbbbbbbbbb`: no function in a `.c` file changed; 1 changed header not checked."
+    );
+    assert!(text.contains("- `include/ring.h`: a changed header, not checked"), "{text}");
+    let r = Receipt {
+        unchecked_headers: vec!["a.h".into(), "b.h".into()],
+        ..receipt(vec![function("f", Outcome::Same { bounded: false, reason: None })])
+    };
+    assert_eq!(
+        markdown(&r).lines().next().unwrap(),
+        "**shipm** `aaaaaaaaaaaa..bbbbbbbbbbbb`: 1 same, 1 added; 2 changed headers not checked."
+    );
 }
 
 fn function(name: &str, outcome: Outcome) -> FunctionReceipt {

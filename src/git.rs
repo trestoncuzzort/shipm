@@ -61,6 +61,14 @@ impl Repo {
         )
     }
 
+    /// Every file the range changes, by its path in `head`, sorted.
+    pub fn changed_files(&self, base: &str, head: &str) -> Result<Vec<String>> {
+        let out = run_git(&self.root, &["diff", "--name-only", "-M", "-z", "--no-ext-diff", base, head])?;
+        let mut files: Vec<String> = out.split('\0').filter(|p| !p.is_empty()).map(str::to_string).collect();
+        files.sort();
+        Ok(files)
+    }
+
     /// A file's contents at a revision.
     pub fn show(&self, rev: &str, path: &str) -> Result<String> {
         let spec = format!("{rev}:{path}");

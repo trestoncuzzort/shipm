@@ -27,10 +27,15 @@ pub fn markdown(r: &Receipt) -> String {
     if !r.removed.is_empty() {
         counts.push(format!("{} removed", r.removed.len()));
     }
-    if counts.is_empty() {
-        let _ = writeln!(s, "**shipm** {range}: no C function changed.");
-    } else {
-        let _ = writeln!(s, "**shipm** {range}: {}.", counts.join(", "));
+    let summary = if counts.is_empty() { "no function in a `.c` file changed".to_string() } else { counts.join(", ") };
+    match r.unchecked_headers.len() {
+        0 => {
+            let _ = writeln!(s, "**shipm** {range}: {summary}.");
+        }
+        n => {
+            let headers = if n == 1 { "1 changed header".to_string() } else { format!("{n} changed headers") };
+            let _ = writeln!(s, "**shipm** {range}: {summary}; {headers} not checked.");
+        }
     }
 
     section(&mut s, r, "New crashes", "new_crash");
@@ -39,13 +44,16 @@ pub fn markdown(r: &Receipt) -> String {
     section(&mut s, r, "Changed if the outside code can answer as the stand-ins did", "conditional");
     section(&mut s, r, "Unknown", "unknown");
     section(&mut s, r, "Same within the bounds", "same");
-    if !r.added.is_empty() || !r.removed.is_empty() {
+    if !r.added.is_empty() || !r.removed.is_empty() || !r.unchecked_headers.is_empty() {
         s.push_str("\n### Not compared\n\n");
         for f in &r.added {
             let _ = writeln!(s, "- `{}` in `{}`: added", f.name, f.path);
         }
         for f in &r.removed {
             let _ = writeln!(s, "- `{}` in `{}`: removed", f.name, f.path);
+        }
+        for path in &r.unchecked_headers {
+            let _ = writeln!(s, "- `{path}`: a changed header, not checked (shipm compares functions in `.c` files)");
         }
     }
 

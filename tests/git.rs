@@ -33,6 +33,13 @@ fn two_commit_repo() -> tempfile::TempDir {
 }
 
 #[test]
+fn changed_files_lists_every_file_a_range_changes() {
+    let dir = two_commit_repo();
+    let repo = Repo::open(dir.path()).unwrap();
+    assert_eq!(repo.changed_files("HEAD~1", "HEAD").unwrap(), vec!["a.c".to_string(), "notes.txt".to_string()]);
+}
+
+#[test]
 fn checkout_files_tell_tracked_from_untracked() {
     let dir = two_commit_repo();
     let p = dir.path();

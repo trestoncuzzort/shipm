@@ -219,6 +219,28 @@ fn headers_the_build_generated_are_still_found() {
 }
 
 #[test]
+fn a_change_only_to_a_header_is_named() {
+    let dir = fixture_repo("comment_only");
+    let repo = dir.path().join("repo");
+    let commit = |text: &str, message: &str| {
+        fs::create_dir_all(repo.join("include")).unwrap();
+        fs::write(repo.join("include/limits.h"), text).unwrap();
+        for args in [vec!["add", "include/limits.h"], vec!["commit", "-q", "-m", message]] {
+            assert!(Command::new("git").arg("-C").arg(&repo).args(&args).status().unwrap().success());
+        }
+    };
+    commit("#define LIMIT 10\n", "header");
+    commit("#define LIMIT 11\n", "header changed");
+    let out = shipm_check(dir.path(), &["--cflags", "-std=c11"]);
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    let report = fs::read_to_string(dir.path().join("out/report.md")).unwrap();
+    let first = report.lines().next().unwrap();
+    assert!(first.ends_with(": no function in a `.c` file changed; 1 changed header not checked."), "{report}");
+    assert!(report.contains("- `include/limits.h`: a changed header, not checked"), "{report}");
+    assert_eq!(receipt(dir.path())["unchecked_headers"], serde_json::json!(["include/limits.h"]));
+}
+
+#[test]
 fn only_compares_the_one_function_named() {
     let dir = fixture_repo("off_by_one");
     let opts = |name: &str| shipm::check::Options {

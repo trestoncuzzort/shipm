@@ -12,7 +12,7 @@ pub const SCHEMA: &str = "shipm.receipt/1";
 /// What a "same" in this receipt does not cover. Every receipt lists them,
 /// so nobody reads more into an outcome than was checked.
 pub const LIMITS: &[&str] = &[
-    "Changes outside every function (macros, global variables, types) are not traced to the functions that use them.",
+    "Changes outside every function in a .c file (macros, global variables, types, and anything in a header) are not traced to the functions that use them; a changed header is named in the report.",
     "Headers the build generated (a folder git tracks nothing in, or an untracked header beside tracked sources) are read from the checkout shipm runs in, so both versions see the same ones; nothing else of that checkout is visible to the code under check.",
     "__LINE__ is 0, and __DATE__, __TIME__ and __TIMESTAMP__ are fixed, in both versions, so moving code is not a change; a macro that makes names from __LINE__ may then not compile, which is unknown.",
     "Each pointer parameter points to its own buffer of buf_len elements: never NULL, never shared with another parameter.",
@@ -48,6 +48,12 @@ pub struct Receipt {
     /// never compared.
     pub added: Vec<FunctionRef>,
     pub removed: Vec<FunctionRef>,
+    /// Header files the range changes, sorted: C code shipm does not check
+    /// (a `static inline` function, a macro, a constant), named so that a
+    /// range that changes no function in a `.c` file does not read as one
+    /// that changes nothing.
+    #[serde(default)]
+    pub unchecked_headers: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

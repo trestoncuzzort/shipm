@@ -166,6 +166,8 @@ pub fn check(opts: &Options, progress: &mut dyn FnMut(&str)) -> Result<Checked> 
     added.sort_by(|a, b| (&a.path, &a.name).cmp(&(&b.path, &b.name)));
     removed.sort_by(|a, b| (&a.path, &a.name).cmp(&(&b.path, &b.name)));
     harnesses.sort_by(|a, b| (&a.0.path, &a.0.name).cmp(&(&b.0.path, &b.0.name)));
+    let unchecked_headers: Vec<String> =
+        repo.changed_files(&base, &head)?.into_iter().filter(|p| build::is_header(p)).collect();
 
     let receipt = Receipt {
         schema: SCHEMA.to_string(),
@@ -177,6 +179,7 @@ pub fn check(opts: &Options, progress: &mut dyn FnMut(&str)) -> Result<Checked> 
         functions: functions_out,
         added,
         removed,
+        unchecked_headers,
     };
     Ok(Checked { receipt, harnesses })
 }

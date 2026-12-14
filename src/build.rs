@@ -265,8 +265,14 @@ pub fn repo_relative(flags: &[String], root: &Path) -> Vec<String> {
     out
 }
 
-/// Endings of the header files a build may generate.
+/// Endings of C and C++ header files.
 const HEADER_ENDINGS: &[&str] = &[".h", ".hh", ".hpp", ".hxx", ".inc", ".inl", ".def", ".ipp", ".tcc", ".tpp"];
+
+/// Whether a path names a header file by its ending (dot files aside).
+pub fn is_header(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    !name.starts_with('.') && HEADER_ENDINGS.iter().any(|e| name.ends_with(e))
+}
 
 /// What the preprocessing sandbox reads besides the system's folders and
 /// the worktree, for the arguments [`preprocess_args`] gave: folders they
@@ -328,9 +334,8 @@ pub fn sandbox_reads(args: &[String], worktree: &Path, root: &Path, files: &Chec
         }
         let prefix = if rel.is_empty() { String::new() } else { format!("{rel}/") };
         for file in files.untracked.iter().filter(|f| f.starts_with(&prefix)) {
-            let (dir, name) = file.rsplit_once('/').unwrap_or(("", file));
-            let header = !name.starts_with('.') && HEADER_ENDINGS.iter().any(|e| name.ends_with(e));
-            if header && tracked_dirs.contains(dir) && stays_inside(&root.join(file)) {
+            let dir = file.rsplit_once('/').map_or("", |(dir, _)| dir);
+            if is_header(file) && tracked_dirs.contains(dir) && stays_inside(&root.join(file)) {
                 reads.insert(root.join(file));
             }
         }
