@@ -86,9 +86,10 @@ pub fn flags(bounds: &Bounds) -> Vec<String> {
     .collect()
 }
 
-/// CBMC's address-space cap. Past it CBMC fails, and the function's
-/// outcome is `unknown`, instead of the machine running out of memory.
-pub const MEMORY_CAP_BYTES: u64 = 4 << 30;
+/// CBMC's address-space cap, the one every tool that reads the pull
+/// request's code runs under. Past it CBMC fails, and the function's outcome
+/// is `unknown`, instead of the machine running out of memory.
+pub const MEMORY_CAP_BYTES: u64 = sandbox::TOOL_MEMORY_CAP_BYTES;
 
 /// The time cap for goto-cc and goto-instrument, which only compile and list.
 const TOOL_TIMEOUT: Duration = Duration::from_secs(300);
@@ -107,7 +108,7 @@ pub fn undefined_functions(
         return Ok(None);
     }
     let argv = [path(&tc.goto_instrument), "--list-undefined-functions".into(), "undefined.goto".into()];
-    let done = sandbox::run(tc, workdir, &argv, &[], left(deadline))?;
+    let done = sandbox::run_capped(tc, workdir, &argv, &[], left(deadline), MEMORY_CAP_BYTES)?;
     if done.timed_out {
         return Ok(None);
     }
@@ -157,10 +158,16 @@ pub fn run(
     if !goto_cc(tc, workdir, files, "harness.goto", timeout)? {
         return Ok(CbmcResult { properties: Vec::new(), timed_out: true });
     }
-    let mut argv = vec![path(&tc.prlimit), format!("--as={MEMORY_CAP_BYTES}"), "--".into(), path(&tc.cbmc)];
-    argv.push("harness.goto".into());
+    let mut argv = vec![path(&tc.cbmc), "harness.goto".into()];
     argv.extend(flags(bounds));
-    let done = sandbox::run(tc, workdir, &argv, &[], deadline.saturating_duration_since(Instant::now()))?;
+    let done = sandbox::run_capped(
+        tc,
+        workdir,
+        &argv,
+        &[],
+        deadline.saturating_duration_since(Instant::now()),
+        MEMORY_CAP_BYTES,
+    )?;
     if done.timed_out {
         return Ok(CbmcResult { properties: Vec::new(), timed_out: true });
     }
@@ -176,7 +183,7 @@ fn goto_cc(tc: &Toolchain, workdir: &Path, files: &[PathBuf], out_name: &str, ti
     let mut argv = vec![path(&tc.goto_cc)];
     argv.extend(files.iter().map(|f| path(f)));
     argv.extend(["-o".to_string(), out_name.to_string()]);
-    let done = sandbox::run(tc, workdir, &argv, &[], timeout.min(TOOL_TIMEOUT))?;
+    let done = sandbox::run_capped(tc, workdir, &argv, &[], timeout.min(TOOL_TIMEOUT), MEMORY_CAP_BYTES)?;
     if done.timed_out {
         return Ok(false);
     }

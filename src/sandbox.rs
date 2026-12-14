@@ -70,6 +70,29 @@ pub fn run(
     run_with_env(tc, workdir, argv, read_only, &[], timeout)
 }
 
+/// The memory cap for the tools that read code from a pull request:
+/// preprocessing, goto-cc, goto-instrument and CBMC. Past it they fail, and
+/// the function's outcome is `unknown`, instead of the machine running out
+/// of memory.
+pub const TOOL_MEMORY_CAP_BYTES: u64 = 4 << 30;
+
+/// [`run`], with the address space of `argv` capped at `memory_bytes`
+/// (prlimit, RLIMIT_AS). Not for sanitizer builds: their shadow memory
+/// needs more address space than they use (the replay caps its memory with
+/// the sanitizer's own option instead).
+pub fn run_capped(
+    tc: &Toolchain,
+    workdir: &Path,
+    argv: &[String],
+    read_only: &[PathBuf],
+    timeout: Duration,
+    memory_bytes: u64,
+) -> Result<Finished> {
+    let mut capped = vec![tc.prlimit.to_string_lossy().into_owned(), format!("--as={memory_bytes}"), "--".into()];
+    capped.extend_from_slice(argv);
+    run(tc, workdir, &capped, read_only, timeout)
+}
+
 /// [`run`], with `env` set inside the sandbox in place of the defaults of
 /// the same names.
 pub fn run_with_env(

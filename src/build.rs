@@ -192,7 +192,8 @@ pub struct Checkout<'a> {
     pub files: &'a CheckoutFiles,
 }
 
-/// Runs the preprocessor (`<cc> -E -P`) on `file` inside the sandbox, with
+/// Runs the preprocessor (`<cc> -E -P`) on `file` inside the sandbox, under
+/// the tools' memory cap, with
 /// the worktree as the working directory, so repository-relative paths in
 /// `flags` resolve inside it. The sandbox holds the worktree, the folders
 /// the flags name outside the repository, and from `checkout` only the
@@ -215,7 +216,7 @@ pub fn preprocess(
     };
     let mut argv = vec![tc.cc.to_string_lossy().into_owned()];
     argv.extend(args);
-    let done = sandbox::run(tc, worktree, &argv, &reads, timeout)?;
+    let done = sandbox::run_capped(tc, worktree, &argv, &reads, timeout, sandbox::TOOL_MEMORY_CAP_BYTES)?;
     if done.timed_out {
         bail!("preprocessing {file} took longer than {} s", timeout.as_secs());
     }

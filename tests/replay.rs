@@ -69,6 +69,21 @@ fn sandbox_stops_at_the_time_cap() {
     assert!(done.timed_out);
 }
 
+#[test]
+fn sandbox_stops_a_tool_at_its_memory_cap() {
+    // Preprocessing, goto-cc and goto-instrument run under a memory cap, as
+    // CBMC does: a tool that asks for more than the cap is refused it, and
+    // the machine keeps its memory.
+    let tc = Toolchain::detect().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let hold =
+        vec!["/bin/bash".into(), "-c".into(), "x=$(head -c 100000000 /dev/zero | tr '\\0' a); echo ${#x}".into()];
+    let done = sandbox::run_capped(&tc, dir.path(), &hold, &[], Duration::from_secs(60), 32 << 20).unwrap();
+    assert!(!done.output.status.success(), "{}", String::from_utf8_lossy(&done.output.stdout));
+    let done = sandbox::run_capped(&tc, dir.path(), &hold, &[], Duration::from_secs(60), 4 << 30).unwrap();
+    assert_eq!(String::from_utf8_lossy(&done.output.stdout).trim(), "100000000");
+}
+
 mod common;
 
 /// The spike's program, built for replay.
