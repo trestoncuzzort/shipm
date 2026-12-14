@@ -1,0 +1,310 @@
+//! Build information for a source file, and preprocessing it at a revision.
+//!
+//! Paths in `compile_commands.json` are absolute in the user's own checkout
+//! (or relative to a build directory). A check preprocesses each revision in
+//! a temporary worktree instead, so paths inside the repository are
+//! rewritten relative to the repository root, which the preprocessor then
+//! resolves inside the worktree; paths outside the repository stay as they
+//! are.
+
+use std::path::Path;
+use std::process::Command;
+
+use anyhow::{bail, Context, Result};
+use serde::Deserialize;
+
+/// How a file is compiled, as far as a check needs to know.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BuildInfo {
+    Flags(Vec<String>),
+    Missing,
+}
+
+/// Flags for `repo_relative`: the database's flags (if it has the file)
+/// followed by `cflags`; `Missing` when neither says anything.
+pub fn build_info(db: Option<&CompileDb>, cflags: Option<&str>, repo_relative: &str) -> BuildInfo {
+    let from_db = db.and_then(|d| d.flags_for(repo_relative));
+    let extra = cflags.map(split_command);
+    match (from_db, extra) {
+        (None, None) => BuildInfo::Missing,
+        (Some(mut flags), extra) => {
+            flags.extend(extra.unwrap_or_default());
+            BuildInfo::Flags(flags)
+        }
+        (None, Some(extra)) => BuildInfo::Flags(extra),
+    }
+}
+
+/// Flags whose value is a directory searched for headers.
+const DIR_FLAGS: &[&str] = &["-I", "-iquote", "-isystem", "-idirafter"];
+/// Flags whose value is a file read before the source file.
+const FILE_FLAGS: &[&str] = &["-include", "-imacros"];
+/// Flags whose value is a macro definition or name.
+const MACRO_FLAGS: &[&str] = &["-D", "-U"];
+
+#[derive(Deserialize)]
+struct RawEntry {
+    directory: String,
+    file: String,
+    command: Option<String>,
+    arguments: Option<Vec<String>>,
+}
+
+#[derive(Debug)]
+struct Entry {
+    /// Repository-relative path of the source file, `/`-separated.
+    file: String,
+    directory: String,
+    args: Vec<String>,
+}
+
+#[derive(Debug)]
+pub struct CompileDb {
+    root: String,
+    entries: Vec<Entry>,
+}
+
+impl CompileDb {
+    /// Reads a `compile_commands.json`. `repo_root` is the checkout its paths
+    /// refer to.
+    pub fn load(path: &Path, repo_root: &Path) -> Result<CompileDb> {
+        let text = std::fs::read_to_string(path)
+            .with_context(|| format!("reading {}", path.display()))?;
+        let raw: Vec<RawEntry> =
+            serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+        let root = posix(&repo_root.to_string_lossy());
+        let entries = raw
+            .into_iter()
+            .map(|e| {
+                let args = match (e.arguments, e.command) {
+                    (Some(a), _) => a,
+                    (None, Some(c)) => split_command(&c),
+                    (None, None) => Vec::new(),
+                };
+                let directory = posix(&e.directory);
+                let abs = join_norm(&directory, &posix(&e.file));
+                Entry { file: relative_to(&root, &abs).unwrap_or(abs), directory, args }
+            })
+            .collect();
+        Ok(CompileDb { root, entries })
+    }
+
+    /// The preprocessing flags for a file, or `None` if the database does
+    /// not compile it. Kept: the header-directory flags (`-I`, `-iquote`,
+    /// `-isystem`, `-idirafter`), forced includes (`-include`, `-imacros`),
+    /// `-D`, `-U`, `-std=`, `-m32` and `-m64`. `-I` is written joined
+    /// (`-Idir`), the longer flags as two words. When the database lists a
+    /// file more than once, the first entry is used.
+    pub fn flags_for(&self, repo_relative: &str) -> Option<Vec<String>> {
+        let entry = self.entries.iter().find(|e| e.file == repo_relative)?;
+        let mut out = Vec::new();
+        let mut args = entry.args.iter().skip(1); // the compiler itself
+        while let Some(arg) = args.next() {
+            let a = arg.as_str();
+            if a == "-include-pch" {
+                // A precompiled header (clang): built for one tree, not ours.
+                args.next();
+            } else if let Some((flag, value)) = match_flag(a, DIR_FLAGS, &mut args)
+                .or_else(|| match_flag(a, FILE_FLAGS, &mut args))
+            {
+                let path = self.rewrite(&entry.directory, &value);
+                if flag == "-I" {
+                    out.push(format!("-I{path}"));
+                } else {
+                    out.push(flag.to_string());
+                    out.push(path);
+                }
+            } else if let Some((flag, value)) = match_flag(a, MACRO_FLAGS, &mut args) {
+                out.push(format!("{flag}{value}"));
+            } else if a.starts_with("-std=") || a == "-m32" || a == "-m64" {
+                out.push(a.to_string());
+            }
+        }
+        Some(out)
+    }
+
+    /// A path from the database, made repository-relative when it lies
+    /// inside the repository.
+    fn rewrite(&self, directory: &str, path: &str) -> String {
+        let abs = join_norm(directory, &posix(path));
+        relative_to(&self.root, &abs).unwrap_or(abs)
+    }
+}
+
+/// `arg` as one of `flags`, with its value joined (`-Ifoo`, `-isystemfoo`)
+/// or in the next word (`-I foo`).
+fn match_flag<'a>(
+    arg: &str,
+    flags: &[&'static str],
+    rest: &mut impl Iterator<Item = &'a String>,
+) -> Option<(&'static str, String)> {
+    for &flag in flags {
+        if arg == flag {
+            return rest.next().map(|v| (flag, v.clone()));
+        }
+        if let Some(value) = arg.strip_prefix(flag) {
+            return Some((flag, value.to_string()));
+        }
+    }
+    None
+}
+
+/// Runs the preprocessor (`<cc> -E -P`) on `file` with the worktree as the
+/// working directory, so repository-relative paths in `flags` resolve
+/// inside it. When `fallback_root` is given, every relative header
+/// directory is also searched there, after all others, and a relative
+/// forced include missing from the worktree is read from there: headers the
+/// build generates (`config.h`) exist in the user's build, never in a fresh
+/// worktree. No sandbox: preprocessing runs no project code.
+pub fn preprocess(
+    cc: &str,
+    worktree: &Path,
+    file: &str,
+    flags: &[String],
+    fallback_root: Option<&Path>,
+) -> Result<String> {
+    let mut args: Vec<String> = vec!["-E".into(), "-P".into()];
+    let mut late_dirs: Vec<String> = Vec::new();
+    let mut iter = flags.iter();
+    while let Some(flag) = iter.next() {
+        if let Some(dir) = flag.strip_prefix("-I") {
+            args.push(flag.clone());
+            late_dirs.push(dir.to_string());
+        } else if DIR_FLAGS.contains(&flag.as_str()) {
+            let Some(dir) = iter.next() else { break };
+            args.push(flag.clone());
+            args.push(dir.clone());
+            late_dirs.push(dir.clone());
+        } else if FILE_FLAGS.contains(&flag.as_str()) {
+            let Some(path) = iter.next() else { break };
+            args.push(flag.clone());
+            args.push(match fallback_root {
+                Some(root) if is_relative(path) && !worktree.join(path).exists() => {
+                    root.join(path).display().to_string()
+                }
+                _ => path.clone(),
+            });
+        } else {
+            args.push(flag.clone());
+        }
+    }
+    if let Some(root) = fallback_root {
+        for dir in late_dirs.iter().filter(|d| is_relative(d)) {
+            args.push("-idirafter".into());
+            args.push(root.join(dir).display().to_string());
+        }
+    }
+    args.push(file.to_string());
+
+    let out = Command::new(cc)
+        .args(&args)
+        .current_dir(worktree)
+        .output()
+        .with_context(|| format!("running {cc}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let first: Vec<&str> = stderr.lines().take(8).collect();
+        bail!("preprocessing {file} failed: {}", first.join("\n"));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Splits a shell command line into words, reading quotes and backslashes
+/// as a POSIX shell does (no expansion).
+pub fn split_command(cmd: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut cur = String::new();
+    let mut in_word = false;
+    let mut chars = cmd.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => {
+                in_word = true;
+                for q in chars.by_ref() {
+                    if q == '\'' {
+                        break;
+                    }
+                    cur.push(q);
+                }
+            }
+            '"' => {
+                in_word = true;
+                while let Some(q) = chars.next() {
+                    match q {
+                        '"' => break,
+                        '\\' => match chars.next() {
+                            Some(e @ ('"' | '\\' | '$' | '`')) => cur.push(e),
+                            Some(other) => {
+                                cur.push('\\');
+                                cur.push(other);
+                            }
+                            None => cur.push('\\'),
+                        },
+                        _ => cur.push(q),
+                    }
+                }
+            }
+            '\\' => {
+                in_word = true;
+                if let Some(e) = chars.next() {
+                    cur.push(e);
+                }
+            }
+            c if c.is_whitespace() => {
+                if in_word {
+                    words.push(std::mem::take(&mut cur));
+                    in_word = false;
+                }
+            }
+            _ => {
+                in_word = true;
+                cur.push(c);
+            }
+        }
+    }
+    if in_word {
+        words.push(cur);
+    }
+    words
+}
+
+fn posix(p: &str) -> String {
+    p.replace('\\', "/")
+}
+
+fn is_relative(p: &str) -> bool {
+    !(p.starts_with('/') || p.as_bytes().get(1) == Some(&b':'))
+}
+
+/// Joins `p` onto `dir` (unless `p` is absolute) and removes `.` and `..`
+/// segments, without looking at the file system.
+fn join_norm(dir: &str, p: &str) -> String {
+    let joined = if is_relative(p) { format!("{dir}/{p}") } else { p.to_string() };
+    let absolute = joined.starts_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in joined.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            s => parts.push(s),
+        }
+    }
+    let body = parts.join("/");
+    if absolute {
+        format!("/{body}")
+    } else {
+        body
+    }
+}
+
+fn relative_to(root: &str, abs: &str) -> Option<String> {
+    let root = root.trim_end_matches('/');
+    let rest = abs.strip_prefix(root)?;
+    if rest.is_empty() {
+        Some(".".into())
+    } else {
+        rest.strip_prefix('/').map(str::to_string)
+    }
+}

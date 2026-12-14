@@ -1,5 +1,6 @@
 //! shipm: differential checking of the functions a pull request changes.
 
+pub mod build;
 pub mod cfuncs;
 pub mod changed;
 pub mod diffparse;

@@ -1,0 +1,137 @@
+use std::path::{Path, PathBuf};
+
+use shipm::build::{build_info, BuildInfo, CompileDb};
+
+fn fixture(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/compile_commands").join(name)
+}
+
+fn strings(v: &[&str]) -> Vec<String> {
+    v.iter().map(|s| s.to_string()).collect()
+}
+
+#[test]
+fn command_form_flags() {
+    let db = CompileDb::load(&fixture("basic.json"), Path::new("/home/u/proj")).unwrap();
+    let flags = db.flags_for("src/a.c").unwrap();
+    assert_eq!(
+        flags,
+        strings(&[
+            "-Iinclude",
+            "-Isrc/inc",
+            "-I/usr/include/glib-2.0",
+            "-DHAVE_CONFIG_H",
+            "-DNAME=\"x\"",
+            "-UNDEBUG",
+            "-std=gnu99",
+            "-include",
+            "build/config.h",
+            "-isystem",
+            "/opt/sys",
+            "-m32",
+        ])
+    );
+    assert_eq!(db.flags_for("lib/b.c").unwrap(), Vec::<String>::new());
+}
+
+#[test]
+fn arguments_form_flags() {
+    let db = CompileDb::load(&fixture("arguments_form.json"), Path::new("/home/u/proj")).unwrap();
+    assert_eq!(db.flags_for("src/a.c").unwrap(), strings(&["-Iinclude", "-DFOO=1", "-std=c11"]));
+}
+
+#[test]
+fn relative_include_rewritten() {
+    // "-I../src/inc" was relative to the build directory /home/u/proj/build.
+    let db = CompileDb::load(&fixture("basic.json"), Path::new("/home/u/proj")).unwrap();
+    let flags = db.flags_for("src/a.c").unwrap();
+    assert!(flags.contains(&"-Isrc/inc".to_string()), "{flags:?}");
+    assert!(!flags.iter().any(|f| f.contains("..")), "{flags:?}");
+}
+
+#[test]
+fn unknown_file_is_none() {
+    let db = CompileDb::load(&fixture("basic.json"), Path::new("/home/u/proj")).unwrap();
+    assert_eq!(db.flags_for("src/nothere.c"), None);
+}
+
+#[test]
+fn cflags_override_used_when_no_db() {
+    assert_eq!(
+        build_info(None, Some("-DX=1 -Iinc"), "a.c"),
+        BuildInfo::Flags(strings(&["-DX=1", "-Iinc"]))
+    );
+    assert_eq!(build_info(None, None, "a.c"), BuildInfo::Missing);
+
+    let db = CompileDb::load(&fixture("basic.json"), Path::new("/home/u/proj")).unwrap();
+    assert_eq!(build_info(Some(&db), None, "src/nothere.c"), BuildInfo::Missing);
+    assert_eq!(
+        build_info(Some(&db), Some("-DEXTRA"), "lib/b.c"),
+        BuildInfo::Flags(strings(&["-DEXTRA"])),
+        "--cflags are added after the database's flags"
+    );
+}
+
+#[test]
+fn joined_and_separate_forms_of_every_path_flag() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("compile_commands.json");
+    std::fs::write(
+        &db_path,
+        r#"[{"directory": "/r", "file": "a.c", "arguments": ["cc",
+            "-isystem/r/sys", "-iquote", "q", "-idirafter/late", "-imacros", "m.h",
+            "-include-pch", "pre.pch", "-c", "a.c"]}]"#,
+    )
+    .unwrap();
+    let db = CompileDb::load(&db_path, Path::new("/r")).unwrap();
+    assert_eq!(
+        db.flags_for("a.c").unwrap(),
+        strings(&["-isystem", "sys", "-iquote", "q", "-idirafter", "/late", "-imacros", "m.h"])
+    );
+}
+
+#[test]
+fn missing_database_file_is_an_error_naming_it() {
+    let err = CompileDb::load(Path::new("/no/such/compile_commands.json"), Path::new("/x")).unwrap_err();
+    assert!(format!("{err:#}").contains("compile_commands.json"));
+}
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use std::fs;
+
+    use shipm::build::preprocess;
+
+    #[test]
+    fn preprocess_expands_macros_and_includes() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("include")).unwrap();
+        fs::write(dir.path().join("include/h.h"), "#define TWICE(x) ((x) * 2)\n").unwrap();
+        fs::write(dir.path().join("a.c"), "#include \"h.h\"\nint f(int a) { return TWICE(a) + X; }\n").unwrap();
+        let flags = vec!["-Iinclude".to_string(), "-DX=3".to_string()];
+        let out = preprocess("cc", dir.path(), "a.c", &flags, None).unwrap();
+        assert!(out.contains("((a) * 2) + 3"), "{out}");
+        assert!(!out.contains("#define"));
+    }
+
+    #[test]
+    fn preprocess_falls_back_to_the_checkout_for_generated_headers() {
+        let worktree = tempfile::tempdir().unwrap();
+        let checkout = tempfile::tempdir().unwrap();
+        fs::create_dir(worktree.path().join("build")).unwrap();
+        fs::create_dir(checkout.path().join("build")).unwrap();
+        fs::write(checkout.path().join("build/config.h"), "#define GENERATED 7\n").unwrap();
+        fs::write(worktree.path().join("a.c"), "#include \"config.h\"\nint g = GENERATED;\n").unwrap();
+        let flags = vec!["-Ibuild".to_string()];
+        let out = preprocess("cc", worktree.path(), "a.c", &flags, Some(checkout.path())).unwrap();
+        assert!(out.contains("int g = 7;"), "{out}");
+    }
+
+    #[test]
+    fn preprocess_reports_compiler_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("a.c"), "#include \"missing.h\"\n").unwrap();
+        let err = preprocess("cc", dir.path(), "a.c", &[], None).unwrap_err();
+        assert!(format!("{err:#}").contains("missing.h"), "{err:#}");
+    }
+}

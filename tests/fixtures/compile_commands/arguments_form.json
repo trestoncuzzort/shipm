@@ -1,0 +1,7 @@
+[
+  {
+    "directory": "/home/u/proj",
+    "arguments": ["clang", "-I", "include", "-D", "FOO=1", "-std=c11", "-c", "src/a.c", "-o", "a.o"],
+    "file": "/home/u/proj/src/a.c"
+  }
+]

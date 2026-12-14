@@ -1,0 +1,12 @@
+[
+  {
+    "directory": "/home/u/proj/build",
+    "command": "/usr/bin/cc -I/home/u/proj/include -I../src/inc -I/usr/include/glib-2.0 -DHAVE_CONFIG_H -DNAME=\\\"x\\\" -UNDEBUG -std=gnu99 -O2 -Wall -include /home/u/proj/build/config.h -isystem /opt/sys -m32 -o a.o -c ../src/a.c",
+    "file": "../src/a.c"
+  },
+  {
+    "directory": "/home/u/proj",
+    "command": "cc -c lib/b.c",
+    "file": "lib/b.c"
+  }
+]
