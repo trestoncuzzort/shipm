@@ -17,7 +17,9 @@ curl -fsSL -o "$tmp/$CBMC_DEB" \
 echo "${CBMC_SHA256}  $tmp/$CBMC_DEB" | sha256sum -c -
 
 $SUDO apt-get update -qq
-$SUDO apt-get install -y -qq clang bubblewrap "$tmp/$CBMC_DEB"
+# gcc preprocesses for CBMC and builds the sanitizer replay (libasan and
+# libubsan come with it); bubblewrap is the sandbox; prlimit is in util-linux.
+$SUDO apt-get install -y -qq gcc bubblewrap util-linux "$tmp/$CBMC_DEB"
 
 # Ubuntu 24.04 can forbid unprivileged user namespaces through AppArmor, which
 # bubblewrap needs. On a throwaway CI machine, lift that restriction.
@@ -32,5 +34,5 @@ if ! bwrap --unshare-net --ro-bind / / true 2>/dev/null; then
 fi
 
 cbmc --version
-clang --version | head -1
+gcc --version | head -1
 bwrap --version

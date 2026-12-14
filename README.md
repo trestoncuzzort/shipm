@@ -2,7 +2,7 @@
 
 **Shows what a pull request changes in a C program's behaviour.** For every function a pull request changes, shipm calls the old and the new version with the same inputs and compares what they do. A bounded model checker then either proves that the two versions agree within stated bounds, or finds an input where they differ. Each difference is replayed on real compiled code under sanitizers before it is reported.
 
-> **Status: under construction, built in the open.** Milestone 1 is the `shipm check` command for C. The [Status](#status) table lists what works today. Nothing in this README claims more than that.
+> **Status: under construction, built in the open.** Milestone 1 is the `shipm check` command for C. It runs end to end today; the evaluation on real merged fixes comes next. The table under [How it works](#how-it-works) lists what works. Nothing in this README claims more than that.
 
 ## Why
 
@@ -23,15 +23,39 @@ Nobody writes specifications for a pull request. But every pull request comes wi
 
 ## What a check reports
 
-Each changed function gets one outcome (this is the milestone 1 design):
+Each changed function gets one outcome:
 
 | Outcome | Meaning |
 |---|---|
-| `same` | Proved equal for every input within the printed bounds (loop unwinding, buffer sizes, number of outside calls). |
-| `changed` | An input where the versions differ, replayed for real, with both outputs. |
-| `new crash` | An input where the new version fails a memory-safety or undefined-behaviour check and the old version does not. |
-| `both misbehave` | Both versions hit undefined behaviour on the same input. This is a finding about the old code too. |
-| `unknown` | With a reason: an unsupported type, a time cap, or missing build information. |
+| `same` | Proved equal for every input within the printed bounds (loop unwinding, buffer sizes, number of outside calls). `bounded: true` means a bound was reached, so paths past it were not explored. |
+| `changed` | An input where the versions differ, replayed for real, with both outputs. `old_crashes: true` marks a fix: the old version fails a sanitizer check on that input and the new one does not. |
+| `conditional` | A difference that replays only with the stand-ins' answers for code outside the file. It is real if that code can return those answers. |
+| `new_crash` | An input where the new version fails a memory-safety or undefined-behaviour check and the old version does not. |
+| `both_misbehave` | Both versions fail the same kind of check on the same input. This is a finding about the old code too. |
+| `unknown` | With a reason: an unsupported type, a time cap, missing build information, or a difference that did not replay. |
+
+## Try it
+
+On Ubuntu 24.04 or WSL (`tools/install-linux-deps.sh` installs CBMC 6.11.0, gcc and bubblewrap):
+
+```sh
+cargo build --release
+./target/release/shipm check main..my-branch --compile-commands build/compile_commands.json
+```
+
+Projects without a `compile_commands.json` can pass flags instead, as in `--cflags "-std=c11 -Iinclude"`. shipm writes `out/report.md`, `out/receipt.json` and each generated harness under `out/harness/`. It exits with 0 when the check finished, whatever the outcomes, and with 2 on a missing tool or a bad input. With `--fail-on-change`, it exits with 3 when a function changed or newly crashes.
+
+These lines are real reports on the end-to-end fixtures in `tests/e2e/cases`. CI runs each of them on every push:
+
+```
+- `clamp_index` in `src/case.c`: the return value differs for `i = 8`: the old version returns `7`, the new one `8`.
+- `add_clamped` in `src/case.c`: a fix. The old version fails `arithmetic overflow on signed + in a + b` for `a = 2080374815`, `b = 133971912`; the new version returns `2147483647`.
+- `get_or_default` in `src/case.c`: the new version fails `AddressSanitizer: SEGV in get_or_default (new.c:5)` for `i = 268435456`; the old version does not.
+- `lookup_masked` in `src/case.c`: the return value differs for `k = 0` with the stand-ins' answers.
+- `manhattan` in `src/case.c`: unsupported type: parameter p: struct point.
+```
+
+The first line is an off-by-one (`i >= 8` became `i > 8`). The second is an overflow fix. The third is a bounds check the change removed. The receipt holds the same facts for machines: the commits, the tool versions, the bounds, the limits, each counterexample's input bytes and a SHA-256 of each harness. Two runs on the same commits give the same bytes.
 
 ## How it works
 
@@ -43,9 +67,9 @@ Each changed function gets one outcome (this is the milestone 1 design):
 | 4. Differential harness | Generated C, appended to the new unit. The same source builds for CBMC, where its inputs can take any value, or for replay, where it reads concrete inputs. | done |
 | 5. Outside calls | Functions defined outside the unit become shared stand-ins. For its *k*-th call, the old and the new version get the same answer, so a difference can only come from the changed code. The calls themselves are compared in order, with their integer and floating-point arguments. C library functions that CBMC models exactly (memory, strings, allocation) keep CBMC's models. | done |
 | 6. Model checking | CBMC 6.11.0, refused at any other version, with flags fixed by a spike whose outputs are committed as test fixtures. A time cap stops CBMC and everything it started. Each counterexample becomes named input bytes, ready for replay. | done |
-| 7. Replay | Each counterexample is compiled with clang `-fsanitize=address,undefined` and run inside bubblewrap. The sandbox has no network. It holds only the system's program folders, read-only, and one work folder, so home folders and keys are not there to read. CBMC runs in the same sandbox, with its memory capped. | done |
+| 7. Replay | Each counterexample is compiled with gcc `-fsanitize=address,undefined` and run inside bubblewrap. gcc also preprocesses both revisions, in the same sandbox: clang cannot compile gcc-preprocessed glibc headers, and CBMC cannot read clang-preprocessed ones. The sandbox has no network. It holds only the system's program folders, read-only, and one work folder, so home folders and keys are not there to read. CBMC runs in the same sandbox, with its memory capped. | done |
 | 8. Verdict | Failed harness checks are replayed with both copies. Failed safety checks are replayed with each copy alone, which tells whether the change adds a crash, fixes one, or leaves one in place. A difference that does not replay is never reported as `changed`. | done |
-| 9. Report and receipt | A short Markdown report, and a JSON receipt that is byte-identical across runs on the same commits. | next |
+| 9. Report and receipt | `shipm check BASE..HEAD` runs steps 1 to 8 for each changed function. It writes a short Markdown report and a JSON receipt with sorted keys and no times or machine paths, so it is byte-identical across runs on the same commits. Nine fixture repositories, one or more per outcome, run end to end in CI. | done |
 | 10. Evaluation | Real merged C fixes from open-source projects, each with a known failing input. | next |
 
 ### A generated harness
@@ -89,7 +113,9 @@ The test suite runs this end to end on Linux. Take a function that updates a glo
 
 ## Current limits
 
-These limits are stated here so that they are never hidden in a result. A function outside them gets `unknown: unsupported type ...`; shipm never guesses.
+These limits are stated here so that they are never hidden in a result. A function outside them gets `unknown: unsupported type ...`; shipm never guesses. Every receipt also lists the limits of what its `same` covers, in full.
+
+- A change outside every function (a macro, a global variable, a type) is not yet traced to the functions that use it.
 
 - Parameters and return values can be integers, enums, `bool`, `float` and `double`, or pointers to those types. Typedefs are resolved, so `u8` and `uint32_t` work too.
 - A pointer parameter points to a buffer of 8 elements and is never NULL. A plain `char *` buffer ends with a zero byte.
@@ -115,7 +141,7 @@ cargo build
 cargo test --all
 ```
 
-The unit tests run on any OS. On Linux, the suite also compiles the generated harnesses with `cc` and `goto-cc` and runs CBMC and the replay binary, so it needs those tools installed. On Ubuntu 24.04, `tools/install-linux-deps.sh` installs CBMC 6.11.0 (with its SHA-256 checked), clang and bubblewrap. CI runs the whole suite on every push.
+The unit tests run on any OS. On Linux, the suite also compiles the generated harnesses with `cc` and `goto-cc` and runs CBMC and the replay binary, so it needs those tools installed. On Ubuntu 24.04, `tools/install-linux-deps.sh` installs CBMC 6.11.0 (with its SHA-256 checked), gcc and bubblewrap. CI runs the whole suite on every push, including `shipm check` end to end on the fixture repositories.
 
 ## Related work
 

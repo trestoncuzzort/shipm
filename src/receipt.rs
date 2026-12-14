@@ -1,0 +1,102 @@
+//! The receipt: everything a check found, in a form a machine reads and a
+//! second run reproduces byte for byte. It holds no time, no absolute path,
+//! no user or host name; keys are sorted.
+
+use serde::{Deserialize, Serialize};
+
+use crate::harness::Bounds;
+use crate::model::Outcome;
+
+pub const SCHEMA: &str = "shipm.receipt/1";
+
+/// What a "same" in this receipt does not cover. Every receipt lists them,
+/// so nobody reads more into an outcome than was checked.
+pub const LIMITS: &[&str] = &[
+    "Changes outside every function (macros, global variables, types) are not traced to the functions that use them.",
+    "Headers the build generates are read from the checkout shipm runs in, so both versions see the same ones.",
+    "Each pointer parameter points to its own buffer of buf_len elements: never NULL, never shared with another parameter.",
+    "A plain char buffer ends with a zero byte (a C string).",
+    "Global variables are compared as bytes; a global in only one version keeps its initial value and is not compared.",
+    "Global variables defined in no version and not comparable (pointers, structures) are shared by both copies.",
+    "Static local variables start from their initial values.",
+    "Code outside both versions is replaced by stand-ins that return the same answer to both copies and write nothing through pointers.",
+    "Calls to outside code are compared in order, with integer and floating-point arguments only; pointer, structure and variadic arguments are not compared, and a difference in order is not told apart from a difference in arguments.",
+    "Paths that end in exit or abort are not compared.",
+    "There is no fuzzing fallback: a model checker time-out is unknown.",
+    "Replay results are read from the program's standard output, which the code under check can also write to.",
+];
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Receipt {
+    pub schema: String,
+    /// Full commit SHAs.
+    pub base: String,
+    pub head: String,
+    pub tools: Tools,
+    pub bounds: Bounds,
+    pub limits: Vec<String>,
+    /// Functions present in both revisions whose code changed, sorted by
+    /// path, then name.
+    pub functions: Vec<FunctionReceipt>,
+    /// Functions only in the head revision, or only in the base one: listed,
+    /// never compared.
+    pub added: Vec<FunctionRef>,
+    pub removed: Vec<FunctionRef>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Tools {
+    pub shipm: String,
+    pub cbmc: String,
+    /// The compiler that preprocessed the units and built the replay, as its
+    /// `--version` names itself.
+    pub cc: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FunctionRef {
+    pub path: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Parameter {
+    pub name: String,
+    pub c_type: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FunctionReceipt {
+    pub path: String,
+    pub name: String,
+    /// The signature as the head revision writes it.
+    pub return_type: String,
+    pub parameters: Vec<Parameter>,
+    pub outcome: Outcome,
+    /// SHA-256 of the generated harness and stand-ins, when one was made.
+    pub harness_sha256: Option<String>,
+    /// Outside functions replaced by stand-ins.
+    pub stand_ins: Vec<String>,
+    /// Outside C library functions left to CBMC's own models.
+    pub library_models: Vec<String>,
+}
+
+impl Receipt {
+    /// The receipt as JSON with sorted keys, two-space indents and a final
+    /// newline.
+    pub fn to_json(&self) -> String {
+        // serde_json's map is ordered by key unless `preserve_order` is on,
+        // so going through a Value sorts every object's keys.
+        let value = serde_json::to_value(self).expect("a receipt always serialises");
+        let mut text = serde_json::to_string_pretty(&value).expect("a JSON value always serialises");
+        text.push('\n');
+        text
+    }
+
+    /// Whether any function changed or newly crashes: what `--fail-on-change` fails on.
+    pub fn has_change(&self) -> bool {
+        self.functions
+            .iter()
+            .any(|f| matches!(f.outcome, Outcome::Changed { .. } | Outcome::NewCrash { .. }))
+    }
+}

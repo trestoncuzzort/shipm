@@ -1,0 +1,265 @@
+//! The Markdown report: what a reviewer reads first. One line with the
+//! counts, then the findings that need a look, then the rest, with the
+//! bounds always beside any "same".
+
+use std::fmt::Write as _;
+
+use crate::ctypes::{classify, Kind};
+use crate::model::{InputValue, Outcome};
+use crate::receipt::{FunctionReceipt, Receipt};
+
+/// Outcome words in the order the report lists them, most serious first.
+const ORDER: &[&str] = &["new_crash", "changed", "both_misbehave", "conditional", "unknown", "same"];
+
+pub fn markdown(r: &Receipt) -> String {
+    let mut s = String::new();
+    let range = format!("`{}..{}`", short(&r.base), short(&r.head));
+    let mut counts: Vec<String> = ORDER
+        .iter()
+        .filter_map(|word| {
+            let n = r.functions.iter().filter(|f| outcome_word(&f.outcome) == *word).count();
+            (n > 0).then(|| format!("{n} {word}"))
+        })
+        .collect();
+    if !r.added.is_empty() {
+        counts.push(format!("{} added", r.added.len()));
+    }
+    if !r.removed.is_empty() {
+        counts.push(format!("{} removed", r.removed.len()));
+    }
+    if counts.is_empty() {
+        let _ = writeln!(s, "**shipm** {range}: no C function changed.");
+    } else {
+        let _ = writeln!(s, "**shipm** {range}: {}.", counts.join(", "));
+    }
+
+    section(&mut s, r, "New crashes", "new_crash");
+    section(&mut s, r, "Changed", "changed");
+    section(&mut s, r, "Both versions misbehave", "both_misbehave");
+    section(&mut s, r, "Changed if the outside code can answer as the stand-ins did", "conditional");
+    section(&mut s, r, "Unknown", "unknown");
+    section(&mut s, r, "Same within the bounds", "same");
+    if !r.added.is_empty() || !r.removed.is_empty() {
+        s.push_str("\n### Not compared\n\n");
+        for f in &r.added {
+            let _ = writeln!(s, "- `{}` in `{}`: added", f.name, f.path);
+        }
+        for f in &r.removed {
+            let _ = writeln!(s, "- `{}` in `{}`: removed", f.name, f.path);
+        }
+    }
+
+    let b = &r.bounds;
+    let _ = write!(
+        s,
+        "\nBounds: loops unwound up to {} times, {} elements behind each pointer parameter, {} answers per outside \
+         function per version. \"Same\" holds within these bounds; \"bounded\" marks a function where one was reached, \
+         so paths past it were not explored.\n",
+        b.unwind, b.buf_len, b.max_calls
+    );
+
+    let with_inputs: Vec<&FunctionReceipt> = r.functions.iter().filter(|f| !inputs(&f.outcome).is_empty()).collect();
+    if !with_inputs.is_empty() {
+        s.push_str("\n<details><summary>Inputs</summary>\n\n");
+        for f in with_inputs {
+            let _ = writeln!(s, "`{}` in `{}`:\n", f.name, f.path);
+            for input in inputs(&f.outcome) {
+                let _ = writeln!(s, "- {} = {}", label(f, &input.name), value_of(f, input));
+            }
+            s.push('\n');
+        }
+        s.push_str("</details>\n");
+    }
+    s.push_str("\n<details><summary>What \"same\" does not cover</summary>\n\n");
+    for limit in &r.limits {
+        let _ = writeln!(s, "- {limit}");
+    }
+    let _ = writeln!(s, "\nshipm {}, CBMC {}, {}.\n</details>", r.tools.shipm, r.tools.cbmc, r.tools.cc);
+    s
+}
+
+fn section(s: &mut String, r: &Receipt, title: &str, word: &str) {
+    let fs: Vec<&FunctionReceipt> = r.functions.iter().filter(|f| outcome_word(&f.outcome) == word).collect();
+    if fs.is_empty() {
+        return;
+    }
+    let _ = writeln!(s, "\n### {title}\n");
+    for f in fs {
+        let _ = writeln!(s, "- {}", entry(f));
+    }
+}
+
+/// One line about one function.
+fn entry(f: &FunctionReceipt) -> String {
+    let who = format!("`{}` in `{}`", f.name, f.path);
+    let on = |inputs: &[InputValue]| {
+        let args = arguments(f, inputs);
+        if args.is_empty() { String::new() } else { format!(" for {args}") }
+    };
+    match &f.outcome {
+        Outcome::NewCrash { inputs, sanitizer } => {
+            format!("{who}: the new version fails `{sanitizer}`{}; the old version does not.", on(inputs))
+        }
+        Outcome::Changed { checks, inputs, old_crashes: true, new_return_hex, .. } => {
+            let after = match new_return_hex {
+                Some(hex) => format!("the new version returns {}", ret(f, hex)),
+                None => "the new version does not".to_string(),
+            };
+            format!("{who}: a fix. The old version fails `{}`{}; {after}.", checks.join("`, `"), on(inputs))
+        }
+        Outcome::Changed { checks, inputs, old_return_hex, new_return_hex, .. } => {
+            let mut line = format!("{who}: {}{}", differ(checks), on(inputs));
+            if let (Some(old), Some(new)) = (old_return_hex, new_return_hex) {
+                if old != new {
+                    let _ = write!(line, ": the old version returns {}, the new one {}", ret(f, old), ret(f, new));
+                }
+            }
+            line.push('.');
+            line
+        }
+        Outcome::Conditional { checks, inputs } => {
+            format!("{who}: {}{} with the stand-ins' answers.", differ(checks), on(inputs))
+        }
+        Outcome::BothMisbehave { inputs, sanitizer } => {
+            format!("{who}: both versions fail `{sanitizer}`{}.", on(inputs))
+        }
+        Outcome::Unknown { reason } => format!("{who}: {reason}."),
+        Outcome::Same { bounded, reason } => {
+            let mut notes = Vec::new();
+            if *bounded {
+                notes.push("bounded".to_string());
+            }
+            if let Some(why) = reason {
+                notes.push(why.clone());
+            }
+            if notes.is_empty() { who } else { format!("{who} ({})", notes.join(", ")) }
+        }
+    }
+}
+
+/// "the return value differs", "the buffer behind buf and the global count differ".
+fn differ(checks: &[String]) -> String {
+    let words: Vec<String> = checks
+        .iter()
+        .map(|c| {
+            if c == "shipm.return" {
+                "the return value".to_string()
+            } else if c == "shipm.calls" {
+                "the calls to outside code".to_string()
+            } else if let Some(p) = c.strip_prefix("shipm.param.") {
+                format!("the buffer behind {p}")
+            } else if let Some(g) = c.strip_prefix("shipm.global.") {
+                format!("the global {g}")
+            } else {
+                format!("`{c}`")
+            }
+        })
+        .collect();
+    match words.as_slice() {
+        [] => "the result differs".to_string(),
+        [one] => format!("{one} differs"),
+        [rest @ .., last] => format!("{} and {last} differ", rest.join(", ")),
+    }
+}
+
+pub fn outcome_word(o: &Outcome) -> &'static str {
+    match o {
+        Outcome::Same { .. } => "same",
+        Outcome::Changed { .. } => "changed",
+        Outcome::Conditional { .. } => "conditional",
+        Outcome::NewCrash { .. } => "new_crash",
+        Outcome::BothMisbehave { .. } => "both_misbehave",
+        Outcome::Unknown { .. } => "unknown",
+    }
+}
+
+fn inputs(o: &Outcome) -> &[InputValue] {
+    match o {
+        Outcome::Changed { inputs, .. }
+        | Outcome::Conditional { inputs, .. }
+        | Outcome::NewCrash { inputs, .. }
+        | Outcome::BothMisbehave { inputs, .. } => inputs,
+        Outcome::Same { .. } | Outcome::Unknown { .. } => &[],
+    }
+}
+
+/// The scalar arguments of a counterexample, as a call would write them:
+/// `i = 8, n = -1`.
+fn arguments(f: &FunctionReceipt, inputs: &[InputValue]) -> String {
+    inputs
+        .iter()
+        .filter(|i| i.name.starts_with("shipm_in_"))
+        .map(|i| format!("`{} = {}`", label(f, &i.name), value_of(f, i).trim_matches('`')))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// What a harness input stands for, in the function's own words.
+fn label(f: &FunctionReceipt, name: &str) -> String {
+    let param = |k: &str| {
+        k.parse::<usize>()
+            .ok()
+            .and_then(|k| f.parameters.get(k).map(|p| if p.name.is_empty() { format!("parameter {k}") } else { p.name.clone() }))
+    };
+    if let Some(k) = name.strip_prefix("shipm_in_") {
+        param(k).unwrap_or_else(|| name.to_string())
+    } else if let Some(k) = name.strip_prefix("shipm_buf_") {
+        param(k).map(|p| format!("the buffer behind {p}")).unwrap_or_else(|| name.to_string())
+    } else if let Some(g) = name.strip_prefix("shipm_init_") {
+        format!("{g} at the start")
+    } else if let Some(callee) = name.strip_prefix("shipm_rets_") {
+        format!("answers of {callee}()")
+    } else {
+        name.to_string()
+    }
+}
+
+fn value_of(f: &FunctionReceipt, input: &InputValue) -> String {
+    let c_type = input
+        .name
+        .strip_prefix("shipm_in_")
+        .and_then(|k| k.parse::<usize>().ok())
+        .and_then(|k| f.parameters.get(k))
+        .map(|p| p.c_type.as_str());
+    match c_type {
+        Some(t) => format!("`{}`", decode(&input.bytes_hex, t)),
+        None => format!("bytes `{}`", input.bytes_hex),
+    }
+}
+
+fn ret(f: &FunctionReceipt, hex: &str) -> String {
+    format!("`{}`", decode(hex, &f.return_type))
+}
+
+/// A value from its bytes (little-endian, as the harness stored it), read
+/// as `c_type`; the bytes themselves when the type is not a plain number.
+pub fn decode(hex: &str, c_type: &str) -> String {
+    let Ok(bytes) = hex::decode(hex) else { return format!("0x{hex}") };
+    match classify(c_type) {
+        Kind::Int { c_type } if matches!(bytes.len(), 1 | 2 | 4 | 8) => {
+            let mut buf = [0u8; 8];
+            buf[..bytes.len()].copy_from_slice(&bytes);
+            let raw = u64::from_le_bytes(buf);
+            if is_unsigned(&c_type) {
+                raw.to_string()
+            } else {
+                let shift = 64 - 8 * bytes.len() as u32;
+                (((raw << shift) as i64) >> shift).to_string()
+            }
+        }
+        Kind::Float { .. } if bytes.len() == 4 => f32::from_le_bytes(bytes[..4].try_into().unwrap()).to_string(),
+        Kind::Float { .. } if bytes.len() == 8 => f64::from_le_bytes(bytes[..8].try_into().unwrap()).to_string(),
+        _ => format!("0x{hex}"),
+    }
+}
+
+fn is_unsigned(c_type: &str) -> bool {
+    c_type.split_whitespace().any(|w| w == "unsigned" || w == "_Bool" || w == "bool")
+        || c_type.starts_with("uint")
+        || c_type.starts_with("__uint")
+        || matches!(c_type, "size_t" | "char16_t" | "char32_t" | "wint_t")
+}
+
+fn short(sha: &str) -> &str {
+    &sha[..sha.len().min(12)]
+}

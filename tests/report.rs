@@ -1,0 +1,91 @@
+use shipm::harness::Bounds;
+use shipm::model::{InputValue, Outcome};
+use shipm::receipt::{FunctionReceipt, FunctionRef, Parameter, Receipt, Tools, LIMITS, SCHEMA};
+use shipm::report::{decode, markdown};
+
+fn receipt(functions: Vec<FunctionReceipt>) -> Receipt {
+    Receipt {
+        schema: SCHEMA.into(),
+        base: "a".repeat(40),
+        head: "b".repeat(40),
+        tools: Tools { shipm: "0.1.0".into(), cbmc: "6.11.0".into(), cc: "gcc 13".into() },
+        bounds: Bounds::default(),
+        limits: LIMITS.iter().map(|l| l.to_string()).collect(),
+        functions,
+        added: vec![FunctionRef { path: "src/a.c".into(), name: "fresh".into() }],
+        removed: vec![],
+    }
+}
+
+fn function(name: &str, outcome: Outcome) -> FunctionReceipt {
+    FunctionReceipt {
+        path: "src/a.c".into(),
+        name: name.into(),
+        return_type: "int".into(),
+        parameters: vec![Parameter { name: "i".into(), c_type: "int".into() }],
+        outcome,
+        harness_sha256: None,
+        stand_ins: vec![],
+        library_models: vec![],
+    }
+}
+
+fn changed(checks: &[&str], inputs: Vec<InputValue>, old: Option<&str>, new: Option<&str>) -> Outcome {
+    Outcome::Changed {
+        checks: checks.iter().map(|c| c.to_string()).collect(),
+        inputs,
+        old_return_hex: old.map(str::to_string),
+        new_return_hex: new.map(str::to_string),
+        old_crashes: false,
+    }
+}
+
+#[test]
+fn first_line_counts_each_outcome_most_serious_first() {
+    let r = receipt(vec![
+        function("f", Outcome::Same { bounded: false, reason: None }),
+        function("g", changed(&["shipm.return"], vec![], None, None)),
+        function("h", Outcome::Same { bounded: true, reason: None }),
+    ]);
+    let first = markdown(&r).lines().next().unwrap().to_string();
+    assert_eq!(first, "**shipm** `aaaaaaaaaaaa..bbbbbbbbbbbb`: 1 changed, 2 same, 1 added.");
+}
+
+#[test]
+fn changed_entry_reads_as_a_call_with_both_results() {
+    let input = InputValue { name: "shipm_in_0".into(), bytes_hex: "08000000".into() };
+    let r = receipt(vec![function("clamp", changed(&["shipm.return"], vec![input], Some("07000000"), Some("08000000")))]);
+    let text = markdown(&r);
+    assert!(
+        text.contains(
+            "- `clamp` in `src/a.c`: the return value differs for `i = 8`: the old version returns `7`, the new one `8`."
+        ),
+        "{text}"
+    );
+}
+
+#[test]
+fn check_names_read_as_words() {
+    let checks = ["shipm.param.buf", "shipm.global.count", "shipm.calls"];
+    let text = markdown(&receipt(vec![function("f", changed(&checks, vec![], None, None))]));
+    assert!(text.contains("the buffer behind buf, the global count and the calls to outside code differ."), "{text}");
+}
+
+#[test]
+fn bounds_are_printed_beside_same() {
+    let text = markdown(&receipt(vec![function("f", Outcome::Same { bounded: true, reason: None })]));
+    assert!(text.contains("- `f` in `src/a.c` (bounded)"), "{text}");
+    assert!(text.contains("loops unwound up to 17 times, 8 elements behind each pointer parameter, 8 answers"), "{text}");
+}
+
+#[test]
+fn decode_reads_values_by_type() {
+    assert_eq!(decode("ffffffff", "int"), "-1");
+    assert_eq!(decode("ffffffff", "unsigned int"), "4294967295");
+    assert_eq!(decode("ff", "unsigned char"), "255");
+    assert_eq!(decode("ff", "char"), "-1");
+    assert_eq!(decode("000000000000f83f", "double"), "1.5");
+    assert_eq!(decode("0100", "uint16_t"), "1");
+    assert_eq!(decode("feff", "int16_t"), "-2");
+    assert_eq!(decode("0102", "struct s"), "0x0102");
+}

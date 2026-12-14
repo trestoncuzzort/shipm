@@ -163,6 +163,27 @@ pub fn preprocess(
     flags: &[String],
     fallback_root: Option<&Path>,
 ) -> Result<String> {
+    let args = preprocess_args(worktree, file, flags, fallback_root);
+    let out = Command::new(cc)
+        .args(&args)
+        .current_dir(worktree)
+        .output()
+        .with_context(|| format!("running {cc}"))?;
+    if !out.status.success() {
+        bail!("preprocessing {file} failed: {}", first_lines(&out.stderr));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// The first lines of a compiler's error output.
+pub fn first_lines(stderr: &[u8]) -> String {
+    let stderr = String::from_utf8_lossy(stderr);
+    stderr.lines().take(8).collect::<Vec<_>>().join("\n")
+}
+
+/// The compiler arguments (after the compiler itself) that preprocess
+/// `file` with `flags`, to be run with `worktree` as the current folder.
+pub fn preprocess_args(worktree: &Path, file: &str, flags: &[String], fallback_root: Option<&Path>) -> Vec<String> {
     let mut args: Vec<String> = vec!["-E".into(), "-P".into()];
     let mut late_dirs: Vec<String> = Vec::new();
     let mut iter = flags.iter();
@@ -195,18 +216,7 @@ pub fn preprocess(
         }
     }
     args.push(file.to_string());
-
-    let out = Command::new(cc)
-        .args(&args)
-        .current_dir(worktree)
-        .output()
-        .with_context(|| format!("running {cc}"))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        let first: Vec<&str> = stderr.lines().take(8).collect();
-        bail!("preprocessing {file} failed: {}", first.join("\n"));
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    args
 }
 
 /// Splits a shell command line into words, reading quotes and backslashes

@@ -1,7 +1,8 @@
-//! Replay: a counterexample run for real. The harness is compiled with
-//! AddressSanitizer and UndefinedBehaviorSanitizer and run inside the
-//! sandbox on the counterexample's inputs; it prints every value and check
-//! as a line of JSON (see `harness_runtime.h`).
+//! Replay: a counterexample run for real. The harness is compiled by gcc
+//! (the compiler that preprocessed the units) with AddressSanitizer and
+//! UndefinedBehaviorSanitizer and run inside the sandbox on the
+//! counterexample's inputs; it prints every value and check as a line of
+//! JSON (see `harness_runtime.h`).
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -70,7 +71,7 @@ pub fn build(tc: &Toolchain, workdir: &Path, files: &[PathBuf], timeout: Duratio
     .iter()
     .map(|s| s.to_string())
     .collect();
-    argv.insert(0, tc.clang.to_string_lossy().into_owned());
+    argv.insert(0, tc.cc.to_string_lossy().into_owned());
     argv.extend(files.iter().map(|f| f.to_string_lossy().into_owned()));
     argv.extend(["replay_main.c", "-o", "replay"].map(String::from));
     let done = sandbox::run(tc, workdir, &argv, &[], timeout)?;

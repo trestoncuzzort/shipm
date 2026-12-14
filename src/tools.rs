@@ -21,7 +21,10 @@ pub struct Toolchain {
     pub cbmc: PathBuf,
     pub goto_cc: PathBuf,
     pub goto_instrument: PathBuf,
-    pub clang: PathBuf,
+    /// gcc: it preprocesses the units and builds the replay. One compiler
+    /// for both, and the dialect goto-cc reads: gcc-preprocessed headers do
+    /// not compile with clang, and clang-preprocessed ones not with goto-cc.
+    pub cc: PathBuf,
     pub bwrap: PathBuf,
     pub prlimit: PathBuf,
 }
@@ -51,7 +54,7 @@ impl Toolchain {
             cbmc,
             goto_cc: need("goto-cc", "it ships with CBMC")?,
             goto_instrument: need("goto-instrument", "it ships with CBMC")?,
-            clang: need("clang", "replay builds with clang's sanitizers")?,
+            cc: need("gcc", "it preprocesses for CBMC and builds the sanitizer replay")?,
             bwrap: need("bwrap", "untrusted code only runs inside bubblewrap")?,
             prlimit: need("prlimit", "it caps CBMC's memory (util-linux)")?,
         })

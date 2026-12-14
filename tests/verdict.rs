@@ -111,8 +111,8 @@ fn unreproduced_difference_is_unknown() {
 #[test]
 fn replay_error_is_unknown_with_its_reason() {
     let cbmc = result(vec![check(1, "shipm.return", Status::Failure)]);
-    let (outcome, _) = decide_with(&cbmc, |_, _| Err(anyhow!("clang is missing")));
-    assert_eq!(outcome, Outcome::Unknown { reason: "replay failed: clang is missing".into() });
+    let (outcome, _) = decide_with(&cbmc, |_, _| Err(anyhow!("gcc is missing")));
+    assert_eq!(outcome, Outcome::Unknown { reason: "replay failed: gcc is missing".into() });
 }
 
 const OVERFLOW: &str = "UndefinedBehaviorSanitizer: signed integer overflow (new.c:7)";

@@ -64,7 +64,7 @@ pub fn run(
         cmd.args(["--ro-bind-try", file, file]);
     }
     // Tools installed outside /usr (a CBMC unpacked by hand, say).
-    let tools = [&tc.cbmc, &tc.goto_cc, &tc.goto_instrument, &tc.clang, &tc.prlimit];
+    let tools = [&tc.cbmc, &tc.goto_cc, &tc.goto_instrument, &tc.cc, &tc.prlimit];
     for dir in tools.iter().filter_map(|t| t.parent()).filter(|d| !d.starts_with("/usr")) {
         cmd.arg("--ro-bind").arg(dir).arg(dir);
     }

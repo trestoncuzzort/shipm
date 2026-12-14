@@ -1,0 +1,416 @@
+//! `shipm check`: from a range of commits to a receipt.
+//!
+//! For each C function the range changes: preprocess its file at both
+//! revisions (inside the sandbox), rename the old unit so it links beside
+//! the new one, append the harness and the stand-ins to the new unit, run
+//! CBMC, replay what it finds under the sanitizers, and decide.
+
+use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use anyhow::{anyhow, bail, Context, Result};
+use sha2::{Digest, Sha256};
+
+use crate::build::{self, BuildInfo, CompileDb};
+use crate::cbmc::{self, Property};
+use crate::cfuncs::functions;
+use crate::changed::changed_functions;
+use crate::ctypes::{global_kind, GlobalKind, Typedefs};
+use crate::diffparse::parse_unified_zero;
+use crate::git::{Repo, TempWorktree};
+use crate::harness::{self, Bounds, Global, RUNTIME_H};
+use crate::model::{CFunction, ChangeStatus, FunctionChange, Outcome};
+use crate::receipt::{FunctionReceipt, FunctionRef, Parameter, Receipt, Tools, LIMITS, SCHEMA};
+use crate::rename::{Unit, OLD_SUFFIX};
+use crate::replay::{self, ReplayRun, Side};
+use crate::report::outcome_word;
+use crate::sandbox;
+use crate::stubs;
+use crate::tools::{Toolchain, PINNED_CBMC};
+use crate::verdict::decide;
+
+const PREPROCESS_CAP: Duration = Duration::from_secs(120);
+const REPLAY_BUILD_CAP: Duration = Duration::from_secs(120);
+const REPLAY_RUN_CAP: Duration = Duration::from_secs(60);
+
+#[derive(Debug, Clone)]
+pub struct Options {
+    pub repo: PathBuf,
+    /// `BASE..HEAD`.
+    pub range: String,
+    pub compile_commands: Option<PathBuf>,
+    pub cflags: Option<String>,
+    /// The compiler that preprocesses and builds the replay, in place of
+    /// `gcc` from `PATH`; it must read and write gcc's dialect.
+    pub cc: Option<PathBuf>,
+    pub bounds: Bounds,
+    /// Wall-clock cap for the model checker on one function.
+    pub time_cap: Duration,
+    /// Wall-clock cap for the whole run: functions not started by then are
+    /// `unknown: run cap`.
+    pub run_cap: Duration,
+}
+
+/// A finished check: the receipt, and the harness (with its stand-ins)
+/// generated for each function that got one.
+pub struct Checked {
+    pub receipt: Receipt,
+    pub harnesses: Vec<(FunctionRef, String)>,
+}
+
+/// Runs the check. An error means a tool or an input is missing or wrong
+/// (no receipt); anything that goes wrong for one function becomes that
+/// function's `unknown`.
+pub fn check(opts: &Options, progress: &mut dyn FnMut(&str)) -> Result<Checked> {
+    let mut tc = Toolchain::detect()?;
+    if let Some(cc) = &opts.cc {
+        tc.cc = cc.clone();
+    }
+    let (base_rev, head_rev) = opts
+        .range
+        .split_once("..")
+        .filter(|(b, h)| !b.is_empty() && !h.is_empty() && !h.starts_with('.'))
+        .ok_or_else(|| anyhow!("the range must be BASE..HEAD, not {}", opts.range))?;
+    let repo = Repo::open(&opts.repo)?;
+    let base = repo.resolve(base_rev)?;
+    let head = repo.resolve(head_rev)?;
+    let db = match &opts.compile_commands {
+        Some(path) => Some(CompileDb::load(path, repo.root())?),
+        None => None,
+    };
+    let tools = Tools {
+        shipm: env!("CARGO_PKG_VERSION").to_string(),
+        cbmc: PINNED_CBMC.to_string(),
+        cc: compiler_version(&tc.cc)?,
+    };
+
+    let mut run = Run {
+        tc,
+        opts,
+        repo: &repo,
+        base: base.clone(),
+        head: head.clone(),
+        db,
+        started: Instant::now(),
+        base_tree: None,
+        head_tree: None,
+        units: HashMap::new(),
+    };
+    let mut functions_out = Vec::new();
+    let mut added = Vec::new();
+    let mut removed = Vec::new();
+    let mut harnesses = Vec::new();
+    for fc in parse_unified_zero(&repo.diff_u0(&base, &head)?) {
+        let old_src = match fc.status {
+            ChangeStatus::Added => None,
+            _ => Some(repo.show(&base, &fc.old_path)?),
+        };
+        let new_src = match fc.status {
+            ChangeStatus::Deleted => None,
+            _ => Some(repo.show(&head, &fc.path)?),
+        };
+        let written: Vec<CFunction> = new_src.as_deref().map(functions).transpose()?.unwrap_or_default();
+        for cf in changed_functions(&fc, old_src.as_deref(), new_src.as_deref())? {
+            let fref = FunctionRef { path: cf.path.clone(), name: cf.name.clone() };
+            let compared = match cf.change {
+                FunctionChange::Added => {
+                    added.push(fref);
+                    continue;
+                }
+                FunctionChange::Removed => {
+                    removed.push(fref);
+                    continue;
+                }
+                FunctionChange::NoTokenChange => Compared::outcome(Outcome::Same {
+                    bounded: false,
+                    reason: Some("no token change".into()),
+                }),
+                FunctionChange::Modified if run.started.elapsed() > opts.run_cap => Compared::unknown("run cap"),
+                FunctionChange::Modified => run.compare(&fc.path, &fc.old_path, &cf.name),
+            };
+            progress(&format!("{}: {}: {}", cf.path, cf.name, outcome_word(&compared.outcome)));
+            let signature = written.iter().find(|f| f.name == cf.name);
+            if let Some(text) = &compared.harness {
+                harnesses.push((fref.clone(), text.clone()));
+            }
+            functions_out.push(FunctionReceipt {
+                path: cf.path.clone(),
+                name: cf.name.clone(),
+                return_type: signature.map(|f| f.return_type.clone()).unwrap_or_default(),
+                parameters: signature
+                    .map(|f| {
+                        f.params.iter().map(|p| Parameter { name: p.name.clone(), c_type: p.type_text.clone() }).collect()
+                    })
+                    .unwrap_or_default(),
+                harness_sha256: compared.harness.as_ref().map(|t| hex::encode(Sha256::digest(t.as_bytes()))),
+                outcome: compared.outcome,
+                stand_ins: compared.stand_ins,
+                library_models: compared.library_models,
+            });
+        }
+    }
+    functions_out.sort_by(|a, b| (&a.path, &a.name).cmp(&(&b.path, &b.name)));
+    added.sort_by(|a, b| (&a.path, &a.name).cmp(&(&b.path, &b.name)));
+    removed.sort_by(|a, b| (&a.path, &a.name).cmp(&(&b.path, &b.name)));
+    harnesses.sort_by(|a, b| (&a.0.path, &a.0.name).cmp(&(&b.0.path, &b.0.name)));
+
+    let receipt = Receipt {
+        schema: SCHEMA.to_string(),
+        base,
+        head,
+        tools,
+        bounds: opts.bounds,
+        limits: LIMITS.iter().map(|l| l.to_string()).collect(),
+        functions: functions_out,
+        added,
+        removed,
+    };
+    Ok(Checked { receipt, harnesses })
+}
+
+/// One function's result.
+struct Compared {
+    outcome: Outcome,
+    harness: Option<String>,
+    stand_ins: Vec<String>,
+    library_models: Vec<String>,
+}
+
+impl Compared {
+    fn outcome(outcome: Outcome) -> Compared {
+        Compared { outcome, harness: None, stand_ins: Vec::new(), library_models: Vec::new() }
+    }
+
+    fn unknown(reason: impl Into<String>) -> Compared {
+        Compared::outcome(Outcome::Unknown { reason: reason.into() })
+    }
+}
+
+struct Run<'a> {
+    tc: Toolchain,
+    opts: &'a Options,
+    repo: &'a Repo,
+    base: String,
+    head: String,
+    db: Option<CompileDb>,
+    started: Instant,
+    base_tree: Option<TempWorktree>,
+    head_tree: Option<TempWorktree>,
+    /// Preprocessed units by (head revision?, path), or why there is none.
+    units: HashMap<(bool, String), Result<String, String>>,
+}
+
+impl Run<'_> {
+    fn compare(&mut self, path: &str, old_path: &str, name: &str) -> Compared {
+        let flags = match build::build_info(self.db.as_ref(), self.opts.cflags.as_deref(), path) {
+            BuildInfo::Missing => return Compared::unknown("no build information"),
+            BuildInfo::Flags(flags) => flags,
+        };
+        let old = match self.preprocess(false, old_path, &flags) {
+            Ok(text) => text,
+            Err(why) => return Compared::unknown(why),
+        };
+        let new = match self.preprocess(true, path, &flags) {
+            Ok(text) => text,
+            Err(why) => return Compared::unknown(why),
+        };
+        let work = match tempfile::Builder::new().prefix("shipm-fn-").tempdir() {
+            Ok(dir) => dir,
+            Err(e) => return Compared::unknown(format!("making a work folder: {e}")),
+        };
+        match self.compare_units(name, old, new, work.path()) {
+            Ok(compared) => compared,
+            Err(e) => Compared::unknown(self.scrub(&format!("{e:#}"), work.path())),
+        }
+    }
+
+    /// The pipeline after preprocessing, in the work folder `dir`.
+    fn compare_units(&self, name: &str, old: String, new: String, dir: &Path) -> Result<Compared> {
+        let bounds = &self.opts.bounds;
+        let Some(f) = functions(&new)?.into_iter().find(|f| f.name == name) else {
+            return Ok(Compared::unknown("not found in the head revision after preprocessing"));
+        };
+        if !functions(&old)?.iter().any(|f| f.name == name) {
+            return Ok(Compared::unknown("not found in the base revision after preprocessing"));
+        }
+        let types = Typedefs::from_unit(&new)?;
+        let old_unit = Unit::parse(old)?;
+        let new_unit = Unit::parse(new)?;
+
+        // Globals present in both units that either copy reaches. Those
+        // defined in neither unit and not comparable (stderr) stay shared.
+        let old_vars = old_unit.file_scope_variables();
+        let new_vars = new_unit.file_scope_variables();
+        let old_defined = old_unit.defined_variables();
+        let new_defined = new_unit.defined_variables();
+        let mut reached = old_unit.reachable(name).globals;
+        reached.extend(new_unit.reachable(name).globals);
+        let mut globals = Vec::new();
+        for g in &reached {
+            let (Some(_), Some(decl)) = (old_vars.get(g), new_vars.get(g)) else { continue };
+            let (defined_in_old, defined_in_new) = (old_defined.contains(g), new_defined.contains(g));
+            if !defined_in_old && !defined_in_new && global_kind(decl, &types) != GlobalKind::Tracked {
+                continue;
+            }
+            globals.push(Global { name: g.clone(), decl: decl.clone(), defined_in_old, defined_in_new });
+        }
+        let tracked: Vec<&str> = globals
+            .iter()
+            .filter(|g| global_kind(&g.decl, &types) == GlobalKind::Tracked)
+            .map(|g| g.name.as_str())
+            .collect();
+        let harness_text = match harness::generate(&f, &globals, bounds, &types) {
+            Ok(text) => text,
+            Err(u) => return Ok(Compared::unknown(format!("unsupported type: {}", u.0))),
+        };
+
+        // The old unit: the target and the tracked globals lose `static` so
+        // the harness in the other unit reaches them, then every function
+        // and every variable it defines (plus the tracked globals) is renamed.
+        let mut strip = vec![name];
+        strip.extend(tracked.iter().copied());
+        let mut renamed: BTreeSet<String> = old_defined.clone();
+        renamed.extend(tracked.iter().map(|g| g.to_string()));
+        let old_text = Unit::parse(old_unit.strip_static(&strip))?.rename_old(OLD_SUFFIX, &renamed);
+        // A non-static `inline` target has no external definition at -O0.
+        let new_text = new_unit.strip_static(&[name]);
+
+        let files = [PathBuf::from("new.c"), PathBuf::from("old.c")];
+        fs::write(dir.join("harness_runtime.h"), RUNTIME_H)?;
+        fs::write(dir.join("old.c"), &old_text)?;
+        fs::write(dir.join("new.c"), format!("{new_text}{harness_text}"))?;
+
+        let mut used = new_unit.names_used(name);
+        used.extend(old_unit.names_used(name));
+        let undefined = cbmc::undefined_functions(&self.tc, dir, &files)?;
+        let outside = stubs::outside_functions(&undefined, &used);
+        let library_models = stubs::library_models(&undefined, &used);
+        let stand_in_text = match stubs::generate(&outside, &new_text, bounds, &types) {
+            Ok(text) => text,
+            Err(u) => return Ok(Compared::unknown(format!("unsupported: {}", u.0))),
+        };
+        fs::write(dir.join("new.c"), format!("{new_text}{harness_text}{stand_in_text}"))?;
+
+        let found = cbmc::run(&self.tc, dir, &files, bounds, self.opts.time_cap)?;
+        // The replay is built the first time a finding needs one.
+        let built: RefCell<Option<Result<PathBuf, String>>> = RefCell::new(None);
+        let replay = |p: &Property, side: Side| -> Result<ReplayRun> {
+            let mut slot = built.borrow_mut();
+            let bin = slot.get_or_insert_with(|| {
+                replay::build(&self.tc, dir, &files, REPLAY_BUILD_CAP).map_err(|e| format!("{e:#}"))
+            });
+            match bin {
+                Ok(bin) => replay::run(&self.tc, bin, &p.inputs, side, REPLAY_RUN_CAP),
+                Err(e) => Err(anyhow!("{e}")),
+            }
+        };
+        let mut outcome = decide(&found, &replay);
+        if let Outcome::Unknown { reason } = &mut outcome {
+            *reason = self.scrub(reason, dir);
+        }
+        Ok(Compared {
+            outcome,
+            harness: Some(format!("{harness_text}{stand_in_text}")),
+            stand_ins: outside,
+            library_models,
+        })
+    }
+
+    /// `path` at the base or head revision, preprocessed inside the sandbox
+    /// in a checkout of that revision. Each unit is preprocessed once.
+    fn preprocess(&mut self, head: bool, path: &str, flags: &[String]) -> Result<String, String> {
+        let key = (head, path.to_string());
+        if let Some(done) = self.units.get(&key) {
+            return done.clone();
+        }
+        let result = self.preprocess_uncached(head, path, flags).map_err(|e| {
+            let tree = if head { &self.head_tree } else { &self.base_tree };
+            let text = format!("{e:#}");
+            match tree {
+                Some(t) => self.scrub(&text, t.path()),
+                None => self.scrub(&text, Path::new("/nonexistent")),
+            }
+        });
+        self.units.insert(key, result.clone());
+        result
+    }
+
+    fn preprocess_uncached(&mut self, head: bool, path: &str, flags: &[String]) -> Result<String> {
+        let rev = if head { self.head.clone() } else { self.base.clone() };
+        let slot = if head { &mut self.head_tree } else { &mut self.base_tree };
+        if slot.is_none() {
+            *slot = Some(self.repo.worktree(&rev)?);
+        }
+        let tree = slot.as_ref().map(|t| t.path().to_path_buf()).context("no checkout")?;
+        let args = build::preprocess_args(&tree, path, flags, Some(self.repo.root()));
+        let mut argv = vec![self.tc.cc.to_string_lossy().into_owned()];
+        argv.extend(args.iter().cloned());
+        let done = sandbox::run(&self.tc, &tree, &argv, &read_only_dirs(&args, &tree), PREPROCESS_CAP)?;
+        if done.timed_out {
+            bail!("preprocessing {path} took longer than {} s", PREPROCESS_CAP.as_secs());
+        }
+        if !done.output.status.success() {
+            bail!("preprocessing {path} failed: {}", build::first_lines(&done.output.stderr));
+        }
+        Ok(String::from_utf8_lossy(&done.output.stdout).into_owned())
+    }
+
+    /// `text` without the machine's folders in it, so receipts match across
+    /// machines and runs, and shortened to its first lines.
+    fn scrub(&self, text: &str, work: &Path) -> String {
+        let mut out = text.to_string();
+        let mut dirs: Vec<(String, &str)> = vec![(work.display().to_string(), "<work>")];
+        if let Some(t) = &self.base_tree {
+            dirs.push((t.path().display().to_string(), "<base>"));
+        }
+        if let Some(t) = &self.head_tree {
+            dirs.push((t.path().display().to_string(), "<head>"));
+        }
+        dirs.push((self.repo.root().display().to_string(), "<repo>"));
+        for (dir, name) in dirs {
+            if !dir.is_empty() {
+                out = out.replace(&dir, name);
+            }
+        }
+        let lines: Vec<&str> = out.lines().take(6).collect();
+        lines.join("\n")
+    }
+}
+
+/// Folders the preprocessor must read besides the checkout and the system's
+/// own: those the flags name by absolute path (a build folder's generated
+/// headers, the user's checkout for headers a build generated there).
+fn read_only_dirs(args: &[String], tree: &Path) -> Vec<PathBuf> {
+    let mut dirs = BTreeSet::new();
+    for arg in args {
+        let text = ["-I", "-isystem", "-iquote", "-idirafter"]
+            .iter()
+            .find_map(|flag| arg.strip_prefix(flag).filter(|rest| rest.starts_with('/')))
+            .unwrap_or(arg);
+        let path = Path::new(text);
+        if !text.starts_with('/') || !path.exists() {
+            continue;
+        }
+        let dir = if path.is_file() { path.parent().unwrap_or(path) } else { path };
+        if dir == Path::new("/") || dir.starts_with("/usr") || dir.starts_with(tree) {
+            continue;
+        }
+        dirs.insert(dir.to_path_buf());
+    }
+    dirs.into_iter().collect()
+}
+
+/// The compiler's name for itself: the first line of `--version`.
+fn compiler_version(cc: &Path) -> Result<String> {
+    let out = Command::new(cc)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .output()
+        .with_context(|| format!("running {} --version", cc.display()))?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    Ok(text.lines().next().unwrap_or_default().trim().to_string())
+}

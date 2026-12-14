@@ -40,6 +40,16 @@ pub fn outside_functions(undefined: &BTreeSet<String>, used: &BTreeSet<String>) 
         .collect()
 }
 
+/// The undefined functions the compared functions use that are left to
+/// CBMC's own models of the C library.
+pub fn library_models(undefined: &BTreeSet<String>, used: &BTreeSet<String>) -> Vec<String> {
+    undefined
+        .iter()
+        .filter(|name| used.contains(*name) && LIBRARY_MODELS.contains(&name.as_str()))
+        .cloned()
+        .collect()
+}
+
 struct Arg {
     decl: String,
     /// The log element type, for an argument that is compared.

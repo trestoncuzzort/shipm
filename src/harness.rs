@@ -16,7 +16,7 @@ use crate::rename::OLD_SUFFIX;
 pub const RUNTIME_H: &str = include_str!("harness_runtime.h");
 
 /// The limits a check runs within; "same" is only ever claimed within them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Bounds {
     /// Loop unwinding for the model checker.
     pub unwind: u32,

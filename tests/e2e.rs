@@ -1,0 +1,181 @@
+//! `shipm check` end to end, on two-commit repositories built from
+//! `tests/e2e/cases/<case>/{old.c,new.c}`. Linux only.
+#![cfg(target_os = "linux")]
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use serde_json::Value;
+
+const SHIPM: &str = env!("CARGO_BIN_EXE_shipm");
+
+fn cases_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/e2e")
+}
+
+/// A fresh repository for `case`, inside a folder that also holds `out/`.
+fn fixture_repo(case: &str) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let status = Command::new("sh")
+        .arg(cases_dir().join("make_fixture_repo.sh"))
+        .arg(cases_dir().join("cases").join(case))
+        .arg(dir.path().join("repo"))
+        .status()
+        .unwrap();
+    assert!(status.success());
+    dir
+}
+
+fn shipm_check(dir: &Path, extra: &[&str]) -> Output {
+    let repo = dir.join("repo");
+    let out = dir.join("out");
+    Command::new(SHIPM)
+        .args(["check", "HEAD~1..HEAD", "--repo"])
+        .arg(&repo)
+        .arg("--out")
+        .arg(&out)
+        .args(extra)
+        .output()
+        .unwrap()
+}
+
+fn receipt(dir: &Path) -> Value {
+    serde_json::from_str(&fs::read_to_string(dir.join("out/receipt.json")).unwrap()).unwrap()
+}
+
+fn run_case(case: &str) {
+    let dir = fixture_repo(case);
+    let extra: Vec<String> = if case == "no_build_info" {
+        let db = dir.path().join("compile_commands.json");
+        fs::write(&db, "[]").unwrap();
+        vec!["--compile-commands".into(), db.display().to_string()]
+    } else {
+        vec!["--cflags".into(), "-std=c11".into()]
+    };
+    let extra: Vec<&str> = extra.iter().map(String::as_str).collect();
+    let out = shipm_check(dir.path(), &extra);
+    assert_eq!(out.status.code(), Some(0), "{case}: {}", String::from_utf8_lossy(&out.stderr));
+
+    let expect: Value =
+        serde_json::from_str(&fs::read_to_string(cases_dir().join("cases").join(case).join("expect.json")).unwrap())
+            .unwrap();
+    let receipt = receipt(dir.path());
+    let functions = receipt["functions"].as_array().unwrap();
+    let f = functions
+        .iter()
+        .find(|f| f["name"] == expect["function"])
+        .unwrap_or_else(|| panic!("{case}: no {} in {receipt:#}", expect["function"]));
+    assert_eq!(f["path"], "src/case.c");
+    let outcome = &f["outcome"];
+    for (key, want) in expect.as_object().unwrap() {
+        match key.as_str() {
+            "function" => {}
+            "reason_starts_with" => {
+                let reason = outcome["reason"].as_str().unwrap_or_default();
+                assert!(reason.starts_with(want.as_str().unwrap()), "{case}: {outcome:#}");
+            }
+            _ => assert_eq!(&outcome[key], want, "{case}: {key} in {outcome:#}"),
+        }
+    }
+    let report = fs::read_to_string(dir.path().join("out/report.md")).unwrap();
+    assert!(report.starts_with("**shipm**"), "{case}: {report}");
+}
+
+#[test]
+fn refactor_same() {
+    run_case("refactor_same");
+}
+
+#[test]
+fn off_by_one() {
+    run_case("off_by_one");
+}
+
+#[test]
+fn removed_bounds_check() {
+    run_case("removed_bounds_check");
+}
+
+#[test]
+fn fixes_overflow() {
+    run_case("fixes_overflow");
+}
+
+#[test]
+fn outside_call() {
+    run_case("outside_call");
+}
+
+#[test]
+fn static_helper() {
+    run_case("static_helper");
+}
+
+#[test]
+fn comment_only() {
+    run_case("comment_only");
+}
+
+#[test]
+fn no_build_info() {
+    run_case("no_build_info");
+}
+
+#[test]
+fn struct_param() {
+    run_case("struct_param");
+}
+
+#[test]
+fn receipt_is_deterministic() {
+    let dir = fixture_repo("off_by_one");
+    let first = shipm_check(dir.path(), &["--cflags", "-std=c11"]);
+    assert_eq!(first.status.code(), Some(0));
+    let bytes = fs::read(dir.path().join("out/receipt.json")).unwrap();
+    let second = shipm_check(dir.path(), &["--cflags", "-std=c11"]);
+    assert_eq!(second.status.code(), Some(0));
+    assert_eq!(bytes, fs::read(dir.path().join("out/receipt.json")).unwrap());
+    let text = String::from_utf8(bytes).unwrap();
+    assert!(text.ends_with("}\n"));
+    assert!(!text.contains(dir.path().to_str().unwrap()), "no absolute paths in the receipt");
+    assert!(!text.contains("/tmp/"), "no temporary folders in the receipt");
+}
+
+#[test]
+fn fail_on_change_exits_3() {
+    let dir = fixture_repo("off_by_one");
+    let out = shipm_check(dir.path(), &["--cflags", "-std=c11", "--fail-on-change"]);
+    assert_eq!(out.status.code(), Some(3), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(dir.path().join("out/receipt.json").exists());
+}
+
+#[test]
+fn missing_tools_exit_2_without_receipt() {
+    let dir = fixture_repo("off_by_one");
+    let out = Command::new(SHIPM)
+        .args(["check", "HEAD~1..HEAD", "--cflags", "-std=c11", "--repo"])
+        .arg(dir.path().join("repo"))
+        .arg("--out")
+        .arg(dir.path().join("out"))
+        .env("PATH", "")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains(shipm::tools::PINNED_CBMC), "{stderr}");
+    assert!(!dir.path().join("out/receipt.json").exists());
+}
+
+#[test]
+fn bad_range_exits_2() {
+    let dir = fixture_repo("off_by_one");
+    let out = Command::new(SHIPM)
+        .args(["check", "no-such-rev..HEAD", "--cflags", "-std=c11", "--repo"])
+        .arg(dir.path().join("repo"))
+        .arg("--out")
+        .arg(dir.path().join("out"))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+}

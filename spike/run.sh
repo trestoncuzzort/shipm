@@ -11,7 +11,7 @@ mkdir -p "$out"
 
 {
   cbmc --version
-  clang --version | head -1
+  gcc --version | head -1
   bwrap --version
 } > "$out/VERSIONS.txt"
 
