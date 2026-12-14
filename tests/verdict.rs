@@ -456,7 +456,7 @@ mod linux {
         let files = common::spike_files();
         let found = cbmc::run(&tc, dir.path(), &files, &Bounds::default(), Duration::from_secs(300)).unwrap();
         let bin = replay::build(&tc, dir.path(), &files, Duration::from_secs(120)).unwrap();
-        decide(&found, &[&|p, side| replay::run(&tc, &bin, &p.inputs, side, Duration::from_secs(60))], None)
+        decide(&found, &[&|p, side| replay::run(&tc, &bin, &p.inputs, side, Duration::from_secs(60), 4096)], None)
     }
 
     #[test]

@@ -35,6 +35,9 @@ use crate::verdict::{decide, deepen, unwind_schedule, Replay};
 const PREPROCESS_CAP: Duration = Duration::from_secs(120);
 const REPLAY_BUILD_CAP: Duration = Duration::from_secs(120);
 const REPLAY_RUN_CAP: Duration = Duration::from_secs(60);
+/// The replay's memory cap, as CBMC's: a replay that reaches it is not a
+/// finding.
+const REPLAY_MEMORY_CAP_MB: u64 = 4096;
 
 #[derive(Debug, Clone)]
 pub struct Options {
@@ -348,7 +351,7 @@ impl Run<'_> {
                 replay::build(&self.tc, dir, &files, REPLAY_BUILD_CAP).map_err(|e| format!("{e:#}"))
             });
             match bin {
-                Ok(bin) => replay::run(&self.tc, bin, &p.inputs, side, REPLAY_RUN_CAP),
+                Ok(bin) => replay::run(&self.tc, bin, &p.inputs, side, REPLAY_RUN_CAP, REPLAY_MEMORY_CAP_MB),
                 Err(e) => Err(anyhow!("{e}")),
             }
         };
@@ -368,7 +371,7 @@ impl Run<'_> {
                 write().map_err(|e| format!("{e:#}"))
             });
             match bin {
-                Ok(bin) => replay::run(&self.tc, bin, &p.inputs, side, REPLAY_RUN_CAP),
+                Ok(bin) => replay::run(&self.tc, bin, &p.inputs, side, REPLAY_RUN_CAP, REPLAY_MEMORY_CAP_MB),
                 Err(e) => Err(anyhow!("{e}")),
             }
         };

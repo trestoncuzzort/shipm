@@ -78,7 +78,8 @@ void shipm_report_stub(void);
  * bytes of each named harness input, in memory order. "old" or "new" runs
  * one copy alone (to tell which copy a sanitizer stops); checks are printed
  * only when both copies ran. The last line is {"done":true}; a run that
- * lacks it was stopped. */
+ * lacks it was stopped. Lines go to the file SHIPM_REPLAY_OUT names (standard
+ * output when it is not set), never to where the code under check prints. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -87,21 +88,22 @@ int shipm_run_old = 1;
 int shipm_run_new = 1;
 static int shipm_argc;
 static char **shipm_argv;
+static FILE *shipm_out;
 void shipm_harness(void);
 
 static void shipm_json_string(const char *s)
 {
-  putchar('"');
+  fputc('"', shipm_out);
   for (; *s; s++) {
     unsigned char c = (unsigned char)*s;
     if (c == '"' || c == '\\')
-      printf("\\%c", c);
+      fprintf(shipm_out, "\\%c", c);
     else if (c < 0x20)
-      printf("\\u%04x", c);
+      fprintf(shipm_out, "\\u%04x", c);
     else
-      putchar(c);
+      fputc(c, shipm_out);
   }
-  putchar('"');
+  fputc('"', shipm_out);
 }
 
 static int shipm_hex_digit(int c)
@@ -127,66 +129,66 @@ void shipm_read_input(const char *name, void *dst, unsigned long size)
     const char *hex = arg + len + 1;
     size_t digits = strlen(hex);
     if (digits != 2 * size) {
-      printf("{\"input_size\":");
+      fprintf(shipm_out, "{\"input_size\":");
       shipm_json_string(name);
-      printf(",\"expected\":%lu,\"got\":%lu}\n", size, (unsigned long)(digits / 2));
+      fprintf(shipm_out, ",\"expected\":%lu,\"got\":%lu}\n", size, (unsigned long)(digits / 2));
     }
     for (size_t k = 0; k < size && 2 * k + 1 < digits; k++) {
       int hi = shipm_hex_digit(hex[2 * k]);
       int lo = shipm_hex_digit(hex[2 * k + 1]);
       if (hi < 0 || lo < 0) {
-        printf("{\"bad_input\":");
+        fprintf(shipm_out, "{\"bad_input\":");
         shipm_json_string(name);
-        printf("}\n");
+        fprintf(shipm_out, "}\n");
         exit(2);
       }
       out[k] = (unsigned char)(hi * 16 + lo);
     }
     return;
   }
-  printf("{\"missing_input\":");
+  fprintf(shipm_out, "{\"missing_input\":");
   shipm_json_string(name);
-  printf("}\n");
+  fprintf(shipm_out, "}\n");
 }
 
 void shipm_report_value(const char *what, const void *src, unsigned long size)
 {
   const unsigned char *p = src;
-  printf("{\"value\":");
+  fprintf(shipm_out, "{\"value\":");
   shipm_json_string(what);
-  printf(",\"hex\":\"");
+  fprintf(shipm_out, ",\"hex\":\"");
   for (unsigned long k = 0; k < size; k++)
-    printf("%02x", p[k]);
-  printf("\"}\n");
+    fprintf(shipm_out, "%02x", p[k]);
+  fprintf(shipm_out, "\"}\n");
 }
 
 void shipm_report_check(const char *id, int ok)
 {
-  printf("{\"check\":");
+  fprintf(shipm_out, "{\"check\":");
   shipm_json_string(id);
-  printf(",\"ok\":%s}\n", ok ? "true" : "false");
+  fprintf(shipm_out, ",\"ok\":%s}\n", ok ? "true" : "false");
 }
 
 void shipm_report_assume(const char *what, int ok)
 {
   if (!ok) {
-    printf("{\"assumption_failed\":");
+    fprintf(shipm_out, "{\"assumption_failed\":");
     shipm_json_string(what);
-    printf("}\n");
+    fprintf(shipm_out, "}\n");
   }
 }
 
 void shipm_report_stub(void)
 {
-  printf("{\"stub_used\":true}\n");
+  fprintf(shipm_out, "{\"stub_used\":true}\n");
 }
 
 /* Past a bound the harness's arrays end: stop before using them. */
 void shipm_report_bound(const char *id)
 {
-  printf("{\"bound\":");
+  fprintf(shipm_out, "{\"bound\":");
   shipm_json_string(id);
-  printf("}\n");
+  fprintf(shipm_out, "}\n");
   exit(3);
 }
 
@@ -196,15 +198,21 @@ int main(int argc, char **argv)
     fprintf(stderr, "usage: %s old|new|both [name=hex]...\n", argv[0]);
     return 2;
   }
+  const char *out = getenv("SHIPM_REPLAY_OUT");
+  shipm_out = out ? fopen(out, "w") : stdout;
+  if (!shipm_out) {
+    fprintf(stderr, "cannot write %s\n", out);
+    return 2;
+  }
   /* Unbuffered, so every line printed before a sanitizer stops the run is kept. */
-  setvbuf(stdout, NULL, _IONBF, 0);
+  setvbuf(shipm_out, NULL, _IONBF, 0);
   shipm_run_old = strcmp(argv[1], "new") != 0;
   shipm_run_new = strcmp(argv[1], "old") != 0;
   shipm_argc = argc;
   shipm_argv = argv;
   shipm_harness();
-  printf("{\"stub_used\":%s}\n", shipm_stub_used ? "true" : "false");
-  printf("{\"done\":true}\n");
+  fprintf(shipm_out, "{\"stub_used\":%s}\n", shipm_stub_used ? "true" : "false");
+  fprintf(shipm_out, "{\"done\":true}\n");
   return 0;
 }
 #endif /* SHIPM_REPLAY_MAIN */

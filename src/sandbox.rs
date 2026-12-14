@@ -67,10 +67,26 @@ pub fn run(
     read_only: &[PathBuf],
     timeout: Duration,
 ) -> Result<Finished> {
+    run_with_env(tc, workdir, argv, read_only, &[], timeout)
+}
+
+/// [`run`], with `env` set inside the sandbox in place of the defaults of
+/// the same names.
+pub fn run_with_env(
+    tc: &Toolchain,
+    workdir: &Path,
+    argv: &[String],
+    read_only: &[PathBuf],
+    env: &[(String, String)],
+    timeout: Duration,
+) -> Result<Finished> {
     let mut cmd = Command::new(&tc.bwrap);
     cmd.args(["--unshare-all", "--die-with-parent", "--new-session", "--cap-drop", "ALL", "--clearenv"]);
-    for (key, value) in ENV {
+    for (key, value) in ENV.iter().filter(|(key, _)| !env.iter().any(|(k, _)| k == key)) {
         cmd.args(["--setenv", key, value]);
+    }
+    for (key, value) in env {
+        cmd.arg("--setenv").arg(key).arg(value);
     }
     cmd.args(["--ro-bind", "/usr", "/usr"]);
     for dir in SYSTEM_DIRS {

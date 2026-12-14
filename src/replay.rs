@@ -7,6 +7,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Result};
@@ -97,17 +98,63 @@ pub fn build(tc: &Toolchain, workdir: &Path, files: &[PathBuf], timeout: Duratio
     Ok(workdir.join("replay"))
 }
 
-/// Runs the replay binary on `inputs` inside the sandbox.
-pub fn run(tc: &Toolchain, bin: &Path, inputs: &[InputValue], side: Side, timeout: Duration) -> Result<ReplayRun> {
+/// The exit status the sanitizers stop a run with. A sanitizer's report
+/// counts only from a run that ended with it.
+const SANITIZER_EXIT: i32 = 86;
+
+/// Numbers each run's own output and sanitizer log files.
+static RUNS: AtomicU64 = AtomicU64::new(0);
+
+/// Runs the replay binary on `inputs` inside the sandbox, with at most
+/// `memory_mb` megabytes of memory.
+///
+/// What the code under check prints is never read as a result: the harness
+/// writes its lines to a file of the run's own, and a sanitizer's report
+/// counts only when the run ended with the sanitizers' exit status (an
+/// AddressSanitizer report is read from its log file, an
+/// UndefinedBehaviorSanitizer one is the last on standard error). A run
+/// that reaches the memory cap is a problem, never a crash.
+pub fn run(
+    tc: &Toolchain,
+    bin: &Path,
+    inputs: &[InputValue],
+    side: Side,
+    timeout: Duration,
+    memory_mb: u64,
+) -> Result<ReplayRun> {
     let workdir = bin.parent().ok_or_else(|| anyhow!("the replay binary has no folder"))?;
     let mut argv = vec![bin.to_string_lossy().into_owned(), side.arg().to_string()];
     argv.extend(inputs.iter().map(|i| format!("{}={}", i.name, i.bytes_hex)));
-    let done = sandbox::run(tc, workdir, &argv, &[], timeout)?;
+    let n = RUNS.fetch_add(1, Ordering::Relaxed);
+    let out_file = workdir.join(format!("replay-{n}.jsonl"));
+    let log_prefix = format!("sanitizer-{n}");
+    let logs = format!("log_path={}:exitcode={SANITIZER_EXIT}", workdir.join(&log_prefix).display());
+    let env = [
+        ("SHIPM_REPLAY_OUT".to_string(), out_file.display().to_string()),
+        // RLIMIT_AS cannot cap an AddressSanitizer program, whose shadow
+        // memory alone is terabytes of address space; its own cap can.
+        (
+            "ASAN_OPTIONS".to_string(),
+            format!("detect_leaks=0:halt_on_error=1:abort_on_error=0:hard_rss_limit_mb={memory_mb}:{logs}"),
+        ),
+        ("UBSAN_OPTIONS".to_string(), format!("print_stacktrace=1:halt_on_error=1:exitcode={SANITIZER_EXIT}")),
+    ];
+    let done = sandbox::run_with_env(tc, workdir, &argv, &[], &env, timeout)?;
+    let lines = fs::read_to_string(&out_file).unwrap_or_default();
+    let _ = fs::remove_file(&out_file);
+    let mut report = String::new();
+    for entry in fs::read_dir(workdir)?.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.strip_prefix(&log_prefix).is_some_and(|rest| rest.starts_with('.')) {
+            report.push_str(&fs::read_to_string(entry.path()).unwrap_or_default());
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+    let stopped_by_sanitizer = done.output.status.code() == Some(SANITIZER_EXIT);
 
     let mut run = ReplayRun { timed_out: done.timed_out, ..ReplayRun::default() };
-    for line in String::from_utf8_lossy(&done.output.stdout).lines() {
-        // Lines the harness did not print (if the code under test writes to
-        // standard output) are not JSON objects and are skipped.
+    let mut done_line = false;
+    for line in lines.lines() {
         let Ok(Value::Object(m)) = serde_json::from_str::<Value>(line) else { continue };
         let text = |key: &str| m.get(key).and_then(Value::as_str).map(str::to_string);
         if let (Some(id), Some(ok)) = (text("check"), m.get("ok").and_then(Value::as_bool)) {
@@ -134,13 +181,25 @@ pub fn run(tc: &Toolchain, bin: &Path, inputs: &[InputValue], side: Side, timeou
         } else if let Some(used) = m.get("stub_used").and_then(Value::as_bool) {
             run.stub_used = used;
         } else if m.get("done").and_then(Value::as_bool) == Some(true) {
-            run.finished = true;
+            done_line = true;
         }
     }
-    run.sanitizer_error = sanitizer_error(&String::from_utf8_lossy(&done.output.stderr));
+    // The harness's last line, and main's return: code under check that
+    // ends the program early (exit(0)) never gets both.
+    run.finished = done_line && done.output.status.success();
+    let memory_capped = stopped_by_sanitizer && report.contains("rss limit exhausted");
+    if memory_capped {
+        run.problems.push(format!("memory cap of {memory_mb} MB reached"));
+    } else if stopped_by_sanitizer {
+        // AddressSanitizer writes to its log file. UndefinedBehaviorSanitizer,
+        // built in beside it, ignores log_path and writes to standard error,
+        // where the report that stopped the run is the last one.
+        let stderr = String::from_utf8_lossy(&done.output.stderr);
+        run.sanitizer_error = sanitizer_error(&report).or_else(|| last_runtime_error(&stderr));
+    }
     if run.timed_out {
         run.problems.push(format!("time cap of {timeout:?} reached"));
-    } else if !run.finished && run.sanitizer_error.is_none() {
+    } else if !memory_capped && !run.finished && run.sanitizer_error.is_none() {
         run.problems.push(format!("stopped before the end ({})", done.output.status));
     }
     Ok(run)
@@ -165,6 +224,15 @@ fn sanitizer_error(stderr: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// The last UndefinedBehaviorSanitizer report in `stderr`: the one that
+/// stopped the program, whatever the code under check printed before it.
+fn last_runtime_error(stderr: &str) -> Option<String> {
+    stderr.lines().rev().find_map(|line| {
+        let (place, message) = line.split_once(": runtime error: ")?;
+        Some(format!("UndefinedBehaviorSanitizer: {} ({})", message.trim(), file_line(place)))
+    })
 }
 
 /// `    #0 0x5581 in f /tmp/x/new.c:12:13` gives `f (new.c:12)`.

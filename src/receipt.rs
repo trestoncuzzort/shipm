@@ -29,7 +29,7 @@ pub const LIMITS: &[&str] = &[
     "Calls to outside code are compared in order, with integer and floating-point arguments only; pointer, structure and variadic arguments are not compared, and a difference in order is not told apart from a difference in arguments.",
     "Paths that end in exit or abort are not compared.",
     "There is no fuzzing fallback: a model checker time-out is unknown.",
-    "Replay results are read from the program's standard output, which the code under check can also write to.",
+    "Replay results come from a file the harness writes and from the sanitizers' report on a run they stopped; what the code under check prints is not read as a result, though code written to forge one can.",
 ];
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

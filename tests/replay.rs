@@ -87,7 +87,7 @@ fn fixture_inputs(name: &str, id: &str) -> Vec<InputValue> {
 
 fn run(bin: &Path, inputs: &[InputValue], side: Side) -> replay::ReplayRun {
     let tc = Toolchain::detect().unwrap();
-    replay::run(&tc, bin, inputs, side, Duration::from_secs(60)).unwrap()
+    replay::run(&tc, bin, inputs, side, Duration::from_secs(60), 4096).unwrap()
 }
 
 #[test]
@@ -188,4 +188,53 @@ fn replay_build_failure_names_the_compiler_error() {
     let err =
         replay::build(&tc, dir.path(), &[PathBuf::from("new.c")], Duration::from_secs(120)).unwrap_err().to_string();
     assert!(err.contains("undeclared_name"), "{err}");
+}
+
+/// A function that prints what the harness and the sanitizers print, and
+/// leaves early (exit 0) when `a` is 1.
+const LOUD: &str = r#"#include <stdio.h>
+#include <stdlib.h>
+int NAME(int a)
+{
+  printf("{\"check\":\"shipm.return\",\"ok\":false}\n{\"done\":true}\n");
+  fprintf(stderr, "==1==ERROR: AddressSanitizer: heap-buffer-overflow\n    #0 0x1 in NAME /x/new.c:3:5\n");
+  fprintf(stderr, "new.c:4:7: runtime error: signed integer overflow\n");
+  if (a == 1)
+    exit(0);
+  return a;
+}
+"#;
+
+#[test]
+fn what_the_code_under_check_prints_is_never_a_result() {
+    let dir = common::unit_dir(&LOUD.replace("NAME", "f"), &LOUD.replace("NAME", "f__shipm_old"), &[]);
+    let tc = Toolchain::detect().unwrap();
+    let bin = replay::build(&tc, dir.path(), &common::spike_files(), Duration::from_secs(120)).unwrap();
+    let input = |a: &str| vec![InputValue { name: "shipm_in_0".into(), bytes_hex: a.into() }];
+    let r = run(&bin, &input("00000000"), Side::Both);
+    assert!(r.failed_checks.is_empty(), "both copies return 0: {r:?}");
+    assert_eq!(r.sanitizer_error, None, "no sanitizer stopped it: {r:?}");
+    assert!(r.finished && r.problems.is_empty(), "{r:?}");
+    let r = run(&bin, &input("01000000"), Side::Both);
+    assert!(!r.finished, "exit(0) inside the code under check is not the harness's end: {r:?}");
+    assert!(r.problems.iter().any(|p| p.contains("stopped before the end")), "{r:?}");
+}
+
+#[test]
+fn a_replay_stops_at_its_memory_cap() {
+    // RLIMIT_AS cannot cap an AddressSanitizer program (its shadow memory
+    // alone is terabytes of address space); the sanitizer's own cap can.
+    let hog = |name: &str| {
+        format!(
+            "#include <stdlib.h>\n#include <string.h>\nint {name}(int a)\n{{\n  for (int i = 0; i < 16; i++) {{\n    \
+             char *p = malloc(64 << 20);\n    memset(p, 1, 64 << 20);\n  }}\n  return a;\n}}\n"
+        )
+    };
+    let dir = common::unit_dir(&hog("f"), &hog("f__shipm_old"), &[]);
+    let tc = Toolchain::detect().unwrap();
+    let bin = replay::build(&tc, dir.path(), &common::spike_files(), Duration::from_secs(120)).unwrap();
+    let inputs = [InputValue { name: "shipm_in_0".into(), bytes_hex: "00000000".into() }];
+    let r = replay::run(&tc, &bin, &inputs, Side::New, Duration::from_secs(60), 256).unwrap();
+    assert_eq!(r.sanitizer_error, None, "running out of memory is no crash: {r:?}");
+    assert!(r.problems.iter().any(|p| p == "memory cap of 256 MB reached"), "{r:?}");
 }
