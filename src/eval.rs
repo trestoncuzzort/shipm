@@ -51,26 +51,46 @@ fn default_compile_commands() -> String {
     "build/compile_commands.json".to_string()
 }
 
-/// What the fix is known to do to the function.
+/// What the commit is known to do to the function.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Expect {
-    /// Some input gets a different result, and the old version does not
-    /// crash on it.
+    /// A fix: some input gets a different result, and the old version does
+    /// not crash on it.
     Changed,
-    /// Some input crashes the old version (or makes it undefined) and not
-    /// the new one.
+    /// A fix: some input crashes the old version (or makes it undefined)
+    /// and not the new one.
     ChangedOldCrashes,
+    /// A refactor: every input gets the same result from both versions.
+    Same,
 }
 
 impl Expect {
-    /// Whether shipm's outcome is the one the fix is known to have.
+    /// Whether shipm's outcome is the one the commit is known to have. For a
+    /// refactor, both versions failing alike on an input is also right: it
+    /// reports no difference.
     pub fn matches(self, outcome: &Outcome) -> bool {
         matches!(
             (self, outcome),
             (Expect::Changed, Outcome::Changed { old_crashes: false, .. })
                 | (Expect::ChangedOldCrashes, Outcome::Changed { old_crashes: true, .. })
+                | (Expect::Same, Outcome::Same { .. } | Outcome::BothMisbehave { .. })
         )
+    }
+
+    /// Whether shipm reported a difference the commit is known not to make:
+    /// a finding on a refactor. `unknown` is not one.
+    pub fn false_alarm(self, outcome: &Outcome) -> bool {
+        self == Expect::Same
+            && matches!(outcome, Outcome::Changed { .. } | Outcome::NewCrash { .. } | Outcome::Conditional { .. })
+    }
+
+    fn word(self) -> &'static str {
+        match self {
+            Expect::Changed => "changed",
+            Expect::ChangedOldCrashes => "changed (old crashes)",
+            Expect::Same => "same",
+        }
     }
 }
 
@@ -123,6 +143,9 @@ pub struct CaseResult {
     /// Why, for `unknown`, `missing` and `error`.
     pub reason: Option<String>,
     pub matched: bool,
+    /// shipm reported a difference on a refactor (see [`Expect::false_alarm`]).
+    #[serde(default)]
+    pub false_alarm: bool,
     /// Wall time of `shipm check` in whole seconds; the clone and the build
     /// are not counted.
     pub seconds: u64,
@@ -162,6 +185,7 @@ pub fn run(opts: &EvalOptions, progress: &mut dyn FnMut(&str)) -> Result<Vec<Cas
             outcome: "error".into(),
             reason: Some(format!("{e:#}")),
             matched: false,
+            false_alarm: false,
             seconds: 0,
         });
         progress(&format!("{name}: {} ({} s)", result.outcome, result.seconds));
@@ -208,15 +232,18 @@ fn run_case(name: &str, case: &Case, opts: &EvalOptions, progress: &mut dyn FnMu
     fs::write(case_out.join("report.md"), report::markdown(&checked.receipt))?;
 
     let found = checked.receipt.functions.iter().find(|f| f.path == case.file && f.name == case.function);
-    let (outcome, reason, matched) = match found {
+    let (outcome, reason, matched, false_alarm) = match found {
         Some(f) => {
             let reason = match &f.outcome {
                 Outcome::Unknown { reason } => Some(reason.clone()),
                 _ => None,
             };
-            (outcome_word(&f.outcome).to_string(), reason, case.expect.matches(&f.outcome))
+            let (matched, false_alarm) = (case.expect.matches(&f.outcome), case.expect.false_alarm(&f.outcome));
+            (outcome_word(&f.outcome).to_string(), reason, matched, false_alarm)
         }
-        None => ("missing".to_string(), Some("shipm found no change to this function in the range".into()), false),
+        None => {
+            ("missing".to_string(), Some("shipm found no change to this function in the range".into()), false, false)
+        }
     };
     Ok(CaseResult {
         case: name.to_string(),
@@ -227,6 +254,7 @@ fn run_case(name: &str, case: &Case, opts: &EvalOptions, progress: &mut dyn FnMu
         outcome,
         reason,
         matched,
+        false_alarm,
         seconds,
     })
 }
@@ -246,27 +274,41 @@ fn run_in(dir: &Path, program: &str, args: &[&str]) -> Result<()> {
     Ok(())
 }
 
-/// A Markdown table of the results, under a line that counts the matches.
+/// A Markdown table of the results, under a line that counts the fixes
+/// found and, when there are refactors, the refactors judged the same and
+/// the false alarms.
 pub fn summary(results: &[CaseResult]) -> String {
-    let matched = results.iter().filter(|r| r.matched).count();
-    let mut s = format!(
-        "**shipm eval**: {matched} of {} merged fixes found as expected.\n\n\
-         | Case | Function | Expected | shipm | Seconds |\n|---|---|---|---|---|\n",
-        results.len()
-    );
+    let (refactors, fixes): (Vec<&CaseResult>, Vec<&CaseResult>) =
+        results.iter().partition(|r| r.expect == Expect::Same);
+    let count = |rs: &[&CaseResult]| rs.iter().filter(|r| r.matched).count();
+    let mut s = format!("**shipm eval**: {} of {} merged fixes found as expected.", count(&fixes), fixes.len());
+    if !refactors.is_empty() {
+        let alarms = refactors.iter().filter(|r| r.false_alarm).count();
+        let plural = if alarms == 1 { "" } else { "s" };
+        s.push_str(&format!(
+            " {} of {} refactors judged the same; {alarms} false alarm{plural}.",
+            count(&refactors),
+            refactors.len()
+        ));
+    }
+    s.push_str("\n\n| Case | Function | Expected | shipm | Seconds |\n|---|---|---|---|---|\n");
     for r in results {
-        let expect = match r.expect {
-            Expect::Changed => "changed",
-            Expect::ChangedOldCrashes => "changed (old crashes)",
-        };
         let outcome = match &r.reason {
             Some(reason) => format!("{}: {}", r.outcome, reason.lines().next().unwrap_or_default()),
             None => r.outcome.clone(),
         };
-        let mark = if r.matched { "yes" } else { "no" };
+        let mark = match (r.matched, r.false_alarm) {
+            (true, _) => "yes",
+            (false, true) => "no: false alarm",
+            (false, false) => "no",
+        };
         s.push_str(&format!(
-            "| [{}]({}) | `{}` | {expect} | {outcome} ({mark}) | {} |\n",
-            r.case, r.pull_request, r.function, r.seconds
+            "| [{}]({}) | `{}` | {} | {outcome} ({mark}) | {} |\n",
+            r.case,
+            r.pull_request,
+            r.function,
+            r.expect.word(),
+            r.seconds
         ));
     }
     s

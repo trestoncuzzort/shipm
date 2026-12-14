@@ -59,6 +59,7 @@ fn the_summary_counts_matches_and_links_each_fix() {
         outcome: outcome.into(),
         reason: reason.map(str::to_string),
         matched,
+        false_alarm: false,
         seconds: 3,
     };
     let text = summary(&[
@@ -80,6 +81,58 @@ fn an_expectation_matches_only_its_own_outcome() {
     assert!(Expect::ChangedOldCrashes.matches(&changed(true)));
     assert!(!Expect::Changed.matches(&Outcome::Conditional { checks: vec![], inputs: vec![] }));
     assert!(!Expect::Changed.matches(&Outcome::Unknown { reason: "time cap".into() }));
+}
+
+#[test]
+fn a_refactor_expects_same_and_any_finding_is_a_false_alarm() {
+    // A refactor keeps what the function does: "same" (or both versions
+    // failing alike) is right, a finding is a false alarm, and "unknown" is
+    // neither.
+    let same = Outcome::Same { bounded: false, reason: None };
+    let both = Outcome::BothMisbehave { inputs: vec![], sanitizer: "x".into() };
+    let crash = Outcome::NewCrash { inputs: vec![], sanitizer: "x".into() };
+    let conditional = Outcome::Conditional { checks: vec![], inputs: vec![] };
+    let unknown = Outcome::Unknown { reason: "time cap".into() };
+    assert!(Expect::Same.matches(&same) && Expect::Same.matches(&both));
+    for finding in [&changed(false), &changed(true), &crash, &conditional] {
+        assert!(!Expect::Same.matches(finding));
+        assert!(Expect::Same.false_alarm(finding));
+    }
+    assert!(!Expect::Same.matches(&unknown) && !Expect::Same.false_alarm(&unknown));
+    assert!(!Expect::Changed.false_alarm(&changed(false)) && !Expect::Changed.false_alarm(&same));
+    let text = "repo = 'https://github.com/o/r'\npull_request = 'https://github.com/o/r/pull/1'\n\
+                base = '0000000000000000000000000000000000000000'\nhead = '1111111111111111111111111111111111111111'\n\
+                file = 'f.c'\nfunction = 'f'\nbuild = []\nexpect = 'same'\n";
+    assert_eq!(Case::parse(text).unwrap().expect, Expect::Same);
+}
+
+#[test]
+fn the_summary_counts_false_alarms_on_refactors() {
+    let result = |case: &str, expect: Expect, outcome: &str, matched: bool, false_alarm: bool| CaseResult {
+        case: case.into(),
+        pull_request: format!("https://github.com/o/{case}/pull/1"),
+        file: "a.c".into(),
+        function: "f".into(),
+        expect,
+        outcome: outcome.into(),
+        reason: None,
+        matched,
+        false_alarm,
+        seconds: 3,
+    };
+    let text = summary(&[
+        result("fix", Expect::Changed, "changed", true, false),
+        result("tidy", Expect::Same, "same", true, false),
+        result("loop", Expect::Same, "changed", false, true),
+    ]);
+    assert!(
+        text.starts_with(
+            "**shipm eval**: 1 of 1 merged fixes found as expected. 1 of 2 refactors judged the same; 1 false alarm.\n"
+        ),
+        "{text}"
+    );
+    assert!(text.contains("| [tidy](https://github.com/o/tidy/pull/1) | `f` | same | same (yes) | 3 |\n"), "{text}");
+    assert!(text.contains("| `f` | same | changed (no: false alarm) | 3 |\n"), "{text}");
 }
 
 #[test]
