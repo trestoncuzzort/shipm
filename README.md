@@ -98,12 +98,12 @@ The first line is an off-by-one (`i >= 8` became `i > 8`). The second is an over
 
 ## Evaluation on real merged fixes
 
-A merged bug fix changes what its function does for some input, so on the fix's function the right answer is `changed`. [Eval run 49196440063](https://github.com/trestoncuzzort/shipm/actions/runs/49196440063) ran `shipm eval` on three merged fixes, each checked on the project's own code and build flags:
+A merged bug fix changes what its function does for some input, so on the fix's function the right answer is `changed`. [Eval run 49204084048](https://github.com/trestoncuzzort/shipm/actions/runs/49204084048) ran `shipm eval` on three merged fixes, each checked on the project's own code and build flags:
 
 | Fix | shipm | Input found | Seconds |
 |---|---|---|---|
 | [libuv #5414](https://github.com/libuv/libuv/pull/5414): reject truncated UTF-8 | `changed` | lead byte `0xF7` with two bytes left: old `32061`, new `-1` | 2 |
-| [msgpack-c #1209](https://github.com/msgpack/msgpack-c/pull/1209): print an empty BIN object | `changed` | type BIN, size 0: old `0`, new `2` (replayed with glibc's `snprintf`) | 93 |
+| [msgpack-c #1209](https://github.com/msgpack/msgpack-c/pull/1209): print an empty BIN object | `changed` | type BIN, size 0: old `0`, new `2` (replayed with glibc's `snprintf`) | 63 |
 | [json-c #992](https://github.com/json-c/json-c/pull/992): compare numbers in JSON Patch tests | `unknown` | pointers to structures are not supported yet | 0 |
 
 These three fixes are pull requests by this repository's author, and shipm gained features after reading them, so this is a development set, not a detection rate. A held-out set is next. [evals/README.md](evals/README.md) has the details and the case format.

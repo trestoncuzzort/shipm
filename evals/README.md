@@ -5,7 +5,7 @@ Each case is a C bug fix that an open-source project reviewed and merged. The fi
 ## Results
 
 <!-- results -->
-From [eval run 49196440063](https://github.com/trestoncuzzort/shipm/actions/runs/49196440063) on GitHub's `ubuntu-24.04` runner, at commit `b323709`:
+From [eval run 49204084048](https://github.com/trestoncuzzort/shipm/actions/runs/49204084048) on GitHub's `ubuntu-24.04` runner, at commit `5f3ba7e`:
 
 **2 of 3 merged fixes found as expected.**
 
@@ -13,7 +13,7 @@ From [eval run 49196440063](https://github.com/trestoncuzzort/shipm/actions/runs
 |---|---|---|---|---|
 | [json-c](https://github.com/json-c/json-c/pull/992) | `json_patch_apply_test` | changed | unknown: unsupported type: parameter res: struct json_object ** (no) | 0 |
 | [libuv](https://github.com/libuv/libuv/pull/5414) | `uv__utf8_decode1_slow` | changed | changed (yes) | 2 |
-| [msgpack-c](https://github.com/msgpack/msgpack-c/pull/1209) | `msgpack_object_print_buffer` | changed | changed (yes) | 93 |
+| [msgpack-c](https://github.com/msgpack/msgpack-c/pull/1209) | `msgpack_object_print_buffer` | changed | changed (yes) | 63 |
 
 The inputs shipm found, from the reports of that run:
 
