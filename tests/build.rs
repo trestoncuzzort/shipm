@@ -138,6 +138,20 @@ mod linux {
     }
 
     #[test]
+    fn positions_and_times_are_the_same_for_both_versions() {
+        // Moving code, or checking it a second later, is not a change.
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("a.c"),
+            "\n\nint l = __LINE__;\nconst char *d = __DATE__, *t = __TIME__, *s = __TIMESTAMP__;\n",
+        )
+        .unwrap();
+        let out = preprocess("cc", dir.path(), "a.c", &[], None).unwrap();
+        assert!(out.contains("int l = 0;"), "{out}");
+        assert!(out.contains(r#"d = "Jan  1 1970", *t = "00:00:00", *s = "Thu Jan  1 00:00:00 1970";"#), "{out}");
+    }
+
+    #[test]
     fn preprocess_reports_compiler_errors() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("a.c"), "#include \"missing.h\"\n").unwrap();

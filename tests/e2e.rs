@@ -148,6 +148,12 @@ fn crash_needs_stand_in() {
 }
 
 #[test]
+fn line_macro() {
+    // A refactor moves a logging call: __LINE__ differs, the behaviour does not.
+    run_case("line_macro");
+}
+
+#[test]
 fn only_compares_the_one_function_named() {
     let dir = fixture_repo("off_by_one");
     let opts = |name: &str| shipm::check::Options {

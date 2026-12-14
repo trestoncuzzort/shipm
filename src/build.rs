@@ -183,6 +183,20 @@ pub fn preprocess_args(worktree: &Path, file: &str, flags: &[String], fallback_r
     // can answer; as calls, CBMC models them and the replay links the C
     // library's own, with the same results.
     let mut args: Vec<String> = vec!["-E".into(), "-P".into(), "-D__NO_CTYPE".into()];
+    // The same position and time in both versions: a pull request that moves
+    // a logging call (`log(__FILE__, __LINE__)`), or a check that reaches the
+    // second version a second later, changes no behaviour. `-w` keeps the
+    // warning gcc gives for redefining them out of error messages.
+    args.extend(
+        [
+            "-w",
+            "-D__LINE__=0",
+            r#"-D__DATE__="Jan  1 1970""#,
+            r#"-D__TIME__="00:00:00""#,
+            r#"-D__TIMESTAMP__="Thu Jan  1 00:00:00 1970""#,
+        ]
+        .map(String::from),
+    );
     let mut late_dirs: Vec<String> = Vec::new();
     let mut iter = flags.iter();
     while let Some(flag) = iter.next() {
