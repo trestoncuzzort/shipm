@@ -81,3 +81,30 @@ fn an_expectation_matches_only_its_own_outcome() {
     assert!(!Expect::Changed.matches(&Outcome::Conditional { checks: vec![], inputs: vec![] }));
     assert!(!Expect::Changed.matches(&Outcome::Unknown { reason: "time cap".into() }));
 }
+
+#[test]
+fn a_case_must_name_one_github_project_and_its_commits() {
+    // The runner clones `repo` and checks out `base` with the network, so a
+    // case names a GitHub project, its own pull request and two full SHAs.
+    let case = |repo: &str, pr: &str, base: &str| {
+        format!(
+            "repo = '{repo}'\npull_request = '{pr}'\nbase = '{base}'\nhead = '{}'\nfile = 'src/f.c'\n\
+             function = 'f'\nbuild = ['true']\nexpect = 'changed'\n",
+            "b".repeat(40)
+        )
+    };
+    let sha = "a".repeat(40);
+    assert!(Case::parse(&case("https://github.com/o/r", "https://github.com/o/r/pull/7", &sha)).is_ok());
+    for (repo, pr, base, why) in [
+        ("file:///etc", "file:///etc/pull/1", sha.as_str(), "repo"),
+        ("--upload-pack=touch x", "https://github.com/o/r/pull/1", sha.as_str(), "repo"),
+        ("https://github.com/o/r/../x", "https://github.com/o/r/../x/pull/1", sha.as_str(), "repo"),
+        ("https://evil.example/o/r", "https://evil.example/o/r/pull/1", sha.as_str(), "repo"),
+        ("https://github.com/o/r", "https://github.com/x/y/pull/1", sha.as_str(), "pull_request"),
+        ("https://github.com/o/r", "https://github.com/o/r/pull/1x", sha.as_str(), "pull_request"),
+        ("https://github.com/o/r", "https://github.com/o/r/pull/1", "--orphan", "base"),
+    ] {
+        let err = Case::parse(&case(repo, pr, base)).expect_err(repo);
+        assert!(format!("{err:#}").contains(why), "{repo} {pr} {base}: {err:#}");
+    }
+}

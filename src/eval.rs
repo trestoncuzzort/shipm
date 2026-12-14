@@ -75,8 +75,32 @@ impl Expect {
 }
 
 impl Case {
+    /// Reads a case and checks what the runner hands to git: `repo` is one
+    /// project on GitHub (`https://github.com/<owner>/<name>`),
+    /// `pull_request` is a pull request of that project, and `base` and
+    /// `head` are full SHAs, so no field can name another host, a local
+    /// path or a git option.
     pub fn parse(text: &str) -> Result<Case> {
-        Ok(toml::from_str(text)?)
+        let case: Case = toml::from_str(text)?;
+        let part = |s: &str| {
+            !s.is_empty()
+                && !s.starts_with('.')
+                && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        };
+        let project = case.repo.strip_prefix("https://github.com/").and_then(|rest| rest.split_once('/'));
+        if !project.is_some_and(|(owner, name)| part(owner) && part(name)) {
+            bail!("repo must be https://github.com/<owner>/<name>, not {}", case.repo);
+        }
+        let number = case.pull_request.strip_prefix(&format!("{}/pull/", case.repo));
+        if !number.is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit())) {
+            bail!("pull_request must be a pull request of {}, not {}", case.repo, case.pull_request);
+        }
+        for (field, sha) in [("base", &case.base), ("head", &case.head)] {
+            if sha.len() != 40 || !sha.chars().all(|c| c.is_ascii_hexdigit()) {
+                bail!("{field} must be a full commit SHA, not {sha}");
+            }
+        }
+        Ok(case)
     }
 
     pub fn load(path: &Path) -> Result<Case> {
@@ -154,7 +178,7 @@ fn run_case(name: &str, case: &Case, opts: &EvalOptions, progress: &mut dyn FnMu
     let repo = work.path().join("repo");
     progress(&format!("{name}: cloning {}", case.repo));
     let repo_arg = repo.to_string_lossy();
-    run_in(work.path(), "git", &["clone", "--quiet", "--filter=blob:none", &case.repo, &repo_arg])?;
+    run_in(work.path(), "git", &["clone", "--quiet", "--filter=blob:none", "--", &case.repo, &repo_arg])?;
     run_in(&repo, "git", &["checkout", "--quiet", "--detach", &case.base])?;
     for command in &case.build {
         progress(&format!("{name}: {command}"));
