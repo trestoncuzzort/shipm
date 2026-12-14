@@ -7,11 +7,14 @@
 //! resolves inside the worktree; paths outside the repository stay as they
 //! are.
 
-use std::path::Path;
+use std::collections::{BTreeSet, HashSet};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
+
+use crate::git::CheckoutFiles;
 
 /// How a file is compiled, as far as a check needs to know.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -229,6 +232,110 @@ pub fn preprocess_args(worktree: &Path, file: &str, flags: &[String], fallback_r
     }
     args.push(file.to_string());
     args
+}
+
+/// `flags` with each header folder and forced include inside the repository
+/// at `root` written repository-relative, as the database's paths are, so it
+/// is read in the worktree of the revision being checked rather than in the
+/// user's checkout as it stands. `-I` comes out joined, the longer flags as
+/// two words.
+pub fn repo_relative(flags: &[String], root: &Path) -> Vec<String> {
+    let root = posix(&root.to_string_lossy());
+    let mut out = Vec::new();
+    let mut args = flags.iter();
+    while let Some(arg) = args.next() {
+        match match_flag(arg, DIR_FLAGS, &mut args).or_else(|| match_flag(arg, FILE_FLAGS, &mut args)) {
+            Some((flag, value)) => {
+                let path = if is_relative(&value) {
+                    value
+                } else {
+                    let abs = join_norm("", &posix(&value));
+                    relative_to(&root, &abs).unwrap_or(abs)
+                };
+                if flag == "-I" {
+                    out.push(format!("-I{path}"));
+                } else {
+                    out.push(flag.to_string());
+                    out.push(path);
+                }
+            }
+            None => out.push(arg.clone()),
+        }
+    }
+    out
+}
+
+/// Endings of the header files a build may generate.
+const HEADER_ENDINGS: &[&str] = &[".h", ".hh", ".hpp", ".hxx", ".inc", ".inl", ".def", ".ipp", ".tcc", ".tpp"];
+
+/// What the preprocessing sandbox reads besides the system's folders and
+/// the worktree, for the arguments [`preprocess_args`] gave: folders they
+/// name outside the repository (a library's headers), and from the user's
+/// checkout at `root` only what a fresh worktree lacks because the build
+/// generated it. Never the checkout itself, a folder that holds it, its
+/// `.git`, or its other untracked files (a `.env` beside the sources).
+///
+/// A header folder inside the repository is searched in the worktree first,
+/// then in the checkout. From the checkout the sandbox gets the whole folder
+/// when git tracks nothing in it (a build folder), else each untracked header
+/// file in it that sits in a folder git tracks files in (`config.h` from an
+/// in-source configure). A forced include the flags name in the checkout is
+/// read from there. What a link inside the checkout points to outside it is
+/// left out.
+pub fn sandbox_reads(args: &[String], worktree: &Path, root: &Path, files: &CheckoutFiles) -> Vec<PathBuf> {
+    // Every folder git tracks a file in, the repository's own ("") included.
+    let mut tracked_dirs: HashSet<&str> = HashSet::new();
+    for file in &files.tracked {
+        tracked_dirs.insert("");
+        let mut dir = file.as_str();
+        while let Some((parent, _)) = dir.rsplit_once('/') {
+            tracked_dirs.insert(parent);
+            dir = parent;
+        }
+    }
+    let real_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let stays_inside = |p: &Path| p.canonicalize().is_ok_and(|real| real.starts_with(&real_root));
+    let mut reads = BTreeSet::new();
+    for arg in args {
+        let text = ["-I", "-isystem", "-iquote", "-idirafter"]
+            .iter()
+            .find_map(|flag| arg.strip_prefix(flag).filter(|rest| rest.starts_with('/')))
+            .unwrap_or(arg);
+        let path = Path::new(text);
+        if !text.starts_with('/')
+            || !path.exists()
+            || path == Path::new("/")
+            || path.starts_with("/usr")
+            || path.starts_with(worktree)
+        {
+            continue;
+        }
+        let Ok(inside) = path.strip_prefix(root) else {
+            // Outside the repository, unless it holds the repository.
+            if !root.starts_with(path) {
+                reads.insert(if path.is_file() { path.parent().unwrap_or(path) } else { path }.to_path_buf());
+            }
+            continue;
+        };
+        let parts: Vec<String> = inside.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
+        if parts.iter().any(|p| p == ".git") || !stays_inside(path) {
+            continue;
+        }
+        let rel = parts.join("/");
+        if path.is_file() || !tracked_dirs.contains(rel.as_str()) {
+            reads.insert(path.to_path_buf());
+            continue;
+        }
+        let prefix = if rel.is_empty() { String::new() } else { format!("{rel}/") };
+        for file in files.untracked.iter().filter(|f| f.starts_with(&prefix)) {
+            let (dir, name) = file.rsplit_once('/').unwrap_or(("", file));
+            let header = !name.starts_with('.') && HEADER_ENDINGS.iter().any(|e| name.ends_with(e));
+            if header && tracked_dirs.contains(dir) && stays_inside(&root.join(file)) {
+                reads.insert(root.join(file));
+            }
+        }
+    }
+    reads.into_iter().collect()
 }
 
 /// Splits a shell command line into words, reading quotes and backslashes

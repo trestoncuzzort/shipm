@@ -77,6 +77,25 @@ impl Repo {
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     }
 
+    /// What the user's checkout holds: the files git tracks (submodules
+    /// left out) and those it does not, ignored ones included, as
+    /// repository-relative paths.
+    pub fn checkout_files(&self) -> Result<CheckoutFiles> {
+        // `-s`: "<mode> <object> <stage>\t<path>", to leave out submodules
+        // (mode 160000), whose files are not the superproject's.
+        let staged = run_git(&self.root, &["ls-files", "-s", "-z"])?;
+        let tracked = staged
+            .split('\0')
+            .filter_map(|entry| {
+                let (meta, path) = entry.split_once('\t')?;
+                (!meta.starts_with("160000")).then(|| path.to_string())
+            })
+            .collect();
+        let others = run_git(&self.root, &["ls-files", "--others", "-z"])?;
+        let untracked = others.split('\0').filter(|p| !p.is_empty() && !p.ends_with('/')).map(str::to_string).collect();
+        Ok(CheckoutFiles { tracked, untracked })
+    }
+
     /// A detached checkout of `rev` in a temporary directory.
     pub fn worktree(&self, rev: &str) -> Result<TempWorktree> {
         let dir = tempfile::Builder::new().prefix("shipm-wt-").tempdir()?;
@@ -86,6 +105,13 @@ impl Repo {
             .with_context(|| format!("checking out {rev}"))?;
         Ok(TempWorktree { repo: self.root.clone(), path, _dir: dir })
     }
+}
+
+/// The files of the user's checkout, as [`Repo::checkout_files`] lists them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CheckoutFiles {
+    pub tracked: Vec<String>,
+    pub untracked: Vec<String>,
 }
 
 /// A checkout made by [`Repo::worktree`]; git forgets it when this is dropped.

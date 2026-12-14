@@ -21,7 +21,7 @@ use crate::cfuncs::functions;
 use crate::changed::changed_functions;
 use crate::ctypes::{global_kind, GlobalKind, Kind, Typedefs};
 use crate::diffparse::parse_unified_zero;
-use crate::git::{Repo, TempWorktree};
+use crate::git::{CheckoutFiles, Repo, TempWorktree};
 use crate::harness::{self, Bounds, Global, RUNTIME_H};
 use crate::model::{CFunction, ChangeStatus, FunctionChange, Outcome};
 use crate::receipt::{FunctionReceipt, FunctionRef, Parameter, Receipt, Tools, LIMITS, SCHEMA};
@@ -101,6 +101,7 @@ pub fn check(opts: &Options, progress: &mut dyn FnMut(&str)) -> Result<Checked> 
         started: Instant::now(),
         base_tree: None,
         head_tree: None,
+        checkout: None,
         units: HashMap::new(),
     };
     let mut functions_out = Vec::new();
@@ -208,6 +209,9 @@ struct Run<'a> {
     started: Instant,
     base_tree: Option<TempWorktree>,
     head_tree: Option<TempWorktree>,
+    /// What the user's checkout holds, read once, for the generated headers
+    /// the preprocessing sandbox may read from it.
+    checkout: Option<CheckoutFiles>,
     /// Preprocessed units by (head revision?, path), or why there is none.
     units: HashMap<(bool, String), Result<String, String>>,
 }
@@ -216,7 +220,7 @@ impl Run<'_> {
     fn compare(&mut self, path: &str, old_path: &str, name: &str) -> Compared {
         let flags = match build::build_info(self.db.as_ref(), self.opts.cflags.as_deref(), path) {
             BuildInfo::Missing => return Compared::unknown("no build information"),
-            BuildInfo::Flags(flags) => flags,
+            BuildInfo::Flags(flags) => build::repo_relative(&flags, self.repo.root()),
         };
         let old = match self.preprocess(false, old_path, &flags) {
             Ok(text) => text,
@@ -411,10 +415,15 @@ impl Run<'_> {
             *slot = Some(self.repo.worktree(&rev)?);
         }
         let tree = slot.as_ref().map(|t| t.path().to_path_buf()).context("no checkout")?;
+        if self.checkout.is_none() {
+            self.checkout = Some(self.repo.checkout_files()?);
+        }
+        let files = self.checkout.as_ref().context("no file list")?;
         let args = build::preprocess_args(&tree, path, flags, Some(self.repo.root()));
+        let reads = build::sandbox_reads(&args, &tree, self.repo.root(), files);
         let mut argv = vec![self.tc.cc.to_string_lossy().into_owned()];
         argv.extend(args.iter().cloned());
-        let done = sandbox::run(&self.tc, &tree, &argv, &read_only_dirs(&args, &tree), PREPROCESS_CAP)?;
+        let done = sandbox::run(&self.tc, &tree, &argv, &reads, PREPROCESS_CAP)?;
         if done.timed_out {
             bail!("preprocessing {path} took longer than {} s", PREPROCESS_CAP.as_secs());
         }
@@ -444,29 +453,6 @@ impl Run<'_> {
         let lines: Vec<&str> = out.lines().take(6).collect();
         lines.join("\n")
     }
-}
-
-/// Folders the preprocessor must read besides the checkout and the system's
-/// own: those the flags name by absolute path (a build folder's generated
-/// headers, the user's checkout for headers a build generated there).
-fn read_only_dirs(args: &[String], tree: &Path) -> Vec<PathBuf> {
-    let mut dirs = BTreeSet::new();
-    for arg in args {
-        let text = ["-I", "-isystem", "-iquote", "-idirafter"]
-            .iter()
-            .find_map(|flag| arg.strip_prefix(flag).filter(|rest| rest.starts_with('/')))
-            .unwrap_or(arg);
-        let path = Path::new(text);
-        if !text.starts_with('/') || !path.exists() {
-            continue;
-        }
-        let dir = if path.is_file() { path.parent().unwrap_or(path) } else { path };
-        if dir == Path::new("/") || dir.starts_with("/usr") || dir.starts_with(tree) {
-            continue;
-        }
-        dirs.insert(dir.to_path_buf());
-    }
-    dirs.into_iter().collect()
 }
 
 /// The compiler's name for itself: the first line of `--version`.

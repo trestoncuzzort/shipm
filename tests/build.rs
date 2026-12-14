@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use shipm::build::{build_info, BuildInfo, CompileDb};
+use shipm::build::{build_info, repo_relative, BuildInfo, CompileDb};
 
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/compile_commands").join(name)
@@ -88,6 +88,40 @@ fn joined_and_separate_forms_of_every_path_flag() {
 }
 
 #[test]
+fn flags_into_the_repository_become_repository_relative() {
+    // --cflags may name the user's checkout by absolute path; the check reads
+    // each revision's own files in its worktree instead.
+    let flags = strings(&[
+        "-I/r/include",
+        "-isystem",
+        "/r/sys",
+        "-iquote/r/q",
+        "-I/opt/lib",
+        "-I/r",
+        "-include",
+        "/r/build/config.h",
+        "-Isrc",
+        "-DX=/r/y",
+    ]);
+    assert_eq!(
+        repo_relative(&flags, Path::new("/r")),
+        strings(&[
+            "-Iinclude",
+            "-isystem",
+            "sys",
+            "-iquote",
+            "q",
+            "-I/opt/lib",
+            "-I.",
+            "-include",
+            "build/config.h",
+            "-Isrc",
+            "-DX=/r/y"
+        ])
+    );
+}
+
+#[test]
 fn missing_database_file_is_an_error_naming_it() {
     let err = CompileDb::load(Path::new("/no/such/compile_commands.json"), Path::new("/x")).unwrap_err();
     assert!(format!("{err:#}").contains("compile_commands.json"));
@@ -97,7 +131,55 @@ fn missing_database_file_is_an_error_naming_it() {
 mod linux {
     use std::fs;
 
-    use shipm::build::preprocess;
+    use shipm::build::{preprocess, sandbox_reads};
+    use shipm::git::CheckoutFiles;
+
+    #[test]
+    fn the_sandbox_reads_generated_headers_never_the_checkout() {
+        let root = tempfile::tempdir().unwrap();
+        let r = root.path();
+        for (path, text) in [
+            ("src/a.c", "int a;\n"),
+            ("src/gen.h", "#define G 1\n"),
+            ("include/api.h", "int api(void);\n"),
+            ("notes.txt", "notes\n"),
+            ("config.h", "#define C 1\n"),
+            (".env", "KEY=secret\n"),
+            ("build/gen/version.h", "#define V 1\n"),
+            (".git/config", "[core]\n"),
+        ] {
+            fs::create_dir_all(r.join(path).parent().unwrap()).unwrap();
+            fs::write(r.join(path), text).unwrap();
+        }
+        let files = CheckoutFiles {
+            tracked: ["src/a.c", "include/api.h", "notes.txt"].map(String::from).to_vec(),
+            untracked: ["src/gen.h", "config.h", ".env", "build/gen/version.h"].map(String::from).to_vec(),
+        };
+        let outside = tempfile::tempdir().unwrap();
+        let worktree = tempfile::tempdir().unwrap();
+        let at = |p: &str| format!("{}/{p}", r.display());
+        let args: Vec<String> = vec![
+            "-idirafter".into(),
+            at("."),
+            "-idirafter".into(),
+            at("build/gen"),
+            "-idirafter".into(),
+            at("include"),
+            "-idirafter".into(),
+            at(".git"),
+            format!("-I{}", r.parent().unwrap().display()),
+            format!("-I{}", outside.path().display()),
+            "src/case.c".into(),
+        ];
+        let mut reads = sandbox_reads(&args, worktree.path(), r, &files);
+        reads.sort();
+        // The build folder whole, the headers generated beside the sources,
+        // and a folder outside the repository; never the checkout, its .git,
+        // its .env or a folder that holds it.
+        let mut want = vec![r.join("build/gen"), r.join("config.h"), r.join("src/gen.h"), outside.path().to_path_buf()];
+        want.sort();
+        assert_eq!(reads, want);
+    }
 
     #[test]
     fn preprocess_expands_macros_and_includes() {

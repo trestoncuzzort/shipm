@@ -177,6 +177,47 @@ fn struct_layout_changed() {
     run_case("struct_layout_changed");
 }
 
+/// A fixture repository with files git does not track written into it.
+fn fixture_repo_with(case: &str, untracked: &[(&str, &str)]) -> tempfile::TempDir {
+    let dir = fixture_repo(case);
+    for (path, text) in untracked {
+        let file = dir.path().join("repo").join(path);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, text).unwrap();
+    }
+    dir
+}
+
+/// The one function's outcome, after a check that finished.
+fn only_outcome(dir: &Path, out: &Output) -> Value {
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    receipt(dir)["functions"][0]["outcome"].clone()
+}
+
+#[test]
+fn untracked_files_of_the_checkout_stay_out_of_the_sandbox() {
+    // The head version includes a file the user's checkout holds and git
+    // does not track; with -I. it was there to read, and the old sandbox let
+    // it in (the function returned the file's 42).
+    let dir = fixture_repo_with("reads_dotenv", &[(".env", "42\n")]);
+    let outcome = only_outcome(dir.path(), &shipm_check(dir.path(), &["--cflags", "-std=c11 -I."]));
+    assert_eq!(outcome["outcome"], "unknown", "{outcome:#}");
+    assert!(outcome["reason"].as_str().unwrap().contains(".env: No such file"), "{outcome:#}");
+}
+
+#[test]
+fn headers_the_build_generated_are_still_found() {
+    // config.h beside the sources (an in-source configure) and version.h in
+    // a build folder: neither is in a fresh worktree.
+    let dir = fixture_repo_with(
+        "generated_header",
+        &[("config.h", "#define LIMIT 10\n"), ("build/gen/version.h", "#define VERSION 3\n")],
+    );
+    let out = shipm_check(dir.path(), &["--cflags", "-std=c11 -I. -Ibuild/gen"]);
+    let outcome = only_outcome(dir.path(), &out);
+    assert_eq!(outcome["outcome"], "changed", "{outcome:#}");
+}
+
 #[test]
 fn only_compares_the_one_function_named() {
     let dir = fixture_repo("off_by_one");

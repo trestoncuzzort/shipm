@@ -1,6 +1,6 @@
 //! Where untrusted code runs: bubblewrap, with no network and a fresh view
 //! of the file system that holds only the system's program folders (read
-//! only), folders the caller hands over read only, and the work folder,
+//! only), folders and files the caller hands over read only, and the work folder,
 //! the one place it can write. Home folders, keys and the rest of the
 //! machine are not there at all, so code from a pull request can neither
 //! send anything out nor read anything worth sending.

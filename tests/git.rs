@@ -33,6 +33,22 @@ fn two_commit_repo() -> tempfile::TempDir {
 }
 
 #[test]
+fn checkout_files_tell_tracked_from_untracked() {
+    let dir = two_commit_repo();
+    let p = dir.path();
+    fs::create_dir_all(p.join("build")).unwrap();
+    fs::write(p.join("build/config.h"), "#define X 1\n").unwrap();
+    fs::write(p.join(".gitignore"), "build/\n").unwrap();
+    fs::write(p.join(".env"), "KEY=1\n").unwrap();
+    let files = Repo::open(p).unwrap().checkout_files().unwrap();
+    assert_eq!(files.tracked, vec!["a.c".to_string(), "notes.txt".to_string()]);
+    // Ignored files count: a build's generated headers usually are.
+    let mut untracked = files.untracked.clone();
+    untracked.sort();
+    assert_eq!(untracked, vec![".env".to_string(), ".gitignore".to_string(), "build/config.h".to_string()]);
+}
+
+#[test]
 fn resolve_gives_full_sha() {
     let dir = two_commit_repo();
     let repo = Repo::open(dir.path()).unwrap();

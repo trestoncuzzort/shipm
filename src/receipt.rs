@@ -13,7 +13,7 @@ pub const SCHEMA: &str = "shipm.receipt/1";
 /// so nobody reads more into an outcome than was checked.
 pub const LIMITS: &[&str] = &[
     "Changes outside every function (macros, global variables, types) are not traced to the functions that use them.",
-    "Headers the build generates are read from the checkout shipm runs in, so both versions see the same ones.",
+    "Headers the build generated (a folder git tracks nothing in, or an untracked header beside tracked sources) are read from the checkout shipm runs in, so both versions see the same ones; nothing else of that checkout is visible to the code under check.",
     "__LINE__ is 0, and __DATE__, __TIME__ and __TIMESTAMP__ are fixed, in both versions, so moving code is not a change; a macro that makes names from __LINE__ may then not compile, which is unknown.",
     "Each pointer parameter points to its own buffer of buf_len elements: never NULL, never shared with another parameter.",
     "A pointer to a pointer is a cursor that starts at the front of its own buffer; a pointer right after it with the same element type points into that buffer, as its end.",
