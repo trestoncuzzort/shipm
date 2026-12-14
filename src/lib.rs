@@ -3,7 +3,9 @@
 pub mod build;
 pub mod cfuncs;
 pub mod changed;
+pub mod ctypes;
 pub mod diffparse;
 pub mod git;
+pub mod harness;
 pub mod model;
 pub mod rename;

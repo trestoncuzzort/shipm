@@ -46,6 +46,11 @@ pub struct CFunction {
     pub token_hash: String,
 }
 
+/// Something the harness cannot handle yet (a parameter, return or global
+/// type); the function's outcome becomes `unknown: unsupported type <what>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unsupported(pub String);
+
 /// How a function differs between the base and head revisions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FunctionChange {

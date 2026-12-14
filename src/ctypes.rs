@@ -1,0 +1,308 @@
+//! What a C type is, as far as a differential harness needs to know.
+//!
+//! Type text comes from the parser (`const unsigned char *`, `u32`). Names a
+//! project defines with `typedef` are resolved through a table read from
+//! the same preprocessed unit, so `u8` or `gboolean` classify like the
+//! types they stand for, while the harness keeps writing them by their own
+//! names (an anonymous `enum` can only be named through its typedef).
+
+use std::collections::HashMap;
+
+use anyhow::Result;
+use tree_sitter::Node;
+
+use crate::cfuncs::parse;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Kind {
+    /// Integer types, `bool`, `char` and enums; `c_type` is the type as
+    /// written, without qualifiers.
+    Int { c_type: String },
+    /// `float` and `double` (not `long double`).
+    Float { c_type: String },
+    /// A pointer to an `Int`, `Float` or `void` type: a buffer.
+    Ptr { elem: String },
+    Void,
+    Unsupported(String),
+}
+
+/// How a file-scope variable the function reaches is handled.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GlobalKind {
+    /// Starts from the same value in both copies and is compared after.
+    Tracked,
+    /// Read-only: each copy keeps its own initializer, nothing to compare.
+    Constant,
+    Unsupported(String),
+}
+
+/// Qualifiers that do not change what a value is for comparison.
+const QUALIFIERS: &[&str] = &[
+    "const", "volatile", "restrict", "__restrict", "__restrict__", "__const", "__const__", "__volatile",
+    "__volatile__", "_Atomic", "__extension__",
+];
+
+/// Words that make up the built-in integer types.
+const INT_WORDS: &[&str] =
+    &["signed", "unsigned", "char", "short", "int", "long", "_Bool", "bool", "__signed", "__signed__", "__int128"];
+
+/// Common integer typedefs, for text read without the unit's typedefs.
+const KNOWN_INT_NAMES: &[&str] = &[
+    "size_t", "ssize_t", "ptrdiff_t", "intptr_t", "uintptr_t", "intmax_t", "uintmax_t", "wchar_t", "wint_t",
+    "char16_t", "char32_t", "off_t", "time_t", "pid_t", "__int128_t", "__uint128_t",
+];
+
+/// Classifies type text without typedef information.
+pub fn classify(type_text: &str) -> Kind {
+    Typedefs::default().classify(type_text)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Base {
+    Int,
+    Float,
+    Void,
+    Other,
+}
+
+/// The typedefs of one unit: name to (base words, pointer levels), or
+/// `None` for array and function typedefs.
+#[derive(Debug, Clone, Default)]
+pub struct Typedefs {
+    map: HashMap<String, Option<(Vec<String>, usize)>>,
+}
+
+impl Typedefs {
+    /// Reads every file-scope `typedef` of a unit.
+    pub fn from_unit(src: &str) -> Result<Typedefs> {
+        let tree = parse(src)?;
+        let mut map = HashMap::new();
+        collect_typedefs(tree.root_node(), src.as_bytes(), &mut map);
+        Ok(Typedefs { map })
+    }
+
+    pub fn classify(&self, type_text: &str) -> Kind {
+        let original = type_text.trim();
+        let unsupported = || Kind::Unsupported(original.to_string());
+        let Some((words, stars)) = split_type(original) else { return unsupported() };
+        let Some((base, added, under)) = self.resolve(&words, 0) else { return unsupported() };
+        let own = words.join(" ");
+        match (stars + added, base) {
+            (0, Base::Int) => Kind::Int { c_type: own },
+            (0, Base::Float) => Kind::Float { c_type: own },
+            (0, Base::Void) => Kind::Void,
+            (1, Base::Int | Base::Float | Base::Void) => {
+                Kind::Ptr { elem: if stars == 1 { own } else { under.join(" ") } }
+            }
+            _ => unsupported(),
+        }
+    }
+
+    /// Follows typedef names down to a base type. Gives its kind, the
+    /// pointer levels the typedefs added, and the words right under the
+    /// pointer a typedef added (the element type of `typedef u8 *bytes`).
+    fn resolve(&self, words: &[String], hops: u32) -> Option<(Base, usize, Vec<String>)> {
+        if hops > 64 {
+            return None;
+        }
+        if let [name] = words {
+            if let Some(entry) = self.map.get(name) {
+                let (inner, inner_stars) = entry.as_ref()?;
+                let (base, deeper, under) = self.resolve(inner, hops + 1)?;
+                let under = if *inner_stars > 0 && deeper == 0 { inner.clone() } else { under };
+                return Some((base, inner_stars + deeper, under));
+            }
+        }
+        Some((base_kind(words), 0, words.to_vec()))
+    }
+}
+
+/// How a file-scope variable is handled, from a declaration of it standing
+/// alone (as `rename::Unit::file_scope_variables` gives it).
+pub fn global_kind(decl: &str, types: &Typedefs) -> GlobalKind {
+    let unreadable = || GlobalKind::Unsupported(format!("unreadable declaration {decl}"));
+    let Ok(tree) = parse(decl) else { return unreadable() };
+    let src = decl.as_bytes();
+    let root = tree.root_node();
+    let mut cursor = root.walk();
+    let Some(d) = root.named_children(&mut cursor).find(|n| n.kind() == "declaration") else {
+        return unreadable();
+    };
+    let (Some(type_node), Some(mut node)) = (d.child_by_field_name("type"), d.child_by_field_name("declarator"))
+    else {
+        return unreadable();
+    };
+    if node.kind() == "init_declarator" {
+        match node.child_by_field_name("declarator") {
+            Some(inner) => node = inner,
+            None => return unreadable(),
+        }
+    }
+
+    // The declarators wrapped around the name, from the outside in.
+    let mut chain: Vec<(&str, bool)> = Vec::new();
+    loop {
+        let next = match node.kind() {
+            "identifier" => break,
+            "pointer_declarator" => {
+                chain.push(("pointer", has_const(node, src)));
+                node.child_by_field_name("declarator")
+            }
+            "array_declarator" => {
+                chain.push(("array", false));
+                node.child_by_field_name("declarator")
+            }
+            "function_declarator" => {
+                chain.push(("function", false));
+                node.child_by_field_name("declarator")
+            }
+            "parenthesized_declarator" | "attributed_declarator" => first_declarator(node),
+            _ => None,
+        };
+        match next {
+            Some(n) => node = n,
+            None => return unreadable(),
+        }
+    }
+
+    // The object itself is what the innermost wrapper other than an array
+    // makes it: an array of X is constant when X is.
+    match chain.iter().rev().find(|(kind, _)| *kind != "array") {
+        Some(("pointer", true)) => return GlobalKind::Constant,
+        Some(_) => return GlobalKind::Unsupported("pointer".into()),
+        None => {}
+    }
+    if has_const(d, src) {
+        return GlobalKind::Constant;
+    }
+    let type_text = node_text(type_node, src);
+    match types.classify(type_text) {
+        Kind::Int { .. } | Kind::Float { .. } => GlobalKind::Tracked,
+        Kind::Ptr { .. } => GlobalKind::Unsupported("pointer".into()),
+        _ => GlobalKind::Unsupported(type_text.split_whitespace().collect::<Vec<_>>().join(" ")),
+    }
+}
+
+/// Splits type text into its base words and pointer levels, qualifiers
+/// dropped. `None` for anything with parentheses or brackets (function
+/// pointers, arrays) or with a name after a `*`.
+fn split_type(text: &str) -> Option<(Vec<String>, usize)> {
+    if text.contains(['(', ')', '[', ']']) {
+        return None;
+    }
+    let spaced = text.replace('*', " * ");
+    let mut base = Vec::new();
+    let mut stars = 0;
+    for token in spaced.split_whitespace() {
+        if QUALIFIERS.contains(&token) {
+            continue;
+        }
+        if token == "*" {
+            stars += 1;
+        } else if stars > 0 {
+            return None;
+        } else {
+            base.push(token.to_string());
+        }
+    }
+    (!base.is_empty()).then_some((base, stars))
+}
+
+fn base_kind(words: &[String]) -> Base {
+    let w: Vec<&str> = words.iter().map(String::as_str).collect();
+    match w.as_slice() {
+        ["void"] => Base::Void,
+        ["float"] | ["double"] => Base::Float,
+        ["enum", ..] => Base::Int,
+        ["struct", ..] | ["union", ..] => Base::Other,
+        [single] if KNOWN_INT_NAMES.contains(single) || is_stdint(single) => Base::Int,
+        ws if ws.iter().all(|x| INT_WORDS.contains(x)) => Base::Int,
+        _ => Base::Other,
+    }
+}
+
+/// `int8_t` to `uint64_t`, their `_least`/`_fast` forms, the `__`-prefixed
+/// spellings libc uses, and BSD's `u_int32_t`.
+fn is_stdint(word: &str) -> bool {
+    let w = word.trim_start_matches('_');
+    let w = w.strip_prefix('u').map_or(w, |rest| rest.trim_start_matches('_'));
+    let Some(rest) = w.strip_prefix("int") else { return false };
+    let rest = rest.strip_prefix("_least").or_else(|| rest.strip_prefix("_fast")).unwrap_or(rest);
+    matches!(rest, "8_t" | "16_t" | "32_t" | "64_t")
+}
+
+const PREPROC_CONTAINERS: &[&str] =
+    &["preproc_if", "preproc_ifdef", "preproc_else", "preproc_elif", "preproc_elifdef"];
+
+fn collect_typedefs(parent: Node, src: &[u8], map: &mut HashMap<String, Option<(Vec<String>, usize)>>) {
+    let mut cursor = parent.walk();
+    for item in parent.children(&mut cursor) {
+        match item.kind() {
+            "type_definition" => {
+                let Some(ty) = item.child_by_field_name("type") else { continue };
+                let base = match ty.kind() {
+                    "enum_specifier" => Some(vec!["enum".to_string()]),
+                    "struct_specifier" | "union_specifier" => Some(vec!["struct".to_string()]),
+                    _ => split_type(node_text(ty, src)).filter(|(_, s)| *s == 0).map(|(w, _)| w),
+                };
+                let mut c = item.walk();
+                for d in item.children_by_field_name("declarator", &mut c) {
+                    if let Some((name, stars)) = typedef_declarator(d, src) {
+                        let value = match (&base, stars) {
+                            (Some(words), Some(stars)) => Some((words.clone(), stars)),
+                            _ => None,
+                        };
+                        map.entry(name).or_insert(value);
+                    }
+                }
+            }
+            k if PREPROC_CONTAINERS.contains(&k) => collect_typedefs(item, src, map),
+            _ => {}
+        }
+    }
+}
+
+/// The name a typedef declarator defines, and its pointer levels (`None`
+/// for an array or function typedef).
+fn typedef_declarator(mut node: Node, src: &[u8]) -> Option<(String, Option<usize>)> {
+    let mut stars = 0;
+    let mut plain = true;
+    loop {
+        node = match node.kind() {
+            "type_identifier" | "primitive_type" | "identifier" => {
+                return Some((node_text(node, src).to_string(), plain.then_some(stars)));
+            }
+            "pointer_declarator" => {
+                stars += 1;
+                node.child_by_field_name("declarator")?
+            }
+            "array_declarator" | "function_declarator" => {
+                plain = false;
+                node.child_by_field_name("declarator")?
+            }
+            "parenthesized_declarator" | "attributed_declarator" => first_declarator(node)?,
+            _ => return None,
+        };
+    }
+}
+
+fn first_declarator(node: Node) -> Option<Node> {
+    let mut cursor = node.walk();
+    let found = node
+        .named_children(&mut cursor)
+        .find(|c| !matches!(c.kind(), "attribute_specifier" | "attribute_declaration" | "ms_call_modifier"));
+    found
+}
+
+/// Whether `node` has a `const` qualifier among its own children.
+fn has_const(node: Node, src: &[u8]) -> bool {
+    let mut cursor = node.walk();
+    let found = node
+        .children(&mut cursor)
+        .any(|c| c.kind() == "type_qualifier" && matches!(node_text(c, src), "const" | "__const"));
+    found
+}
+
+fn node_text<'a>(node: Node, src: &'a [u8]) -> &'a str {
+    node.utf8_text(src).unwrap_or("")
+}
