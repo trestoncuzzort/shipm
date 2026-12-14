@@ -131,8 +131,21 @@ fn missing_database_file_is_an_error_naming_it() {
 mod linux {
     use std::fs;
 
-    use shipm::build::{preprocess, sandbox_reads};
+    use std::path::Path;
+    use std::time::Duration;
+
+    use shipm::build::{preprocess, sandbox_reads, Checkout};
     use shipm::git::CheckoutFiles;
+    use shipm::tools::Toolchain;
+
+    /// Preprocesses inside the sandbox, as a check does, reading generated
+    /// headers from `checkout` (where git tracks nothing).
+    fn pp(worktree: &Path, file: &str, flags: &[String], checkout: Option<&Path>) -> anyhow::Result<String> {
+        let tc = Toolchain::detect().unwrap();
+        let files = CheckoutFiles::default();
+        let checkout = checkout.map(|root| Checkout { root, files: &files });
+        preprocess(&tc, worktree, file, flags, checkout, Duration::from_secs(120))
+    }
 
     #[test]
     fn the_sandbox_reads_generated_headers_never_the_checkout() {
@@ -188,7 +201,7 @@ mod linux {
         fs::write(dir.path().join("include/h.h"), "#define TWICE(x) ((x) * 2)\n").unwrap();
         fs::write(dir.path().join("a.c"), "#include \"h.h\"\nint f(int a) { return TWICE(a) + X; }\n").unwrap();
         let flags = vec!["-Iinclude".to_string(), "-DX=3".to_string()];
-        let out = preprocess("cc", dir.path(), "a.c", &flags, None).unwrap();
+        let out = pp(dir.path(), "a.c", &flags, None).unwrap();
         assert!(out.contains("((a) * 2) + 3"), "{out}");
         assert!(!out.contains("#define"));
     }
@@ -202,7 +215,7 @@ mod linux {
         fs::write(checkout.path().join("build/config.h"), "#define GENERATED 7\n").unwrap();
         fs::write(worktree.path().join("a.c"), "#include \"config.h\"\nint g = GENERATED;\n").unwrap();
         let flags = vec!["-Ibuild".to_string()];
-        let out = preprocess("cc", worktree.path(), "a.c", &flags, Some(checkout.path())).unwrap();
+        let out = pp(worktree.path(), "a.c", &flags, Some(checkout.path())).unwrap();
         assert!(out.contains("int g = 7;"), "{out}");
     }
 
@@ -214,7 +227,7 @@ mod linux {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("a.c"), "#include <ctype.h>\nint f(int c) { return isprint(c) + tolower(c); }\n")
             .unwrap();
-        let out = preprocess("cc", dir.path(), "a.c", &[], None).unwrap();
+        let out = pp(dir.path(), "a.c", &[], None).unwrap();
         assert!(!out.contains("__ctype_b_loc ()") && !out.contains("__ctype_tolower_loc ()"), "{out}");
         assert!(out.contains("return isprint(c) + tolower(c);"), "{out}");
     }
@@ -228,16 +241,29 @@ mod linux {
             "\n\nint l = __LINE__;\nconst char *d = __DATE__, *t = __TIME__, *s = __TIMESTAMP__;\n",
         )
         .unwrap();
-        let out = preprocess("cc", dir.path(), "a.c", &[], None).unwrap();
+        let out = pp(dir.path(), "a.c", &[], None).unwrap();
         assert!(out.contains("int l = 0;"), "{out}");
         assert!(out.contains(r#"d = "Jan  1 1970", *t = "00:00:00", *s = "Thu Jan  1 00:00:00 1970";"#), "{out}");
+    }
+
+    #[test]
+    fn preprocessing_reads_nothing_it_was_not_given() {
+        // Preprocessing reads what the code under check names: a header
+        // anywhere else on the machine must not be there to read.
+        let dir = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let secret = elsewhere.path().join("secret.h");
+        fs::write(&secret, "int secret = 42;\n").unwrap();
+        fs::write(dir.path().join("a.c"), format!("#include \"{}\"\n", secret.display())).unwrap();
+        let err = pp(dir.path(), "a.c", &[], None).unwrap_err();
+        assert!(format!("{err:#}").contains("No such file"), "{err:#}");
     }
 
     #[test]
     fn preprocess_reports_compiler_errors() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("a.c"), "#include \"missing.h\"\n").unwrap();
-        let err = preprocess("cc", dir.path(), "a.c", &[], None).unwrap_err();
+        let err = pp(dir.path(), "a.c", &[], None).unwrap_err();
         assert!(format!("{err:#}").contains("missing.h"), "{err:#}");
     }
 }

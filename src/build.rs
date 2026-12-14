@@ -9,12 +9,14 @@
 
 use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 
 use crate::git::CheckoutFiles;
+use crate::sandbox;
+use crate::tools::Toolchain;
 
 /// How a file is compiled, as far as a check needs to know.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -150,26 +152,45 @@ fn match_flag<'a>(
     None
 }
 
-/// Runs the preprocessor (`<cc> -E -P`) on `file` with the worktree as the
-/// working directory, so repository-relative paths in `flags` resolve
-/// inside it. When `fallback_root` is given, every relative header
-/// directory is also searched there, after all others, and a relative
-/// forced include missing from the worktree is read from there: headers the
-/// build generates (`config.h`) exist in the user's build, never in a fresh
-/// worktree. No sandbox: preprocessing runs no project code.
+/// The user's checkout, as preprocessing may read from it: headers the
+/// build generated, which a fresh worktree lacks (see [`sandbox_reads`]).
+#[derive(Debug, Clone, Copy)]
+pub struct Checkout<'a> {
+    pub root: &'a Path,
+    pub files: &'a CheckoutFiles,
+}
+
+/// Runs the preprocessor (`<cc> -E -P`) on `file` inside the sandbox, with
+/// the worktree as the working directory, so repository-relative paths in
+/// `flags` resolve inside it. The sandbox holds the worktree, the folders
+/// the flags name outside the repository, and from `checkout` only the
+/// headers the build generated: every relative header directory is also
+/// searched there, after all others, and a relative forced include missing
+/// from the worktree is read from there. A header the code under check
+/// names anywhere else is not there to read.
 pub fn preprocess(
-    cc: &str,
+    tc: &Toolchain,
     worktree: &Path,
     file: &str,
     flags: &[String],
-    fallback_root: Option<&Path>,
+    checkout: Option<Checkout>,
+    timeout: Duration,
 ) -> Result<String> {
-    let args = preprocess_args(worktree, file, flags, fallback_root);
-    let out = Command::new(cc).args(&args).current_dir(worktree).output().with_context(|| format!("running {cc}"))?;
-    if !out.status.success() {
-        bail!("preprocessing {file} failed: {}", first_lines(&out.stderr));
+    let args = preprocess_args(worktree, file, flags, checkout.map(|c| c.root));
+    let reads = match checkout {
+        Some(c) => sandbox_reads(&args, worktree, c.root, c.files),
+        None => sandbox_reads(&args, worktree, worktree, &CheckoutFiles::default()),
+    };
+    let mut argv = vec![tc.cc.to_string_lossy().into_owned()];
+    argv.extend(args);
+    let done = sandbox::run(tc, worktree, &argv, &reads, timeout)?;
+    if done.timed_out {
+        bail!("preprocessing {file} took longer than {} s", timeout.as_secs());
     }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    if !done.output.status.success() {
+        bail!("preprocessing {file} failed: {}", first_lines(&done.output.stderr));
+    }
+    Ok(String::from_utf8_lossy(&done.output.stdout).into_owned())
 }
 
 /// The first lines of a compiler's error output.

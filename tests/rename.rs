@@ -175,6 +175,7 @@ mod linux {
 
     use shipm::build::preprocess;
     use shipm::rename::{Unit, OLD_SUFFIX};
+    use shipm::tools::Toolchain;
 
     const OLD: &str = r#"#include <stdio.h>
 #include <string.h>
@@ -194,8 +195,10 @@ int other(void) { return errno + (stderr != NULL); }
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("old.c"), OLD).unwrap();
         fs::write(dir.path().join("new.c"), OLD.replace("helper(a) +", "helper(a) * 2 +")).unwrap();
-        let old_pp = preprocess("cc", dir.path(), "old.c", &[], None).unwrap();
-        let new_pp = preprocess("cc", dir.path(), "new.c", &[], None).unwrap();
+        let tc = Toolchain::detect().unwrap();
+        let cap = std::time::Duration::from_secs(120);
+        let old_pp = preprocess(&tc, dir.path(), "old.c", &[], None, cap).unwrap();
+        let new_pp = preprocess(&tc, dir.path(), "new.c", &[], None, cap).unwrap();
 
         let stripped = Unit::parse(old_pp).unwrap().strip_static(&["target", "counter"]);
         let old_unit = Unit::parse(stripped).unwrap();

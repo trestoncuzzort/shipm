@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, Context, Result};
 use sha2::{Digest, Sha256};
 
 use crate::build::{self, BuildInfo, CompileDb};
@@ -28,7 +28,6 @@ use crate::receipt::{FunctionReceipt, FunctionRef, Parameter, Receipt, Tools, LI
 use crate::rename::{Unit, OLD_SUFFIX};
 use crate::replay::{self, ReplayRun, Side};
 use crate::report::outcome_word;
-use crate::sandbox;
 use crate::stubs;
 use crate::tools::{Toolchain, PINNED_CBMC};
 use crate::verdict::{decide, deepen, unwind_schedule, Replay};
@@ -441,18 +440,8 @@ impl Run<'_> {
             self.checkout = Some(self.repo.checkout_files()?);
         }
         let files = self.checkout.as_ref().context("no file list")?;
-        let args = build::preprocess_args(&tree, path, flags, Some(self.repo.root()));
-        let reads = build::sandbox_reads(&args, &tree, self.repo.root(), files);
-        let mut argv = vec![self.tc.cc.to_string_lossy().into_owned()];
-        argv.extend(args.iter().cloned());
-        let done = sandbox::run(&self.tc, &tree, &argv, &reads, PREPROCESS_CAP)?;
-        if done.timed_out {
-            bail!("preprocessing {path} took longer than {} s", PREPROCESS_CAP.as_secs());
-        }
-        if !done.output.status.success() {
-            bail!("preprocessing {path} failed: {}", build::first_lines(&done.output.stderr));
-        }
-        Ok(String::from_utf8_lossy(&done.output.stdout).into_owned())
+        let checkout = build::Checkout { root: self.repo.root(), files };
+        build::preprocess(&self.tc, &tree, path, flags, Some(checkout), PREPROCESS_CAP)
     }
 
     /// `text` without the machine's folders in it, so receipts match across
