@@ -1,0 +1,12 @@
+# libuv PR #4789 "inet: prefer sizeof with parenthesis": rewrites `sizeof tmp` as `sizeof(tmp)` in src/inet.c.
+# In inet_pton6 the only edits are three operands (`memset(..., sizeof tmp)`, `endp = tp + sizeof tmp`, `memcpy(dst, tmp, sizeof tmp)`).
+# `sizeof expr` and `sizeof(expr)` are the same operator applied to the same array `tmp` (constant 16 bytes), so every value,
+# every branch and every call (memset, strchr, memcpy, inet_pton4 in the same file) is identical for all inputs. Only the token stream differs.
+repo = "https://github.com/libuv/libuv"
+pull_request = "https://github.com/libuv/libuv/pull/4789"
+base = "b84a067e0f004e960dc743813ed3e41987149df4"
+head = "fe89c7df3961e72cf7f65d7ba207c987c15d1ab3"
+file = "src/inet.c"
+function = "inet_pton6"
+build = ["cmake -S . -B build -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DLIBUV_BUILD_TESTS=OFF"]
+expect = "same"

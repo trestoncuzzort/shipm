@@ -1,0 +1,12 @@
+# c-ares PR #583 "fix codesmells" (SonarCloud cleanup): ares__log2 loses two redundant `(size_t)` casts, e.g. `tab64[((size_t)(n * 0x07EDD5E59A4E28C2)) >> 58]` becomes `tab64[(n * 0x07EDD5E59A4E28C2) >> 58]`.
+# n is size_t, so n * <integer constant> is already evaluated in size_t (the constant converts to unsigned long / unsigned long long); casting that size_t result to size_t is the identity.
+# Same shift count, same table index, same lookup in the same const tables; the sizeof(size_t) == 4 branch is likewise identical (unsigned int * int is already unsigned int). Only the casts were removed.
+# Pure function of n: no calls, only function-local static const unsigned char tables.
+repo = "https://github.com/c-ares/c-ares"
+pull_request = "https://github.com/c-ares/c-ares/pull/583"
+base = "ceb85775e16cb77b9d0f5aa93a90792aff77d173"
+head = "a26dfd0123067cfc71634cbad8491550cecaf4e3"
+file = "src/lib/ares_math.c"
+function = "ares__log2"
+build = ["cmake -S . -B build -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DCARES_BUILD_TESTS=OFF -DCARES_BUILD_TOOLS=OFF"]
+expect = "same"

@@ -1,0 +1,12 @@
+# zlib-ng PR #2149 "Remove unnecessary casts": commit faa83867 drops the (unsigned long) cast in adler32_combine_ (rebase-merged; the PR's final commit is b9a22d68, this one carries the adler32.c change).
+# `if (sum2 >= ((unsigned long)BASE << 1)) sum2 -= ((unsigned long)BASE << 1);` becomes `(BASE << 1)`; BASE is 65521U, so BASE << 1 = 131042 fits in unsigned int and has the same value either way.
+# sum2 is uint32_t; the comparison and the subtraction (result converted back to uint32_t) give the same result with or without the widening, for every sum2.
+# No other line of the function or the commit changed (one-line diff in adler32.c).
+repo = "https://github.com/zlib-ng/zlib-ng"
+pull_request = "https://github.com/zlib-ng/zlib-ng/pull/2149"
+base = "a7e15da75f8ec00b392a467675617a9112948d00"
+head = "faa8386792331b05f2163c7c1152b8e0f2c5c247"
+file = "adler32.c"
+function = "adler32_combine_"
+build = ["cmake -S . -B build -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DBUILD_TESTING=OFF"]
+expect = "same"

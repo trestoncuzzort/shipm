@@ -1,6 +1,11 @@
-# Evaluation on real merged fixes
+# Evaluation on real merged commits
 
-Each case is a C bug fix that an open-source project reviewed and merged. The fix's parent commit is the old version and the merged commit is the new one. A fix changes what the function does for some input, by definition. So for the function the fix changed, the right answer from `shipm check` is `changed`, with an input that shows the difference.
+Each case is a C commit that an open-source project reviewed and merged. The commit's parent is the old version and the merged commit is the new one. There are two kinds:
+
+- **Fixes.** A fix changes what the function does for some input, by definition. So for the function the fix changed, the right answer from `shipm check` is `changed`, with an input that shows the difference.
+- **Refactors.** A refactor keeps what the function does for every input; each case file says why, edge cases included. The right answer is `same`. Any finding on a refactor (`changed`, `new_crash` or `conditional`) is a false alarm, and the summary counts them. `unknown` is not a false alarm, but it is not a right answer either.
+
+Fixes alone would only measure how many bugs shipm finds: a tool that answered `changed` for everything would find them all. The refactors measure the other half, how often shipm cries wolf.
 
 ## Results
 
@@ -50,4 +55,4 @@ One TOML file per fix, in `cases/`:
 | `file`, `function` | The function the fix changed. `shipm check` compares only that one. |
 | `build` | Shell commands, run in a checkout of `base`, that write the compilation database. |
 | `compile_commands` | Where they write it. Default: `build/compile_commands.json`. |
-| `expect` | `changed`, or `changed_old_crashes` for a fix that removes a crash from the old version. |
+| `expect` | For a fix, `changed`, or `changed_old_crashes` for a fix that removes a crash from the old version. For a refactor, `same`. |

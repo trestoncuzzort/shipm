@@ -1,0 +1,12 @@
+# c-ares PR #583 "fix codesmells" (SonarCloud cleanup): in ares_dns_flags_arevalid, `flags & ~(allflags)` becomes `flags & ~allflags`.
+# The only change in this function is dropping redundant parentheses around the operand of unary ~; operator precedence and the operand are unchanged.
+# flags and allflags are both unsigned short, promoted identically in both versions, so the test, and therefore the ARES_TRUE/ARES_FALSE result, is the same for all 65536 flag values.
+# No calls, no globals.
+repo = "https://github.com/c-ares/c-ares"
+pull_request = "https://github.com/c-ares/c-ares/pull/583"
+base = "ceb85775e16cb77b9d0f5aa93a90792aff77d173"
+head = "a26dfd0123067cfc71634cbad8491550cecaf4e3"
+file = "src/lib/ares_dns_mapping.c"
+function = "ares_dns_flags_arevalid"
+build = ["cmake -S . -B build -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DCARES_BUILD_TESTS=OFF -DCARES_BUILD_TOOLS=OFF"]
+expect = "same"

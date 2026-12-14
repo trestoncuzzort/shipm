@@ -1,0 +1,12 @@
+# zlib-ng PR #2072 "Simplify crc32 pre/post conditioning for consistency": crc32_braid() collapses three statements into one return.
+# Old: crc = (~crc) & 0xffffffff; crc = crc32_braid_internal(crc, buf, len); return crc ^ 0xffffffff;  New: return ~crc32_braid_internal(~crc, buf, len);
+# crc is uint32_t, so `(~crc) & 0xffffffff` is just `~crc` (the mask keeps all 32 bits) and `x ^ 0xffffffff` is `~x` for uint32_t x.
+# The callee is called exactly once with the same arguments (~crc, buf, len) and its body only lost a comment in this PR, so the result is bit-identical for every input.
+repo = "https://github.com/zlib-ng/zlib-ng"
+pull_request = "https://github.com/zlib-ng/zlib-ng/pull/2072"
+base = "2fd992330b9188acd42ce00faba70f440fe26b9d"
+head = "d7fc636840b6d6bf2c9b1e0bbbbb08b645659cfd"
+file = "arch/generic/crc32_braid_c.c"
+function = "crc32_braid"
+build = ["cmake -S . -B build -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DBUILD_TESTING=OFF"]
+expect = "same"

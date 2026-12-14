@@ -24,7 +24,21 @@ fn cases() -> Vec<(String, Case)> {
 fn every_case_names_what_the_runner_needs() {
     let cases = cases();
     let names: Vec<&str> = cases.iter().map(|(n, _)| n.as_str()).collect();
-    assert_eq!(names, ["json-c", "libuv", "msgpack-c"]);
+    assert_eq!(
+        names,
+        [
+            "c-ares-dns-flags-arevalid",
+            "c-ares-log2",
+            "json-c",
+            "libuv",
+            "libuv-inet-pton6",
+            "msgpack-c",
+            "zlib-ng-adler32-combine",
+            "zlib-ng-crc32-braid"
+        ]
+    );
+    let refactors = cases.iter().filter(|(_, c)| c.expect == Expect::Same).count();
+    assert_eq!(refactors, 5, "fixes and refactors are both measured");
     for (name, c) in &cases {
         assert!(c.repo.starts_with("https://github.com/"), "{name}: {}", c.repo);
         assert!(c.pull_request.starts_with(&format!("{}/pull/", c.repo)), "{name}: {}", c.pull_request);
