@@ -8,12 +8,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use shipm::cbmc::{parse_json, InputValue, Property};
-use shipm::cfuncs::functions;
-use shipm::ctypes::Typedefs;
-use shipm::harness::{self, Bounds, Global, RUNTIME_H};
+use shipm::harness::RUNTIME_H;
 use shipm::replay::{self, Side};
 use shipm::sandbox;
-use shipm::stubs;
 use shipm::tools::Toolchain;
 
 fn sh(script: &str) -> Vec<String> {
@@ -72,36 +69,13 @@ fn sandbox_stops_at_the_time_cap() {
     assert!(done.timed_out);
 }
 
-/// The spike's program (spike/diff_harness.c), with the harness and the
-/// stand-in now generated. VARIANT 1 returns more for a == 5; VARIANT 2
-/// writes one element past the buffer for a == 8.
+mod common;
+
+/// The spike's program, built for replay.
 fn spike_program(variant: u32) -> (tempfile::TempDir, PathBuf) {
-    let body = |name: &str, global: &str, cmp: &str, extra: &str| {
-        format!(
-            "int {name}(int a, uint8_t *buf)\n{{\n  int acc = 0;\n  if (a < 0)\n    return ext(a);\n  \
-             for (int i = 0; i < (a & 15); i++)\n    acc += i;\n  if (a > 0 && a {cmp} 8)\n    buf[a] = 1;\n  \
-             {global} += a;\n  return acc + a{extra};\n}}\n"
-        )
-    };
-    let head = "#include <stdint.h>\nint ext(int x);\n";
-    let cmp = if variant == 2 { "<=" } else { "<" };
-    let extra = if variant == 1 { " + (a == 5)" } else { "" };
-    let new_unit = format!("{head}int g;\n{}", body("f", "g", cmp, extra));
-    let old_unit = format!("{head}int g__shipm_old;\n{}", body("f__shipm_old", "g__shipm_old", "<", ""));
-
-    let f = functions(&new_unit).unwrap().remove(0);
-    let globals = [Global { name: "g".into(), decl: "int g;".into(), defined_in_old: true, defined_in_new: true }];
-    let types = Typedefs::default();
-    let harness = harness::generate(&f, &globals, &Bounds::default(), &types).unwrap();
-    let stand_ins = stubs::generate(&["ext".to_string()], &new_unit, &Bounds::default(), &types).unwrap();
-
-    let dir = tempfile::tempdir().unwrap();
-    fs::write(dir.path().join("harness_runtime.h"), RUNTIME_H).unwrap();
-    fs::write(dir.path().join("new.c"), format!("{new_unit}{harness}{stand_ins}")).unwrap();
-    fs::write(dir.path().join("old.c"), old_unit).unwrap();
+    let dir = common::spike_dir(variant);
     let tc = Toolchain::detect().unwrap();
-    let files = [PathBuf::from("new.c"), PathBuf::from("old.c")];
-    let bin = replay::build(&tc, dir.path(), &files, Duration::from_secs(120)).unwrap();
+    let bin = replay::build(&tc, dir.path(), &common::spike_files(), Duration::from_secs(120)).unwrap();
     (dir, bin)
 }
 

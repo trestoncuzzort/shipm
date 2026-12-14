@@ -44,8 +44,9 @@ Each changed function gets one outcome (this is the milestone 1 design):
 | 5. Outside calls | Functions defined outside the unit become shared stand-ins. For its *k*-th call, the old and the new version get the same answer, so a difference can only come from the changed code. The calls themselves are compared in order, with their integer and floating-point arguments. C library functions that CBMC models exactly (memory, strings, allocation) keep CBMC's models. | done |
 | 6. Model checking | CBMC 6.11.0, refused at any other version, with flags fixed by a spike whose outputs are committed as test fixtures. A time cap stops CBMC and everything it started. Each counterexample becomes named input bytes, ready for replay. | done |
 | 7. Replay | Each counterexample is compiled with clang `-fsanitize=address,undefined` and run inside bubblewrap. The sandbox has no network. It holds only the system's program folders, read-only, and one work folder, so home folders and keys are not there to read. CBMC runs in the same sandbox, with its memory capped. | done |
-| 8. Report and receipt | A short Markdown report, and a JSON receipt that is byte-identical across runs on the same commits. | next |
-| 9. Evaluation | Real merged C fixes from open-source projects, each with a known failing input. | next |
+| 8. Verdict | Failed harness checks are replayed with both copies. Failed safety checks are replayed with each copy alone, which tells whether the change adds a crash, fixes one, or leaves one in place. A difference that does not replay is never reported as `changed`. | done |
+| 9. Report and receipt | A short Markdown report, and a JSON receipt that is byte-identical across runs on the same commits. | next |
+| 10. Evaluation | Real merged C fixes from open-source projects, each with a known failing input. | next |
 
 ### A generated harness
 

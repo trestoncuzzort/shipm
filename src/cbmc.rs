@@ -23,14 +23,7 @@ pub enum Status {
     Unknown,
 }
 
-/// The bytes of one harness input in a counterexample, in memory order
-/// (little-endian), named as the harness names it: `shipm_in_<k>`,
-/// `shipm_buf_<k>`, `shipm_init_<global>` or `shipm_rets_<function>`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct InputValue {
-    pub name: String,
-    pub bytes_hex: String,
-}
+pub use crate::model::InputValue;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Property {

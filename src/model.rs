@@ -1,5 +1,44 @@
 //! Data shared by the stages of a check.
 
+use serde::{Deserialize, Serialize};
+
+/// The bytes of one harness input in a counterexample, in memory order
+/// (little-endian), named as the harness names it: `shipm_in_<k>`,
+/// `shipm_buf_<k>`, `shipm_init_<global>` or `shipm_rets_<function>`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputValue {
+    pub name: String,
+    pub bytes_hex: String,
+}
+
+/// What shipm says about one changed function.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum Outcome {
+    /// Both versions agree on every input within the bounds. `bounded`: a
+    /// bound was reached (a loop unwound to its limit, or a stand-in called
+    /// more often than it answers), so paths beyond it were not explored.
+    /// `reason` says why when nothing needed checking.
+    Same { bounded: bool, reason: Option<String> },
+    /// A replayed input where the versions differ. `old_crashes`: the old
+    /// version fails a sanitizer check there and the new one does not (a fix).
+    Changed {
+        checks: Vec<String>,
+        inputs: Vec<InputValue>,
+        old_return_hex: Option<String>,
+        new_return_hex: Option<String>,
+        old_crashes: bool,
+    },
+    /// A difference that replays only with a stand-in's answer for outside
+    /// code: it holds if that code can return what the stand-in returned.
+    Conditional { checks: Vec<String>, inputs: Vec<InputValue> },
+    /// The new version fails a sanitizer check on an input where the old one does not.
+    NewCrash { inputs: Vec<InputValue>, sanitizer: String },
+    /// Both versions fail a sanitizer check on the same input.
+    BothMisbehave { inputs: Vec<InputValue>, sanitizer: String },
+    Unknown { reason: String },
+}
+
 /// A span of lines, 1-based and inclusive at both ends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct LineRange {

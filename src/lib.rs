@@ -14,3 +14,4 @@ pub mod replay;
 pub mod sandbox;
 pub mod stubs;
 pub mod tools;
+pub mod verdict;
