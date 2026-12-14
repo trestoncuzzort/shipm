@@ -42,6 +42,22 @@ pub fn spike_dir(variant: u32) -> tempfile::TempDir {
     dir
 }
 
+/// A folder holding `new.c` (the new unit, the harness for its first
+/// function and stand-ins for `outside`) and `old.c` (the old unit, already
+/// renamed), with no globals compared.
+pub fn unit_dir(new_unit: &str, old_unit: &str, outside: &[&str]) -> tempfile::TempDir {
+    let f = functions(new_unit).unwrap().remove(0);
+    let types = Typedefs::from_unit(new_unit).unwrap();
+    let harness = harness::generate(&f, &[], &Bounds::default(), &types).unwrap();
+    let outside: Vec<String> = outside.iter().map(|s| s.to_string()).collect();
+    let stand_ins = stubs::generate(&outside, new_unit, &Bounds::default(), &types).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("harness_runtime.h"), RUNTIME_H).unwrap();
+    fs::write(dir.path().join("new.c"), format!("{new_unit}{harness}{stand_ins}")).unwrap();
+    fs::write(dir.path().join("old.c"), old_unit).unwrap();
+    dir
+}
+
 pub fn spike_files() -> Vec<PathBuf> {
     vec![PathBuf::from("new.c"), PathBuf::from("old.c")]
 }

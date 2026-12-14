@@ -22,7 +22,7 @@ fn stub_shares_return_array() {
     assert!(out.contains("SHIPM_INPUT_BUF(int, shipm_rets_ext, 8);"), "{out}");
     assert!(out.contains("memcpy(shipm_ret_ext, shipm_rets_ext, sizeof shipm_ret_ext);"), "{out}");
     assert!(out.contains("SHIPM_BOUND(shipm_calls_ext[shipm_side] < 8, \"shipm.bound.calls\");"), "{out}");
-    assert!(out.contains("shipm_stub_used = 1;"), "{out}");
+    assert!(out.contains("SHIPM_STUB_USED();"), "{out}");
     // Only the integer argument is compared; a pointer differs between copies by construction.
     assert!(out.contains("shipm_args_ext_0[shipm_calls_ext[1]] == shipm_a0"), "{out}");
     assert!(!out.contains("shipm_args_ext_1"), "{out}");

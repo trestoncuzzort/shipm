@@ -131,7 +131,7 @@ pub fn generate(
         };
         let _ = writeln!(s, "{} {name}({params})\n{{", proto.return_type);
         let _ = writeln!(s, "  SHIPM_BOUND({calls}[shipm_side] < {n}, \"shipm.bound.calls\");");
-        s.push_str("  shipm_stub_used = 1;\n  if (shipm_side == 0) {\n");
+        s.push_str("  SHIPM_STUB_USED();\n  if (shipm_side == 0) {\n");
         let _ = writeln!(s, "    shipm_order_fn[shipm_order[0]] = {id};");
         let mut same_args = Vec::new();
         for (j, arg) in args.iter().enumerate() {

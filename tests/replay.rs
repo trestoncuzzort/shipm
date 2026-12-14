@@ -138,6 +138,24 @@ fn replay_marks_stub_use() {
 }
 
 #[test]
+fn a_crash_after_a_stand_in_answer_still_marks_stub_use() {
+    let unit = |name: &str, mask: &str| {
+        format!("#include <stdint.h>\nint ext(int x);\nint {name}(int a, uint8_t *buf)\n{{\n  return buf[ext(a) & {mask}];\n}}\n")
+    };
+    let dir = common::unit_dir(&unit("f", "0xffff"), &unit("f__shipm_old", "7"), &["ext"]);
+    let tc = Toolchain::detect().unwrap();
+    let bin = replay::build(&tc, dir.path(), &common::spike_files(), Duration::from_secs(120)).unwrap();
+    let inputs = vec![
+        InputValue { name: "shipm_in_0".into(), bytes_hex: "00000000".into() },
+        InputValue { name: "shipm_buf_1".into(), bytes_hex: "00".repeat(8) },
+        InputValue { name: "shipm_rets_ext".into(), bytes_hex: format!("08000000{}", "00".repeat(28)) },
+    ];
+    let r = run(&bin, &inputs, Side::New);
+    assert!(r.sanitizer_error.is_some(), "index 8 is one past the buffer: {r:?}");
+    assert!(r.stub_used, "the crash came from a stand-in's answer: {r:?}");
+}
+
+#[test]
 fn replay_lists_missing_inputs_as_problems() {
     let (_dir, bin) = spike_program(1);
     let r = run(&bin, &[InputValue { name: "shipm_in_0".into(), bytes_hex: "05000000".into() }], Side::Both);

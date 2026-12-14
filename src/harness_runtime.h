@@ -38,6 +38,9 @@ void shipm_report_value(const char *what, const void *src, unsigned long size);
 void shipm_report_check(const char *id, int ok);
 void shipm_report_assume(const char *what, int ok);
 void shipm_report_bound(const char *id);
+void shipm_report_stub(void);
+/* Printed at the first use, so a run a sanitizer stops still says it used one. */
+#define SHIPM_STUB_USED() do { if (!shipm_stub_used) { shipm_stub_used = 1; shipm_report_stub(); } } while (0)
 #define SHIPM_INPUT(T, name) T name; shipm_read_input(#name, &(name), sizeof(name))
 #define SHIPM_INPUT_BUF(T, name, n) T name[n]; shipm_read_input(#name, (name), sizeof(name))
 #define SHIPM_ASSUME(c) shipm_report_assume(#c, (c))
@@ -47,6 +50,7 @@ void shipm_report_bound(const char *id);
 #define SHIPM_RUN_OLD shipm_run_old
 #define SHIPM_RUN_NEW shipm_run_new
 #else
+#define SHIPM_STUB_USED() (shipm_stub_used = 1)
 #define SHIPM_INPUT(T, name) T name
 #define SHIPM_INPUT_BUF(T, name, n) T name[n]
 #define SHIPM_ASSUME(c) __CPROVER_assume(c)
@@ -162,6 +166,11 @@ void shipm_report_assume(const char *what, int ok)
     shipm_json_string(what);
     printf("}\n");
   }
+}
+
+void shipm_report_stub(void)
+{
+  printf("{\"stub_used\":true}\n");
 }
 
 /* Past a bound the harness's arrays end: stop before using them. */

@@ -217,6 +217,26 @@ fn precedence_changed_over_both_misbehave_over_conditional() {
     assert!(matches!(decide_with(&cbmc, conditional_and_both).0, Outcome::BothMisbehave { .. }));
 }
 
+#[test]
+fn crash_that_needs_a_stand_in_is_conditional() {
+    let cbmc = result(vec![prop("f.pointer_dereference.1", "dereference failure", "f", Status::Failure)]);
+    let (outcome, _) = decide_with(&cbmc, |_, side| {
+        Ok(match side {
+            Side::New => ReplayRun { stub_used: true, ..crashed("AddressSanitizer: heap-buffer-overflow in f (new.c:9)") },
+            _ => clean(&[]),
+        })
+    });
+    let Outcome::Conditional { checks, .. } = &outcome else { panic!("{outcome:?}") };
+    assert_eq!(checks, &vec!["AddressSanitizer: heap-buffer-overflow in f (new.c:9)".to_string()]);
+}
+
+#[test]
+fn crash_in_both_with_a_stand_in_is_conditional() {
+    let cbmc = result(vec![prop("f.overflow.1", "arithmetic overflow", "f", Status::Failure)]);
+    let (outcome, _) = decide_with(&cbmc, |_, _| Ok(ReplayRun { stub_used: true, ..crashed("UBSan: overflow") }));
+    assert!(matches!(outcome, Outcome::Conditional { .. }), "{outcome:?}");
+}
+
 #[cfg(target_os = "linux")]
 mod common;
 

@@ -4,9 +4,10 @@
 //! a finding. A check of the harness (`shipm.return`, `shipm.calls`...) that
 //! fails is replayed with both copies; a safety property (overflow, bounds,
 //! division) that fails is replayed with each copy alone, to tell which copy
-//! the sanitizers stop. When several findings apply, the most serious wins:
-//! a new crash, then a change, then both misbehaving, then a change that
-//! needs a stand-in's answer.
+//! the sanitizers stop. A difference or a crash that needs a stand-in's
+//! answer is `conditional`. When several findings apply, the most serious
+//! wins: a new crash, then a change, then both misbehaving, then a
+//! conditional one.
 
 use anyhow::Result;
 
@@ -62,6 +63,14 @@ pub fn decide(cbmc: &CbmcResult, replay: &dyn Fn(&Property, Side) -> Result<Repl
                 continue;
             }
         };
+        // A crash on a stand-in's answer holds only if the outside code can
+        // give that answer.
+        let needs_stand_in = |run: &ReplayRun| run.stub_used && crash(run).is_some();
+        if needs_stand_in(&old) || needs_stand_in(&new) {
+            let sanitizer = crash(&new).or_else(|| crash(&old)).unwrap_or_default();
+            consider(Outcome::Conditional { checks: vec![sanitizer], inputs: p.inputs.clone() });
+            continue;
+        }
         match (crash(&old), crash(&new)) {
             (None, Some(sanitizer)) => consider(Outcome::NewCrash { inputs: p.inputs.clone(), sanitizer }),
             (Some(_), Some(sanitizer)) => consider(Outcome::BothMisbehave { inputs: p.inputs.clone(), sanitizer }),
