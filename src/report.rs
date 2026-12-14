@@ -72,7 +72,8 @@ pub fn markdown(r: &Receipt) -> String {
         s.push_str("\n<details><summary>Inputs</summary>\n\n");
         for f in with_inputs {
             let _ = writeln!(s, "{} in {}:\n", code(&f.name), code(&f.path));
-            for input in inputs(&f.outcome) {
+            // The order the copies ran in is the harness's, not the function's.
+            for input in inputs(&f.outcome).iter().filter(|i| i.name != "shipm_new_first") {
                 let _ = writeln!(s, "- {} = {}", label(f, &input.name), value_of(f, input));
             }
             s.push('\n');

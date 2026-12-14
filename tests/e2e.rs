@@ -425,3 +425,22 @@ fn every_file_a_range_changes_is_checked() {
         assert!(text.contains("differential harness for f"), "{file}: {text}");
     }
 }
+
+#[test]
+fn asserts_precondition() {
+    // Both versions assert the same precondition: the inputs that fail it
+    // end both in the same abort, and the rest are compared.
+    run_case("asserts_precondition");
+}
+
+#[test]
+fn assert_added() {
+    // An input the old version takes now fails an assert.
+    run_case("assert_added");
+}
+
+#[test]
+fn assert_removed() {
+    // An input that failed the old version's assert now returns.
+    run_case("assert_removed");
+}

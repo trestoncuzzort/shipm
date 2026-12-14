@@ -54,6 +54,9 @@ pub struct ReplayRun {
     pub values: BTreeMap<String, String>,
     /// The harness printed its last line: nothing stopped it.
     pub finished: bool,
+    /// The assertion of an `assert` that failed and ended the run, written
+    /// as `assert(n >= 0)`.
+    pub assert_failed: Option<String>,
     pub timed_out: bool,
     /// What makes this replay doubtful: an input missing or of the wrong
     /// size, an assumption that does not hold, a bound reached, a stop
@@ -101,6 +104,10 @@ pub fn build(tc: &Toolchain, workdir: &Path, files: &[PathBuf], timeout: Duratio
 /// The exit status the sanitizers stop a run with. A sanitizer's report
 /// counts only from a run that ended with it.
 const SANITIZER_EXIT: i32 = 86;
+
+/// The exit status of a run a failed `assert` ended (see
+/// `shipm_report_assert` in the runtime).
+const ASSERT_EXIT: i32 = 87;
 
 /// Numbers each run's own output and sanitizer log files.
 static RUNS: AtomicU64 = AtomicU64::new(0);
@@ -154,6 +161,7 @@ pub fn run(
 
     let mut run = ReplayRun { timed_out: done.timed_out, ..ReplayRun::default() };
     let mut done_line = false;
+    let mut assert_line = None;
     for line in lines.lines() {
         let Ok(Value::Object(m)) = serde_json::from_str::<Value>(line) else { continue };
         let text = |key: &str| m.get(key).and_then(Value::as_str).map(str::to_string);
@@ -180,9 +188,15 @@ pub fn run(
             run.problems.push(format!("bound reached: {id}"));
         } else if let Some(used) = m.get("stub_used").and_then(Value::as_bool) {
             run.stub_used = used;
+        } else if let Some(assertion) = text("assert_failed") {
+            assert_line = Some(format!("assert({assertion})"));
         } else if m.get("done").and_then(Value::as_bool) == Some(true) {
             done_line = true;
         }
+    }
+    // The stand-in for a failed assert exits with 87 after its line.
+    if done.output.status.code() == Some(ASSERT_EXIT) {
+        run.assert_failed = assert_line;
     }
     // The harness's last line, and main's return: code under check that
     // ends the program early (exit(0)) never gets both.
@@ -199,7 +213,7 @@ pub fn run(
     }
     if run.timed_out {
         run.problems.push(format!("time cap of {timeout:?} reached"));
-    } else if !memory_capped && !run.finished && run.sanitizer_error.is_none() {
+    } else if !memory_capped && !run.finished && run.sanitizer_error.is_none() && run.assert_failed.is_none() {
         run.problems.push(format!("stopped before the end ({})", done.output.status));
     }
     Ok(run)

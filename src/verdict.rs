@@ -128,6 +128,9 @@ pub fn deepen(schedule: &[u32], mut run: impl FnMut(u32) -> Result<Outcome>) -> 
 /// not reproduce it. A failed harness check runs both copies; a failed
 /// safety property runs each copy alone, to tell which one crashes.
 fn classify(p: &Property, replay: Replay) -> Result<Option<Outcome>> {
+    if let Some(copy) = p.description.strip_prefix("shipm.assert.") {
+        return classify_assert(p, replay, copy == "new");
+    }
     if is_check(p) {
         let run = replay(p, Side::Both)?;
         if !clean(&run) || !run.failed_checks.contains(&p.description) {
@@ -173,6 +176,37 @@ fn classify(p: &Property, replay: Replay) -> Result<Option<Outcome>> {
     })
 }
 
+/// What one replay's runs show for an assert that only one copy fails (the
+/// new one when `new_fails`), on an input the other returns from: each copy
+/// runs alone, and the assert must end the one run while the other finishes.
+/// The new copy failing it is a new crash, the old one a fix; either is
+/// `conditional` when the failing run used a stand-in's answer.
+fn classify_assert(p: &Property, replay: Replay, new_fails: bool) -> Result<Option<Outcome>> {
+    let old = replay(p, Side::Old)?;
+    let new = replay(p, Side::New)?;
+    let (failing, returning) = if new_fails { (&new, &old) } else { (&old, &new) };
+    let Some(assertion) = failing.assert_failed.clone().filter(|_| failing.problems.is_empty()) else {
+        return Ok(None);
+    };
+    if !clean(returning) {
+        return Ok(None);
+    }
+    if failing.stub_used {
+        return Ok(Some(Outcome::Conditional { checks: vec![assertion], inputs: p.inputs.clone() }));
+    }
+    Ok(Some(if new_fails {
+        Outcome::NewCrash { inputs: p.inputs.clone(), sanitizer: assertion }
+    } else {
+        Outcome::Changed {
+            checks: vec![assertion],
+            inputs: p.inputs.clone(),
+            old_return_hex: None,
+            new_return_hex: new.new_return_hex.clone(),
+            old_crashes: true,
+        }
+    }))
+}
+
 /// A check the harness makes (not a bound).
 fn is_check(p: &Property) -> bool {
     p.description.starts_with("shipm.") && !p.is_bound()
@@ -183,9 +217,10 @@ fn clean(run: &ReplayRun) -> bool {
     run.finished && run.sanitizer_error.is_none() && run.problems.is_empty()
 }
 
-/// The run finished, or a sanitizer stopped it, on exactly the inputs given.
+/// The run finished, or a sanitizer or a failed assert stopped it, on
+/// exactly the inputs given.
 fn settled(run: &ReplayRun) -> bool {
-    clean(run) || crash(run).is_some()
+    clean(run) || crash(run).is_some() || (run.assert_failed.is_some() && run.problems.is_empty())
 }
 
 /// The sanitizer report of a run that a sanitizer stopped, on exactly the

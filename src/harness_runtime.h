@@ -30,9 +30,15 @@ int shipm_calls_equal(void);
 /* Floating point compares bit for bit, except that any NaN equals any NaN. */
 #define SHIPM_EQ_FP(a, b) ((((a) != (a)) && ((b) != (b))) || memcmp(&(a), &(b), sizeof(a)) == 0)
 
+/* 1 while the copy that runs second runs (see shipm_assert_fail). */
+extern int shipm_second;
+
 #ifdef SHIPM_REPLAY
 extern int shipm_run_old;
 extern int shipm_run_new;
+/* A failed assert ends the run: it prints the assertion and exits with 87. */
+void shipm_report_assert(const char *assertion) __attribute__((__noreturn__));
+#define SHIPM_ASSERT_FAILED(assertion) shipm_report_assert(assertion)
 void shipm_read_input(const char *name, void *dst, unsigned long size);
 void shipm_report_value(const char *what, const void *src, unsigned long size);
 void shipm_report_check(const char *id, int ok);
@@ -55,6 +61,15 @@ void shipm_report_stub(void);
   ((unsigned long)(p) - (unsigned long)(base) <= (unsigned long)(size) \
      ? (long)((unsigned long)(p) - (unsigned long)(base)) : -1L)
 #else
+/* A failed assert ends the path, as the abort it stands for ends the
+ * program. When the copy that runs second fails one, the first one
+ * returned on the same input: that is a finding. */
+#define SHIPM_ASSERT_FAILED(assertion) \
+  do { \
+    __CPROVER_assert(!(shipm_second && shipm_side == 1), "shipm.assert.new"); \
+    __CPROVER_assert(!(shipm_second && shipm_side == 0), "shipm.assert.old"); \
+    __CPROVER_assume(0); \
+  } while (0)
 #define SHIPM_STUB_USED() (shipm_stub_used = 1)
 #define SHIPM_INPUT(T, name) T name
 #define SHIPM_INPUT_BUF(T, name, n) T name[n]
@@ -181,6 +196,14 @@ void shipm_report_assume(const char *what, int ok)
 void shipm_report_stub(void)
 {
   fprintf(shipm_out, "{\"stub_used\":true}\n");
+}
+
+void shipm_report_assert(const char *assertion)
+{
+  fprintf(shipm_out, "{\"assert_failed\":");
+  shipm_json_string(assertion);
+  fprintf(shipm_out, "}\n");
+  exit(87);
 }
 
 /* Past a bound the harness's arrays end: stop before using them. */

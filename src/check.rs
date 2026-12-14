@@ -300,7 +300,12 @@ impl Run<'_> {
             .filter(|g| global_kind(&g.decl, &types) == GlobalKind::Tracked)
             .map(|g| g.name.as_str())
             .collect();
-        let harness_text = match harness::generate(&f, &globals, bounds, &types) {
+        let mut used = new_unit.names_used(name);
+        used.extend(old_unit.names_used(name));
+        // A failed assert calls the stand-in that ends a copy's run, in both
+        // units; CBMC would otherwise run on past it.
+        let asserts = used.contains(stubs::ASSERT_FAIL);
+        let harness_text = match harness::generate_with(&f, &globals, bounds, &types, asserts) {
             Ok(text) => text,
             Err(u) => return Ok(Compared::unknown(format!("unsupported type: {}", u.0))),
         };
@@ -315,14 +320,21 @@ impl Run<'_> {
         let old_text = Unit::parse(old_unit.strip_static(&strip))?.rename_old(OLD_SUFFIX, &renamed);
         // A non-static `inline` target has no external definition at -O0.
         let new_text = new_unit.strip_static(&[name]);
+        let (old_text, new_text, assert_text) = if asserts {
+            (
+                format!("{}{old_text}", stubs::ASSERT_RENAME),
+                format!("{}{new_text}", stubs::ASSERT_RENAME),
+                stubs::ASSERT_STAND_IN,
+            )
+        } else {
+            (old_text, new_text, "")
+        };
 
         let files = [PathBuf::from("new.c"), PathBuf::from("old.c")];
         fs::write(dir.join("harness_runtime.h"), RUNTIME_H)?;
         fs::write(dir.join("old.c"), &old_text)?;
         fs::write(dir.join("new.c"), format!("{new_text}{harness_text}"))?;
 
-        let mut used = new_unit.names_used(name);
-        used.extend(old_unit.names_used(name));
         // The first link of both units: where a type that differs between
         // the versions shows.
         let undefined = match cbmc::undefined_functions(&self.tc, dir, &files) {
@@ -335,7 +347,7 @@ impl Run<'_> {
         let outside = stubs::outside_functions(&undefined, &used);
         let library_models = stubs::library_models(&undefined, &used);
         let stand_in_text = match stubs::generate(&outside, &new_text, bounds, &types) {
-            Ok(text) => text,
+            Ok(text) => format!("{text}{assert_text}"),
             Err(u) => return Ok(Compared::unknown(format!("unsupported: {}", u.0))),
         };
         fs::write(dir.join("new.c"), format!("{new_text}{harness_text}{stand_in_text}"))?;
@@ -360,7 +372,7 @@ impl Run<'_> {
             let mut slot = library_bin.borrow_mut();
             let bin = slot.get_or_insert_with(|| {
                 let lib = dir.join("library");
-                let hooks = stubs::generate(&[], &new_text, bounds, &types).map_err(|u| u.0)?;
+                let hooks = stubs::generate(&[], &new_text, bounds, &types).map_err(|u| u.0)? + assert_text;
                 let write = || -> Result<PathBuf> {
                     fs::create_dir_all(&lib)?;
                     fs::write(lib.join("harness_runtime.h"), RUNTIME_H)?;

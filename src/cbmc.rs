@@ -238,6 +238,7 @@ fn is_input_name(lhs: &str) -> bool {
         || numbered("shipm_end_")
         || named("shipm_init_")
         || named("shipm_rets_")
+        || lhs == "shipm_new_first"
 }
 
 /// The bytes of a trace value, little-endian. Values without a bit

@@ -125,6 +125,23 @@ fn param_list(f: &CFunction) -> String {
 /// copies. After both copies run, the return values, the buffers, the
 /// tracked globals and the outside calls are compared.
 pub fn generate(f: &CFunction, globals: &[Global], bounds: &Bounds, types: &Typedefs) -> Result<String, Unsupported> {
+    generate_with(f, globals, bounds, types, false)
+}
+
+/// [`generate`], for a function that reaches `assert` when `asserts` is
+/// set. A failed assert ends a copy's run (`shipm_assert_fail`), so the
+/// harness runs the copies in either order, chosen by the input
+/// `shipm_new_first`: an assert only the copy that runs second fails, on an
+/// input the first returned from, is a finding (a new crash with the old copy
+/// first, a fix with the new one first). Inputs on which both fail an assert
+/// end both runs alike.
+pub fn generate_with(
+    f: &CFunction,
+    globals: &[Global],
+    bounds: &Bounds,
+    types: &Typedefs,
+    asserts: bool,
+) -> Result<String, Unsupported> {
     let n = bounds.buf_len;
     let mut args = Vec::new();
     for (k, p) in f.params.iter().enumerate() {
@@ -193,6 +210,9 @@ pub fn generate(f: &CFunction, globals: &[Global], bounds: &Bounds, types: &Type
         f.name
     );
     s.push_str("#include \"harness_runtime.h\"\nint shipm_side;\nint shipm_stub_used;\n");
+    if asserts {
+        s.push_str("int shipm_second;\n");
+    }
     let _ = writeln!(s, "{} {}{OLD_SUFFIX}({});", f.return_type, f.name, param_list(f));
     for g in &tracked {
         let name = &g.name;
@@ -264,7 +284,19 @@ pub fn generate(f: &CFunction, globals: &[Global], bounds: &Bounds, types: &Type
         let _ = writeln!(s, "  memcpy(&{name}, &shipm_init_{name}, sizeof {name});");
     }
     s.push_str("  shipm_stubs_begin();\n");
+    if asserts {
+        // The new copy first: an assert the old copy then fails is a fix.
+        // Nothing else is compared in this order.
+        s.push_str("  SHIPM_INPUT(unsigned char, shipm_new_first);\n  if (shipm_new_first) {\n");
+        run_side(&mut s, Copy::New, f, &args, out_type.is_some(), &tracked);
+        s.push_str("  shipm_second = 1;\n");
+        run_side(&mut s, Copy::Old, f, &args, out_type.is_some(), &tracked);
+        s.push_str("  return;\n  }\n");
+    }
     run_side(&mut s, Copy::Old, f, &args, out_type.is_some(), &tracked);
+    if asserts {
+        s.push_str("  shipm_second = 1;\n");
+    }
     run_side(&mut s, Copy::New, f, &args, out_type.is_some(), &tracked);
 
     match ret {

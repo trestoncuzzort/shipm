@@ -59,20 +59,35 @@ const LIBRARY_MODELS: &[&str] = &[
     "isxdigit",
     "tolower",
     "toupper",
-    "__assert_fail",
     "abort",
     "exit",
     "_Exit",
     "__errno_location",
 ];
 
+/// What glibc's and musl's `assert` call when the assertion fails. The
+/// check renames it in both units (see [`ASSERT_RENAME`]): CBMC would turn a
+/// call to it into an assertion of its own and run on past it.
+pub const ASSERT_FAIL: &str = "__assert_fail";
+
+/// Put in front of both units of a function that reaches `assert`, so its
+/// failure calls the stand-in below, in the model checker and in the replay.
+pub const ASSERT_RENAME: &str = "#define __assert_fail shipm_assert_fail\n";
+
+/// The stand-in for a failed `assert`: it ends the copy's run, as the abort
+/// it stands for ends the program (see `SHIPM_ASSERT_FAILED`).
+pub const ASSERT_STAND_IN: &str = "\n/* shipm: a failed assert ends the copy's run (generated). */\n\
+     void shipm_assert_fail(const char *shipm_assertion, const char *shipm_file, unsigned int shipm_line,\n\
+     \x20                      const char *shipm_function)\n{\n  (void)shipm_file;\n  (void)shipm_line;\n  \
+     (void)shipm_function;\n  SHIPM_ASSERT_FAILED(shipm_assertion);\n}\n";
+
 /// The undefined functions that need a stand-in: those the compared
 /// functions use, minus CBMC's internals, compiler builtins, the harness's
-/// own hooks and the library functions CBMC models.
+/// own hooks, `assert`'s failure and the library functions CBMC models.
 pub fn outside_functions(undefined: &BTreeSet<String>, used: &BTreeSet<String>) -> Vec<String> {
     undefined
         .iter()
-        .filter(|name| used.contains(*name) && !LIBRARY_MODELS.contains(&name.as_str()))
+        .filter(|name| used.contains(*name) && !LIBRARY_MODELS.contains(&name.as_str()) && *name != ASSERT_FAIL)
         .filter(|name| {
             !["__CPROVER", "__builtin_", "__atomic_", "__sync_", "shipm_"].iter().any(|p| name.starts_with(p))
         })
