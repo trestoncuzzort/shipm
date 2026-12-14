@@ -206,3 +206,28 @@ fn both_misbehave_reads_as_kept_not_as_wrong() {
         "{text}"
     );
 }
+
+#[test]
+fn a_call_that_does_not_return_reads_as_stopping() {
+    // die() is declared not to return: the new version stops there, it does
+    // not fail a check called die().
+    let input = InputValue { name: "shipm_in_0".into(), bytes_hex: "2f000000".into() };
+    let outcome = Outcome::NewCrash { inputs: vec![input.clone()], sanitizer: "die()".into() };
+    let text = markdown(&receipt(vec![function("at", outcome)]));
+    assert!(
+        text.contains("- `at` in `src/a.c`: the new version stops in `die()` for `i = 47`; the old version does not."),
+        "{text}"
+    );
+    let outcome = Outcome::Changed {
+        checks: vec!["die()".into()],
+        inputs: vec![input],
+        old_return_hex: None,
+        new_return_hex: Some("00000000".into()),
+        old_crashes: true,
+    };
+    let text = markdown(&receipt(vec![function("at", outcome)]));
+    assert!(
+        text.contains("a fix. The old version stops in `die()` for `i = 47`; the new version returns `0`."),
+        "{text}"
+    );
+}

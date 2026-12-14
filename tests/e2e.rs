@@ -444,3 +444,17 @@ fn assert_removed() {
     // An input that failed the old version's assert now returns.
     run_case("assert_removed");
 }
+
+#[test]
+fn noreturn_added() {
+    // The new version calls a function that does not return where the old
+    // one returned -1: its run ends there.
+    run_case("noreturn_added");
+}
+
+#[test]
+fn noreturn_shared() {
+    // Both versions call fatal() for a bad index: nothing after it runs, so
+    // the read past the table is never reached.
+    run_case("noreturn_shared");
+}

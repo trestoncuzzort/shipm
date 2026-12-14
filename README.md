@@ -174,7 +174,7 @@ These limits are stated here so that they are never hidden in a result. A functi
 - A structure passed by value holds arbitrary bytes, pointers inside it included, and a counterexample shows it as those bytes.
 - Supported globals are integer and floating-point variables and arrays of them.
 - A stand-in for an outside function writes nothing through its pointer arguments. Only its integer and floating-point arguments are compared.
-- A path that calls `exit` or `abort` ends there and is not compared. A failed `assert` also ends a version's run. If only one version fails it on an input the other returns from, that is a finding: a new crash, or a fix. Inputs on which both versions fail it count as the same.
+- A path that calls `exit` or `abort` ends there and is not compared. A failed `assert` also ends a version's run, and so does a call to an outside function declared not to return (`_Noreturn` or `__attribute__((noreturn))`, such as `die()`). If only one version ends that way on an input the other returns from, that is a finding: a new crash, or a fix. Inputs on which both versions end that way count as the same.
 - Not yet supported: pointers to structures, returned structures, function pointers, `long double`, functions that return a pointer, and concurrency.
 - Every `same` holds within its bounds: loops unwound 17 times, 8 elements per buffer, and 8 calls per outside function.
 

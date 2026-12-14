@@ -148,6 +148,16 @@ fn code(text: &str) -> String {
     format!("{fence}{pad}{text}{pad}{fence}")
 }
 
+/// What a version did that ended its run: "fails `check`", or, for a call
+/// to a function declared not to return (written `die()`), "stops in
+/// `die()`".
+fn fails(checks: &[String]) -> String {
+    match checks {
+        [call] if call.ends_with("()") && !call.contains(' ') => format!("stops in {}", code(call)),
+        _ => format!("fails {}", checks.iter().map(|c| code(c)).collect::<Vec<_>>().join(", ")),
+    }
+}
+
 /// One line about one function.
 fn entry(f: &FunctionReceipt) -> String {
     let who = format!("{} in {}", code(&f.name), code(&f.path));
@@ -161,15 +171,18 @@ fn entry(f: &FunctionReceipt) -> String {
     };
     match &f.outcome {
         Outcome::NewCrash { inputs, sanitizer } => {
-            format!("{who}: the new version fails {}{}; the old version does not.", code(sanitizer), on(inputs))
+            format!(
+                "{who}: the new version {}{}; the old version does not.",
+                fails(std::slice::from_ref(sanitizer)),
+                on(inputs)
+            )
         }
         Outcome::Changed { checks, inputs, old_crashes: true, new_return_hex, .. } => {
             let after = match new_return_hex {
                 Some(hex) => format!("the new version returns {}", ret(f, hex)),
                 None => "the new version does not".to_string(),
             };
-            let fails: Vec<String> = checks.iter().map(|c| code(c)).collect();
-            format!("{who}: a fix. The old version fails {}{}; {after}.", fails.join(", "), on(inputs))
+            format!("{who}: a fix. The old version {}{}; {after}.", fails(checks), on(inputs))
         }
         Outcome::Changed { checks, inputs, old_return_hex, new_return_hex, .. } => {
             let mut line = format!("{who}: {}{}", differ(checks), on(inputs));

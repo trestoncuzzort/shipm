@@ -36,9 +36,12 @@ extern int shipm_second;
 #ifdef SHIPM_REPLAY
 extern int shipm_run_old;
 extern int shipm_run_new;
-/* A failed assert ends the run: it prints the assertion and exits with 87. */
+/* A failed assert ends the run: it prints the assertion and exits with 87.
+ * So does a call to an outside function that does not return. */
 void shipm_report_assert(const char *assertion) __attribute__((__noreturn__));
+void shipm_report_no_return(const char *name) __attribute__((__noreturn__));
 #define SHIPM_ASSERT_FAILED(assertion) shipm_report_assert(assertion)
+#define SHIPM_NO_RETURN(name) shipm_report_no_return(name)
 void shipm_read_input(const char *name, void *dst, unsigned long size);
 void shipm_report_value(const char *what, const void *src, unsigned long size);
 void shipm_report_check(const char *id, int ok);
@@ -70,6 +73,8 @@ void shipm_report_stub(void);
     __CPROVER_assert(!(shipm_second && shipm_side == 0), "shipm.assert.old"); \
     __CPROVER_assume(0); \
   } while (0)
+/* A call to an outside function that does not return ends the run alike. */
+#define SHIPM_NO_RETURN(name) SHIPM_ASSERT_FAILED(name)
 #define SHIPM_STUB_USED() (shipm_stub_used = 1)
 #define SHIPM_INPUT(T, name) T name
 #define SHIPM_INPUT_BUF(T, name, n) T name[n]
@@ -202,6 +207,14 @@ void shipm_report_assert(const char *assertion)
 {
   fprintf(shipm_out, "{\"assert_failed\":");
   shipm_json_string(assertion);
+  fprintf(shipm_out, "}\n");
+  exit(87);
+}
+
+void shipm_report_no_return(const char *name)
+{
+  fprintf(shipm_out, "{\"no_return\":");
+  shipm_json_string(name);
   fprintf(shipm_out, "}\n");
   exit(87);
 }

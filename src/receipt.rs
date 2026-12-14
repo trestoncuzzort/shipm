@@ -27,7 +27,7 @@ pub const LIMITS: &[&str] = &[
     "Code outside both versions is replaced by stand-ins that return the same answer to both copies and write nothing through pointers.",
     "A finding is replayed first against the real C library with no stand-ins, when the code links without them; only what needs a stand-in's answer is conditional.",
     "Calls to outside code are compared in order, with integer and floating-point arguments only; pointer, structure and variadic arguments are not compared, and a difference in order is not told apart from a difference in arguments.",
-    "Paths that end in exit or abort are not compared. A failed assert ends a version's run: an input on which only one version fails an assert is a finding, and inputs on which both do are the same.",
+    "Paths that end in exit or abort are not compared. A failed assert ends a version's run, and so does a call to an outside function declared not to return (noreturn, such as die()): an input on which only one version ends that way is a finding, and inputs on which both do are the same.",
     "There is no fuzzing fallback: a model checker time-out is unknown.",
     "Replay results come from a file the harness writes and from the sanitizers' report on a run they stopped; what the code under check prints is not read as a result, though code written to forge one can.",
 ];

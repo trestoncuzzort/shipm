@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 
 use crate::build::{self, BuildInfo, CompileDb};
 use crate::cbmc::{self, Property};
-use crate::cfuncs::functions;
+use crate::cfuncs::{self, functions};
 use crate::changed::changed_functions;
 use crate::ctypes::{global_kind, GlobalKind, Kind, Typedefs};
 use crate::diffparse::parse_unified_zero;
@@ -275,6 +275,8 @@ impl Run<'_> {
             return Ok(Compared::unknown(why));
         }
         let types = Typedefs::from_unit(&new)?;
+        let mut no_return = cfuncs::no_return_names(&new)?;
+        no_return.extend(cfuncs::no_return_names(&old)?);
         let old_unit = Unit::parse(old)?;
         let new_unit = Unit::parse(new)?;
 
@@ -303,9 +305,15 @@ impl Run<'_> {
         let mut used = new_unit.names_used(name);
         used.extend(old_unit.names_used(name));
         // A failed assert calls the stand-in that ends a copy's run, in both
-        // units; CBMC would otherwise run on past it.
+        // units; CBMC would otherwise run on past it. So does a call to an
+        // outside function declared not to return (`die()`): a stand-in that
+        // returned would run code the real program never reaches.
         let asserts = used.contains(stubs::ASSERT_FAIL);
-        let harness_text = match harness::generate_with(&f, &globals, bounds, &types, asserts) {
+        let defined_functions: BTreeSet<String> =
+            new_unit.defined_functions().into_iter().chain(old_unit.defined_functions()).collect();
+        no_return.retain(|n| used.contains(n) && !defined_functions.contains(n));
+        let ends_runs = asserts || !stubs::outside_functions(&no_return, &used).is_empty();
+        let harness_text = match harness::generate_with(&f, &globals, bounds, &types, ends_runs) {
             Ok(text) => text,
             Err(u) => return Ok(Compared::unknown(format!("unsupported type: {}", u.0))),
         };
@@ -346,7 +354,7 @@ impl Run<'_> {
         };
         let outside = stubs::outside_functions(&undefined, &used);
         let library_models = stubs::library_models(&undefined, &used);
-        let stand_in_text = match stubs::generate(&outside, &new_text, bounds, &types) {
+        let stand_in_text = match stubs::generate_with(&outside, &new_text, bounds, &types, &no_return) {
             Ok(text) => format!("{text}{assert_text}"),
             Err(u) => return Ok(Compared::unknown(format!("unsupported: {}", u.0))),
         };

@@ -112,6 +112,19 @@ struct Arg {
 /// `shipm_stubs_begin` fills the shared answers and `shipm_calls_equal`
 /// says whether both copies made the same calls.
 pub fn generate(outside: &[String], unit_text: &str, bounds: &Bounds, types: &Typedefs) -> Result<String, Unsupported> {
+    generate_with(outside, unit_text, bounds, types, &BTreeSet::new())
+}
+
+/// [`generate`], where the functions in `no_return` are declared never to
+/// return (`die()`, `fatal()`): their stand-ins end the copy's run, as a
+/// failed assert does, rather than answer.
+pub fn generate_with(
+    outside: &[String],
+    unit_text: &str,
+    bounds: &Bounds,
+    types: &Typedefs,
+    no_return: &BTreeSet<String>,
+) -> Result<String, Unsupported> {
     let n = bounds.max_calls;
     let declared = prototypes(unit_text).map_err(|e| Unsupported(format!("reading prototypes: {e}")))?;
     let mut by_name: HashMap<&str, &CFunction> = HashMap::new();
@@ -137,6 +150,23 @@ pub fn generate(outside: &[String], unit_text: &str, bounds: &Bounds, types: &Ty
         let proto = by_name
             .get(name.as_str())
             .ok_or_else(|| Unsupported(format!("outside function {name} has no prototype")))?;
+        if no_return.contains(name) {
+            let params: Vec<String> = proto
+                .params
+                .iter()
+                .enumerate()
+                .map(|(j, p)| {
+                    if p.type_text == "..." {
+                        "...".to_string()
+                    } else {
+                        declare(&p.type_text, &format!("shipm_a{j}"))
+                    }
+                })
+                .collect();
+            let params = if params.is_empty() { "void".to_string() } else { params.join(", ") };
+            let _ = writeln!(s, "{} {name}({params})\n{{\n  SHIPM_NO_RETURN(\"{name}\");\n}}", proto.return_type);
+            continue;
+        }
         let ret = match types.classify(&proto.return_type) {
             Kind::Int { c_type } => Some(c_type),
             Kind::Float { c_type } => Some(c_type),

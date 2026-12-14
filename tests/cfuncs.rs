@@ -1,4 +1,17 @@
-use shipm::cfuncs::{functions, prototypes};
+use shipm::cfuncs::{functions, no_return_names, prototypes};
+
+#[test]
+fn functions_declared_not_to_return() {
+    let src = "void die(const char *why) __attribute__((noreturn));\n\
+               extern void bail(int) __attribute__ ((__noreturn__));\n\
+               _Noreturn void fatal(void);\n\
+               [[noreturn]] void stop(void);\n\
+               static void quit(void) __attribute__((noreturn)) { for (;;) {} }\n\
+               int noreturn_count(int noreturn_flag);\n\
+               int add(int a, int b) { int noreturn = a; return noreturn + b; }\n";
+    let names: Vec<String> = no_return_names(src).unwrap().into_iter().collect();
+    assert_eq!(names, ["bail", "die", "fatal", "quit", "stop"]);
+}
 
 #[test]
 fn prototypes_are_declarations_of_functions() {

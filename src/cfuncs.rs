@@ -1,5 +1,7 @@
 //! Finds C function definitions in source text with tree-sitter.
 
+use std::collections::BTreeSet;
+
 use anyhow::{anyhow, Result};
 use sha2::{Digest, Sha256};
 use tree_sitter::{Node, Parser, Tree};
@@ -34,6 +36,47 @@ pub fn prototypes(src: &str) -> Result<Vec<CFunction>> {
     let mut found = Vec::new();
     collect_prototypes(tree.root_node(), bytes, &mut found);
     Ok(found)
+}
+
+/// The functions a unit declares as never returning: `_Noreturn`,
+/// `__attribute__((noreturn))` (or `__noreturn__`) or `[[noreturn]]` on a
+/// prototype or a definition.
+pub fn no_return_names(src: &str) -> Result<BTreeSet<String>> {
+    let tree = parse(src)?;
+    let mut names = BTreeSet::new();
+    collect_no_return(tree.root_node(), src.as_bytes(), &mut names);
+    Ok(names)
+}
+
+fn collect_no_return(node: Node, src: &[u8], out: &mut BTreeSet<String>) {
+    // Words that say a function does not return, from the declaration
+    // without a function body.
+    let says = |n: Node| {
+        let end = n.child_by_field_name("body").map_or(n.end_byte(), |b| b.start_byte());
+        let head = String::from_utf8_lossy(&src[n.start_byte()..end]).into_owned();
+        head.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .any(|w| matches!(w, "noreturn" | "__noreturn__" | "_Noreturn"))
+    };
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        match child.kind() {
+            "declaration" if says(child) => {
+                let mut c = child.walk();
+                for declarator in child.children_by_field_name("declarator", &mut c) {
+                    if let Some(f) = prototype(child, declarator, src) {
+                        out.insert(f.name);
+                    }
+                }
+            }
+            "function_definition" if says(child) => {
+                if let Some(name) = function_name(child, src) {
+                    out.insert(name);
+                }
+            }
+            k if PREPROC_CONTAINERS.contains(&k) => collect_no_return(child, src, out),
+            _ => {}
+        }
+    }
 }
 
 /// Kinds that hold file-scope items inside preprocessor conditionals.

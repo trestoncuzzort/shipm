@@ -55,7 +55,8 @@ pub struct ReplayRun {
     /// The harness printed its last line: nothing stopped it.
     pub finished: bool,
     /// The assertion of an `assert` that failed and ended the run, written
-    /// as `assert(n >= 0)`.
+    /// as `assert(n >= 0)`, or the outside function declared not to return
+    /// that ended it, written as `die()`.
     pub assert_failed: Option<String>,
     pub timed_out: bool,
     /// What makes this replay doubtful: an input missing or of the wrong
@@ -190,6 +191,8 @@ pub fn run(
             run.stub_used = used;
         } else if let Some(assertion) = text("assert_failed") {
             assert_line = Some(format!("assert({assertion})"));
+        } else if let Some(name) = text("no_return") {
+            assert_line = Some(format!("{name}()"));
         } else if m.get("done").and_then(Value::as_bool) == Some(true) {
             done_line = true;
         }
