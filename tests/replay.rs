@@ -156,6 +156,23 @@ fn a_crash_after_a_stand_in_answer_still_marks_stub_use() {
 }
 
 #[test]
+fn code_the_harness_never_reaches_may_call_undefined_functions() {
+    // A real unit defines more than the changed function, and the rest can
+    // call code from other files: that code is not needed to run the harness.
+    let unit = |name: &str, other: &str| {
+        format!(
+            "void *uv__malloc(unsigned long n);\nint {name}(int a)\n{{\n  return a + 1;\n}}\n\
+             int {other}(void)\n{{\n  return *(int *)uv__malloc(4);\n}}\n"
+        )
+    };
+    let dir = common::unit_dir(&unit("f", "g"), &unit("f__shipm_old", "g__shipm_old"), &[]);
+    let tc = Toolchain::detect().unwrap();
+    let bin = replay::build(&tc, dir.path(), &common::spike_files(), Duration::from_secs(120)).unwrap();
+    let r = run(&bin, &[InputValue { name: "shipm_in_0".into(), bytes_hex: "05000000".into() }], Side::Both);
+    assert!(r.finished && r.problems.is_empty() && r.failed_checks.is_empty(), "{r:?}");
+}
+
+#[test]
 fn replay_lists_missing_inputs_as_problems() {
     let (_dir, bin) = spike_program(1);
     let r = run(&bin, &[InputValue { name: "shipm_in_0".into(), bytes_hex: "05000000".into() }], Side::Both);

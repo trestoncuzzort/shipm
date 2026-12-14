@@ -125,6 +125,19 @@ mod linux {
     }
 
     #[test]
+    fn ctype_tests_stay_calls() {
+        // glibc's isprint macro reads a locale table through the pointer
+        // __ctype_b_loc() returns; a call is what CBMC models and the replay
+        // links from the C library.
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("a.c"), "#include <ctype.h>\nint f(int c) { return isprint(c) + tolower(c); }\n")
+            .unwrap();
+        let out = preprocess("cc", dir.path(), "a.c", &[], None).unwrap();
+        assert!(!out.contains("__ctype_b_loc ()") && !out.contains("__ctype_tolower_loc ()"), "{out}");
+        assert!(out.contains("return isprint(c) + tolower(c);"), "{out}");
+    }
+
+    #[test]
     fn preprocess_reports_compiler_errors() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("a.c"), "#include \"missing.h\"\n").unwrap();

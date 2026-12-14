@@ -4,7 +4,7 @@ use anyhow::{anyhow, Result};
 use shipm::cbmc::{CbmcResult, Property, Status};
 use shipm::model::{InputValue, Outcome};
 use shipm::replay::{ReplayRun, Side};
-use shipm::verdict::decide;
+use shipm::verdict::{decide, deepen, unwind_schedule};
 
 fn prop(id: &str, description: &str, function: &str, status: Status) -> Property {
     let inputs = if status == Status::Failure {
@@ -299,6 +299,83 @@ fn a_library_replay_error_falls_back_to_the_stand_ins() {
         |_, _| Ok(ReplayRun { stub_used: true, ..clean(&["shipm.return"]) }),
     );
     assert!(matches!(outcome, Outcome::Conditional { .. }), "{outcome:?}");
+}
+
+#[test]
+fn schedule_doubles_up_to_the_full_bound() {
+    assert_eq!(unwind_schedule(17), vec![1, 2, 4, 8, 17]);
+    assert_eq!(unwind_schedule(8), vec![1, 2, 4, 8]);
+    assert_eq!(unwind_schedule(1), vec![1]);
+    assert_eq!(unwind_schedule(0), vec![0]);
+}
+
+fn same(bounded: bool) -> Outcome {
+    Outcome::Same { bounded, reason: None }
+}
+
+fn changed_outcome() -> Outcome {
+    Outcome::Changed {
+        checks: vec!["shipm.return".into()],
+        inputs: vec![],
+        old_return_hex: None,
+        new_return_hex: None,
+        old_crashes: false,
+    }
+}
+
+/// `deepen` over [1, 2, 4, 8, 17], answering from `answers` in order;
+/// also gives the bounds it ran.
+fn deepen_with(answers: Vec<Result<Outcome>>) -> (Outcome, Vec<u32>) {
+    let mut answers = answers.into_iter();
+    let mut ran = Vec::new();
+    let outcome = deepen(&unwind_schedule(17), |b| {
+        ran.push(b);
+        answers.next().expect("deepen ran past the answers")
+    });
+    (outcome, ran)
+}
+
+#[test]
+fn a_difference_at_a_small_bound_ends_the_search() {
+    let (outcome, ran) = deepen_with(vec![Ok(same(true)), Ok(changed_outcome())]);
+    assert_eq!(outcome, changed_outcome());
+    assert_eq!(ran, vec![1, 2]);
+}
+
+#[test]
+fn same_with_no_bound_reached_ends_the_search() {
+    let (outcome, ran) = deepen_with(vec![Ok(same(false))]);
+    assert_eq!(outcome, same(false));
+    assert_eq!(ran, vec![1]);
+}
+
+#[test]
+fn same_needs_the_full_bound() {
+    let (outcome, ran) = deepen_with((0..5).map(|_| Ok(same(true))).collect());
+    assert_eq!(outcome, same(true));
+    assert_eq!(ran, vec![1, 2, 4, 8, 17]);
+}
+
+#[test]
+fn a_failure_names_the_largest_bound_that_found_nothing() {
+    let (outcome, ran) = deepen_with(vec![Ok(same(true)), Ok(same(true)), Err(anyhow!("cbmc ran out of memory"))]);
+    assert_eq!(outcome, Outcome::Unknown { reason: "cbmc ran out of memory; no difference up to unwind 2".into() });
+    assert_eq!(ran, vec![1, 2, 4]);
+}
+
+#[test]
+fn the_time_cap_stops_the_search() {
+    let (outcome, ran) = deepen_with(vec![Ok(Outcome::Unknown { reason: "time cap".into() })]);
+    assert_eq!(outcome, Outcome::Unknown { reason: "time cap".into() });
+    assert_eq!(ran, vec![1]);
+}
+
+#[test]
+fn an_unconfirmed_difference_looks_deeper() {
+    let not_reproduced = || Ok(Outcome::Unknown { reason: "not reproduced".into() });
+    let (outcome, ran) = deepen_with(vec![not_reproduced(), Ok(changed_outcome())]);
+    assert_eq!(outcome, changed_outcome());
+    assert_eq!(ran, vec![1, 2]);
 }
 
 #[cfg(target_os = "linux")]

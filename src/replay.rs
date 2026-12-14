@@ -74,6 +74,12 @@ pub fn build(tc: &Toolchain, workdir: &Path, files: &[PathBuf], timeout: Duratio
         "-fsanitize=address,undefined",
         "-fno-sanitize-recover=undefined",
         "-DSHIPM_REPLAY",
+        // Each function in its own section, and the linker drops the ones
+        // the harness never reaches: a real unit defines more functions than
+        // the changed one, and those may call code in other files.
+        "-ffunction-sections",
+        "-fdata-sections",
+        "-Wl,--gc-sections",
     ]
     .iter()
     .map(|s| s.to_string())

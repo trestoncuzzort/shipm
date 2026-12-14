@@ -178,7 +178,11 @@ pub fn first_lines(stderr: &[u8]) -> String {
 /// The compiler arguments (after the compiler itself) that preprocess
 /// `file` with `flags`, to be run with `worktree` as the current folder.
 pub fn preprocess_args(worktree: &Path, file: &str, flags: &[String], fallback_root: Option<&Path>) -> Vec<String> {
-    let mut args: Vec<String> = vec!["-E".into(), "-P".into()];
+    // __NO_CTYPE: glibc's ctype macros (isprint, tolower...) read a locale
+    // table through a pointer that __ctype_b_loc() returns, which no stand-in
+    // can answer; as calls, CBMC models them and the replay links the C
+    // library's own, with the same results.
+    let mut args: Vec<String> = vec!["-E".into(), "-P".into(), "-D__NO_CTYPE".into()];
     let mut late_dirs: Vec<String> = Vec::new();
     let mut iter = flags.iter();
     while let Some(flag) = iter.next() {

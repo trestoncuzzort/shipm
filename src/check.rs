@@ -31,7 +31,7 @@ use crate::report::outcome_word;
 use crate::sandbox;
 use crate::stubs;
 use crate::tools::{Toolchain, PINNED_CBMC};
-use crate::verdict::decide;
+use crate::verdict::{decide, deepen, unwind_schedule, Replay};
 
 const PREPROCESS_CAP: Duration = Duration::from_secs(120);
 const REPLAY_BUILD_CAP: Duration = Duration::from_secs(120);
@@ -297,7 +297,6 @@ impl Run<'_> {
         };
         fs::write(dir.join("new.c"), format!("{new_text}{harness_text}{stand_in_text}"))?;
 
-        let found = cbmc::run(&self.tc, dir, &files, bounds, self.opts.time_cap)?;
         // Each replay is built the first time a finding needs it. The
         // library replay leaves the stand-ins out, so outside calls reach the
         // real C library; it links only when that is all the outside code
@@ -333,11 +332,20 @@ impl Run<'_> {
                 Err(e) => Err(anyhow!("{e}")),
             }
         };
-        let mut outcome = if outside.is_empty() {
-            decide(&found, &[&with_stubs])
-        } else {
-            decide(&found, &[&with_library, &with_stubs])
-        };
+        let replays: Vec<Replay> =
+            if outside.is_empty() { vec![&with_stubs] } else { vec![&with_library, &with_stubs] };
+        // Small unwind bounds first: most differences show within a loop
+        // iteration or two, and a run at the full bound can outgrow the time
+        // or memory cap where a small one finishes in seconds.
+        let start = Instant::now();
+        let mut outcome = deepen(&unwind_schedule(bounds.unwind), |unwind| {
+            let left = self.opts.time_cap.saturating_sub(start.elapsed());
+            if left.is_zero() {
+                return Ok(Outcome::Unknown { reason: "time cap".into() });
+            }
+            let found = cbmc::run(&self.tc, dir, &files, &Bounds { unwind, ..*bounds }, left)?;
+            Ok(decide(&found, &replays))
+        });
         if let Outcome::Unknown { reason } = &mut outcome {
             *reason = self.scrub(reason, dir);
         }

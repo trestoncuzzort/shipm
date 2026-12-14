@@ -75,6 +75,42 @@ pub fn decide(cbmc: &CbmcResult, replays: &[Replay]) -> Outcome {
     Outcome::Same { bounded, reason: None }
 }
 
+/// The unwind bounds to try, smallest first: the powers of two up to half
+/// of `full`, then `full` itself, so each bound at least doubles the last.
+pub fn unwind_schedule(full: u32) -> Vec<u32> {
+    let mut bounds: Vec<u32> =
+        std::iter::successors(Some(1u32), |b| b.checked_mul(2)).take_while(|b| b.saturating_mul(2) <= full).collect();
+    bounds.push(full);
+    bounds
+}
+
+/// Runs `run` (model checking plus replay at one unwind bound) at each
+/// bound of `schedule` until one settles the function. A finding at any
+/// bound is real, since the replay confirmed it, so it ends the search; so
+/// does `same` at a bound no loop reached. Otherwise `same` needs the last
+/// bound. A run that fails or reaches the time cap ends the search as
+/// `unknown`, naming the largest bound that found nothing.
+pub fn deepen(schedule: &[u32], mut run: impl FnMut(u32) -> Result<Outcome>) -> Outcome {
+    let mut nothing_up_to: Option<u32> = None;
+    let note = |reason: String, up_to: Option<u32>| match up_to {
+        Some(b) => Outcome::Unknown { reason: format!("{reason}; no difference up to unwind {b}") },
+        None => Outcome::Unknown { reason },
+    };
+    for (i, &bound) in schedule.iter().enumerate() {
+        let last = i + 1 == schedule.len();
+        match run(bound) {
+            Err(e) => return note(format!("{e:#}"), nothing_up_to),
+            Ok(Outcome::Same { bounded: true, .. }) if !last => nothing_up_to = Some(bound),
+            Ok(Outcome::Unknown { reason }) if reason == "time cap" || last => return note(reason, nothing_up_to),
+            // A difference the replay did not confirm: a deeper run may find
+            // one it does.
+            Ok(Outcome::Unknown { .. }) => {}
+            Ok(outcome) => return outcome,
+        }
+    }
+    Outcome::Unknown { reason: "no unwind bound to run".into() }
+}
+
 /// What one replay's runs show for `p`: a finding, or `None` when they do
 /// not reproduce it. A failed harness check runs both copies; a failed
 /// safety property runs each copy alone, to tell which one crashes.
