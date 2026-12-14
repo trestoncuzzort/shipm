@@ -10,6 +10,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
@@ -17,13 +18,14 @@ use sha2::{Digest, Sha256};
 
 use crate::build::{self, BuildInfo, CompileDb};
 use crate::cbmc::{self, Property};
-use crate::cfuncs::{self, functions};
+use crate::cfuncs::functions;
 use crate::changed::changed_functions;
-use crate::ctypes::{global_kind, GlobalKind, Kind, Typedefs};
+use crate::ctypes::{global_kind, GlobalKind, Kind};
 use crate::diffparse::parse_unified_zero;
 use crate::git::{CheckoutFiles, Repo, TempWorktree};
 use crate::harness::{self, Bounds, Global, RUNTIME_H};
 use crate::model::{CFunction, ChangeStatus, FunctionChange, Outcome};
+use crate::parsed::ParsedUnit;
 use crate::receipt::{FunctionReceipt, FunctionRef, Parameter, Receipt, Tools, LIMITS, SCHEMA};
 use crate::rename::{Unit, OLD_SUFFIX};
 use crate::replay::{self, ReplayRun, Side};
@@ -234,8 +236,9 @@ struct Run<'a> {
     /// What the user's checkout holds, read once, for the generated headers
     /// the preprocessing sandbox may read from it.
     checkout: Option<CheckoutFiles>,
-    /// Preprocessed units by (head revision?, path), or why there is none.
-    units: HashMap<(bool, String), Result<String, String>>,
+    /// Preprocessed units by (head revision?, path), each parsed once, or
+    /// why there is none.
+    units: HashMap<(bool, String), Result<Rc<ParsedUnit>, String>>,
 }
 
 impl Run<'_> {
@@ -244,41 +247,43 @@ impl Run<'_> {
             BuildInfo::Missing => return Compared::unknown("no build information"),
             BuildInfo::Flags(flags) => build::repo_relative(&flags, self.repo.root()),
         };
-        let old = match self.preprocess(false, old_path, &flags) {
-            Ok(text) => text,
+        let old = match self.unit(false, old_path, &flags) {
+            Ok(unit) => unit,
             Err(why) => return Compared::unknown(why),
         };
-        let new = match self.preprocess(true, path, &flags) {
-            Ok(text) => text,
+        let new = match self.unit(true, path, &flags) {
+            Ok(unit) => unit,
             Err(why) => return Compared::unknown(why),
         };
         let work = match tempfile::Builder::new().prefix("shipm-fn-").tempdir() {
             Ok(dir) => dir,
             Err(e) => return Compared::unknown(format!("making a work folder: {e}")),
         };
-        match self.compare_units(name, old, new, work.path()) {
+        match self.compare_units(name, &old, &new, work.path()) {
             Ok(compared) => compared,
             Err(e) => Compared::unknown(self.scrub(&format!("{e:#}"), work.path())),
         }
     }
 
-    /// The pipeline after preprocessing, in the work folder `dir`.
-    fn compare_units(&self, name: &str, old: String, new: String, dir: &Path) -> Result<Compared> {
+    /// The pipeline after preprocessing, in the work folder `dir`. All of it
+    /// counts against the time cap, from here: the links and the replays as
+    /// well as the model checking.
+    fn compare_units(&self, name: &str, old: &ParsedUnit, new: &ParsedUnit, dir: &Path) -> Result<Compared> {
+        let deadline = Instant::now() + self.opts.time_cap;
+        let left = || deadline.saturating_duration_since(Instant::now());
         let bounds = &self.opts.bounds;
-        let Some(f) = functions(&new)?.into_iter().find(|f| f.name == name) else {
+        let Some(f) = new.functions.iter().find(|f| f.name == name) else {
             return Ok(Compared::unknown("not found in the head revision after preprocessing"));
         };
-        let Some(old_f) = functions(&old)?.into_iter().find(|f| f.name == name) else {
+        let Some(old_f) = old.functions.iter().find(|f| f.name == name) else {
             return Ok(Compared::unknown("not found in the base revision after preprocessing"));
         };
-        if let Some(why) = harness::signature_change(&old_f, &f) {
+        if let Some(why) = harness::signature_change(old_f, f) {
             return Ok(Compared::unknown(why));
         }
-        let types = Typedefs::from_unit(&new)?;
-        let mut no_return = cfuncs::no_return_names(&new)?;
-        no_return.extend(cfuncs::no_return_names(&old)?);
-        let old_unit = Unit::parse(old)?;
-        let new_unit = Unit::parse(new)?;
+        let types = &new.types;
+        let mut no_return: BTreeSet<String> = new.no_return.union(&old.no_return).cloned().collect();
+        let (old_unit, new_unit) = (&old.unit, &new.unit);
 
         // Globals present in both units that either copy reaches. Those
         // defined in neither unit and not comparable (stderr) stay shared.
@@ -292,14 +297,14 @@ impl Run<'_> {
         for g in &reached {
             let (Some(_), Some(decl)) = (old_vars.get(g), new_vars.get(g)) else { continue };
             let (defined_in_old, defined_in_new) = (old_defined.contains(g), new_defined.contains(g));
-            if !defined_in_old && !defined_in_new && global_kind(decl, &types) != GlobalKind::Tracked {
+            if !defined_in_old && !defined_in_new && global_kind(decl, types) != GlobalKind::Tracked {
                 continue;
             }
             globals.push(Global { name: g.clone(), decl: decl.clone(), defined_in_old, defined_in_new });
         }
         let tracked: Vec<&str> = globals
             .iter()
-            .filter(|g| global_kind(&g.decl, &types) == GlobalKind::Tracked)
+            .filter(|g| global_kind(&g.decl, types) == GlobalKind::Tracked)
             .map(|g| g.name.as_str())
             .collect();
         let mut used = new_unit.names_used(name);
@@ -313,7 +318,7 @@ impl Run<'_> {
             new_unit.defined_functions().into_iter().chain(old_unit.defined_functions()).collect();
         no_return.retain(|n| used.contains(n) && !defined_functions.contains(n));
         let ends_runs = asserts || !stubs::outside_functions(&no_return, &used).is_empty();
-        let harness_text = match harness::generate_with(&f, &globals, bounds, &types, ends_runs) {
+        let harness_text = match harness::generate_with(f, &globals, bounds, types, ends_runs) {
             Ok(text) => text,
             Err(u) => return Ok(Compared::unknown(format!("unsupported type: {}", u.0))),
         };
@@ -345,8 +350,9 @@ impl Run<'_> {
 
         // The first link of both units: where a type that differs between
         // the versions shows.
-        let undefined = match cbmc::undefined_functions(&self.tc, dir, &files) {
-            Ok(undefined) => undefined,
+        let undefined = match cbmc::undefined_functions(&self.tc, dir, &files, left()) {
+            Ok(Some(undefined)) => undefined,
+            Ok(None) => return Ok(Compared::unknown("time cap")),
             Err(e) => match cbmc::type_conflict(&format!("{e:#}"), name) {
                 Some(why) => return Ok(Compared::unknown(why)),
                 None => return Err(e),
@@ -354,7 +360,7 @@ impl Run<'_> {
         };
         let outside = stubs::outside_functions(&undefined, &used);
         let library_models = stubs::library_models(&undefined, &used);
-        let stand_in_text = match stubs::generate_with(&outside, &new_text, bounds, &types, &no_return) {
+        let stand_in_text = match stubs::generate_with(&outside, &new.prototypes, bounds, types, &no_return) {
             Ok(text) => format!("{text}{assert_text}"),
             Err(u) => return Ok(Compared::unknown(format!("unsupported: {}", u.0))),
         };
@@ -368,10 +374,12 @@ impl Run<'_> {
         let with_stubs = |p: &Property, side: Side| -> Result<ReplayRun> {
             let mut slot = with_stubs_bin.borrow_mut();
             let bin = slot.get_or_insert_with(|| {
-                replay::build(&self.tc, dir, &files, REPLAY_BUILD_CAP).map_err(|e| format!("{e:#}"))
+                replay::build(&self.tc, dir, &files, REPLAY_BUILD_CAP.min(left())).map_err(|e| format!("{e:#}"))
             });
             match bin {
-                Ok(bin) => replay::run(&self.tc, bin, &p.inputs, side, REPLAY_RUN_CAP, REPLAY_MEMORY_CAP_MB),
+                Ok(bin) => {
+                    replay::run(&self.tc, bin, &p.inputs, side, REPLAY_RUN_CAP.min(left()), REPLAY_MEMORY_CAP_MB)
+                }
                 Err(e) => Err(anyhow!("{e}")),
             }
         };
@@ -380,18 +388,21 @@ impl Run<'_> {
             let mut slot = library_bin.borrow_mut();
             let bin = slot.get_or_insert_with(|| {
                 let lib = dir.join("library");
-                let hooks = stubs::generate(&[], &new_text, bounds, &types).map_err(|u| u.0)? + assert_text;
+                let hooks =
+                    stubs::generate_with(&[], &[], bounds, types, &BTreeSet::new()).map_err(|u| u.0)? + assert_text;
                 let write = || -> Result<PathBuf> {
                     fs::create_dir_all(&lib)?;
                     fs::write(lib.join("harness_runtime.h"), RUNTIME_H)?;
                     fs::write(lib.join("old.c"), &old_text)?;
                     fs::write(lib.join("new.c"), format!("{new_text}{harness_text}{hooks}"))?;
-                    replay::build(&self.tc, &lib, &files, REPLAY_BUILD_CAP)
+                    replay::build(&self.tc, &lib, &files, REPLAY_BUILD_CAP.min(left()))
                 };
                 write().map_err(|e| format!("{e:#}"))
             });
             match bin {
-                Ok(bin) => replay::run(&self.tc, bin, &p.inputs, side, REPLAY_RUN_CAP, REPLAY_MEMORY_CAP_MB),
+                Ok(bin) => {
+                    replay::run(&self.tc, bin, &p.inputs, side, REPLAY_RUN_CAP.min(left()), REPLAY_MEMORY_CAP_MB)
+                }
                 Err(e) => Err(anyhow!("{e}")),
             }
         };
@@ -411,14 +422,17 @@ impl Run<'_> {
         // Small unwind bounds first: most differences show within a loop
         // iteration or two, and a run at the full bound can outgrow the time
         // or memory cap where a small one finishes in seconds.
-        let start = Instant::now();
         let mut outcome = deepen(&unwind_schedule(bounds.unwind), |unwind| {
-            let left = self.opts.time_cap.saturating_sub(start.elapsed());
-            if left.is_zero() {
-                return Ok(Outcome::Unknown { reason: "time cap".into() });
+            let time_cap = || Ok(Outcome::Unknown { reason: "time cap".into() });
+            if left().is_zero() {
+                return time_cap();
             }
-            let found = cbmc::run(&self.tc, dir, &files, &Bounds { unwind, ..*bounds }, left)?;
-            Ok(decide(&found, &replays, crash_doubt.as_deref()))
+            let found = cbmc::run(&self.tc, dir, &files, &Bounds { unwind, ..*bounds }, left())?;
+            match decide(&found, &replays, crash_doubt.as_deref()) {
+                // A replay the cap cut short says nothing more than that.
+                Outcome::Unknown { .. } if left().is_zero() => time_cap(),
+                outcome => Ok(outcome),
+            }
         });
         if let Outcome::Unknown { reason } = &mut outcome {
             *reason = self.scrub(reason, dir);
@@ -434,13 +448,15 @@ impl Run<'_> {
     }
 
     /// `path` at the base or head revision, preprocessed inside the sandbox
-    /// in a checkout of that revision. Each unit is preprocessed once.
-    fn preprocess(&mut self, head: bool, path: &str, flags: &[String]) -> Result<String, String> {
+    /// in a checkout of that revision, and parsed. Each unit is preprocessed
+    /// and parsed once, however many of its functions changed.
+    fn unit(&mut self, head: bool, path: &str, flags: &[String]) -> Result<Rc<ParsedUnit>, String> {
         let key = (head, path.to_string());
         if let Some(done) = self.units.get(&key) {
             return done.clone();
         }
-        let result = self.preprocess_uncached(head, path, flags).map_err(|e| {
+        let parsed = |text: String| ParsedUnit::new(text).map(Rc::new);
+        let result = self.preprocess_uncached(head, path, flags).and_then(parsed).map_err(|e| {
             let tree = if head { &self.head_tree } else { &self.base_tree };
             let text = format!("{e:#}");
             match tree {

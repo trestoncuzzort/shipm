@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use anyhow::Result;
-use tree_sitter::Node;
+use tree_sitter::{Node, Tree};
 
 use crate::cfuncs::{function_name, parse};
 
@@ -63,6 +63,11 @@ pub struct Unit {
 impl Unit {
     pub fn parse(text: String) -> Result<Unit> {
         let tree = parse(&text)?;
+        Ok(Unit::from_tree(text, &tree))
+    }
+
+    /// [`Unit::parse`], read from `tree`, the parse of `text`.
+    pub fn from_tree(text: String, tree: &Tree) -> Unit {
         let root = tree.root_node();
         let src = text.as_bytes();
 
@@ -92,7 +97,7 @@ impl Unit {
         let mut variables = index.externs;
         variables.extend(index.definitions);
 
-        Ok(Unit { text, idents, functions: index.functions, variables, defined, linkage: index.linkage })
+        Unit { text, idents, functions: index.functions, variables, defined, linkage: index.linkage }
     }
 
     /// File-scope variables this unit defines. The old copy renames these

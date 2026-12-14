@@ -20,32 +20,42 @@ pub fn parse(src: &str) -> Result<Tree> {
 /// preprocessor conditionals (`#ifdef ... #endif`) at file scope, in source
 /// order. Prototypes are not definitions and are left out.
 pub fn functions(src: &str) -> Result<Vec<CFunction>> {
-    let tree = parse(src)?;
-    let bytes = src.as_bytes();
+    Ok(functions_in(&parse(src)?, src))
+}
+
+/// [`functions`], read from `tree`, the parse of `src`.
+pub fn functions_in(tree: &Tree, src: &str) -> Vec<CFunction> {
     let mut found = Vec::new();
-    collect(tree.root_node(), bytes, &mut found);
-    Ok(found)
+    collect(tree.root_node(), src.as_bytes(), &mut found);
+    found
 }
 
 /// Every function declared at file scope without a body (a prototype), in
 /// source order; pointers to functions are variables and are left out.
 /// Lines and hashes are those of the whole declaration.
 pub fn prototypes(src: &str) -> Result<Vec<CFunction>> {
-    let tree = parse(src)?;
-    let bytes = src.as_bytes();
+    Ok(prototypes_in(&parse(src)?, src))
+}
+
+/// [`prototypes`], read from `tree`, the parse of `src`.
+pub fn prototypes_in(tree: &Tree, src: &str) -> Vec<CFunction> {
     let mut found = Vec::new();
-    collect_prototypes(tree.root_node(), bytes, &mut found);
-    Ok(found)
+    collect_prototypes(tree.root_node(), src.as_bytes(), &mut found);
+    found
 }
 
 /// The functions a unit declares as never returning: `_Noreturn`,
 /// `__attribute__((noreturn))` (or `__noreturn__`) or `[[noreturn]]` on a
 /// prototype or a definition.
 pub fn no_return_names(src: &str) -> Result<BTreeSet<String>> {
-    let tree = parse(src)?;
+    Ok(no_return_names_in(&parse(src)?, src))
+}
+
+/// [`no_return_names`], read from `tree`, the parse of `src`.
+pub fn no_return_names_in(tree: &Tree, src: &str) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
     collect_no_return(tree.root_node(), src.as_bytes(), &mut names);
-    Ok(names)
+    names
 }
 
 fn collect_no_return(node: Node, src: &[u8], out: &mut BTreeSet<String>) {

@@ -138,7 +138,7 @@ mod linux {
         fs::write(dir.join("old.c"), &old_unit).unwrap();
         let files = vec![PathBuf::from("new.c"), PathBuf::from("old.c")];
 
-        let undefined = cbmc::undefined_functions(&tc, dir, &files).unwrap();
+        let undefined = cbmc::undefined_functions(&tc, dir, &files, Duration::from_secs(300)).unwrap().unwrap();
         let mut used = Unit::parse(new_unit.clone()).unwrap().names_used("f");
         used.extend(Unit::parse(old_unit).unwrap().names_used("f__shipm_old"));
         let outside = outside_functions(&undefined, &used);
@@ -146,6 +146,16 @@ mod linux {
         let stubs = generate(&outside, &new_unit, &Bounds::default(), &Typedefs::default()).unwrap();
         fs::write(dir.join("new.c"), format!("{new_unit}{harness}{stubs}")).unwrap();
         files
+    }
+
+    #[test]
+    fn the_first_link_stops_at_its_time_limit() {
+        // The link that lists the outside functions counts against the
+        // function's time cap: past it, it stops and says so.
+        let dir = tempfile::tempdir().unwrap();
+        let files = lay_out(dir.path(), "return ext(a);", "return ext(a);");
+        let tc = Toolchain::detect().unwrap();
+        assert_eq!(cbmc::undefined_functions(&tc, dir.path(), &files, Duration::from_millis(1)).unwrap(), None);
     }
 
     fn statuses(new_body: &str, old_body: &str) -> Vec<(String, Status)> {

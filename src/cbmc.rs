@@ -6,7 +6,7 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::Value;
@@ -95,19 +95,38 @@ const TOOL_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Functions without a body once `files` are linked: code outside both
 /// units, CBMC's own internals and the C library functions CBMC models.
-pub fn undefined_functions(tc: &Toolchain, workdir: &Path, files: &[PathBuf]) -> Result<BTreeSet<String>> {
-    goto_cc(tc, workdir, files, "undefined.goto")?;
+/// `None` when linking and listing took longer than `timeout`.
+pub fn undefined_functions(
+    tc: &Toolchain,
+    workdir: &Path,
+    files: &[PathBuf],
+    timeout: Duration,
+) -> Result<Option<BTreeSet<String>>> {
+    let deadline = Instant::now() + timeout;
+    if !goto_cc(tc, workdir, files, "undefined.goto", timeout)? {
+        return Ok(None);
+    }
     let argv = [path(&tc.goto_instrument), "--list-undefined-functions".into(), "undefined.goto".into()];
-    let done = sandbox::run(tc, workdir, &argv, &[], TOOL_TIMEOUT)?;
-    if done.timed_out || !done.output.status.success() {
+    let done = sandbox::run(tc, workdir, &argv, &[], left(deadline))?;
+    if done.timed_out {
+        return Ok(None);
+    }
+    if !done.output.status.success() {
         bail!("goto-instrument failed: {}", tail(&done.output.stderr));
     }
-    Ok(String::from_utf8_lossy(&done.output.stdout)
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with("Reading GOTO program"))
-        .map(str::to_string)
-        .collect())
+    Ok(Some(
+        String::from_utf8_lossy(&done.output.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with("Reading GOTO program"))
+            .map(str::to_string)
+            .collect(),
+    ))
+}
+
+/// The time from now to `deadline`, and never more than the tools' own cap.
+fn left(deadline: Instant) -> Duration {
+    deadline.saturating_duration_since(Instant::now()).min(TOOL_TIMEOUT)
 }
 
 /// What a goto-cc error says about the two versions, when it is a type
@@ -125,8 +144,8 @@ pub fn type_conflict(error: &str, target: &str) -> Option<String> {
 }
 
 /// Compiles `files` (paths relative to `workdir`) with goto-cc and runs
-/// CBMC on them in the sandbox, with its memory capped and stopped at
-/// `timeout`.
+/// CBMC on them in the sandbox, with its memory capped; both together stop
+/// at `timeout`.
 pub fn run(
     tc: &Toolchain,
     workdir: &Path,
@@ -134,11 +153,14 @@ pub fn run(
     bounds: &Bounds,
     timeout: Duration,
 ) -> Result<CbmcResult> {
-    goto_cc(tc, workdir, files, "harness.goto")?;
+    let deadline = Instant::now() + timeout;
+    if !goto_cc(tc, workdir, files, "harness.goto", timeout)? {
+        return Ok(CbmcResult { properties: Vec::new(), timed_out: true });
+    }
     let mut argv = vec![path(&tc.prlimit), format!("--as={MEMORY_CAP_BYTES}"), "--".into(), path(&tc.cbmc)];
     argv.push("harness.goto".into());
     argv.extend(flags(bounds));
-    let done = sandbox::run(tc, workdir, &argv, &[], timeout)?;
+    let done = sandbox::run(tc, workdir, &argv, &[], deadline.saturating_duration_since(Instant::now()))?;
     if done.timed_out {
         return Ok(CbmcResult { properties: Vec::new(), timed_out: true });
     }
@@ -148,15 +170,20 @@ pub fn run(
     Ok(CbmcResult { properties, timed_out: false })
 }
 
-fn goto_cc(tc: &Toolchain, workdir: &Path, files: &[PathBuf], out_name: &str) -> Result<()> {
+/// Compiles `files` into `out_name`; `false` when that took longer than
+/// `timeout` (or the tools' own cap, whichever is shorter).
+fn goto_cc(tc: &Toolchain, workdir: &Path, files: &[PathBuf], out_name: &str, timeout: Duration) -> Result<bool> {
     let mut argv = vec![path(&tc.goto_cc)];
     argv.extend(files.iter().map(|f| path(f)));
     argv.extend(["-o".to_string(), out_name.to_string()]);
-    let done = sandbox::run(tc, workdir, &argv, &[], TOOL_TIMEOUT)?;
-    if done.timed_out || !done.output.status.success() {
+    let done = sandbox::run(tc, workdir, &argv, &[], timeout.min(TOOL_TIMEOUT))?;
+    if done.timed_out {
+        return Ok(false);
+    }
+    if !done.output.status.success() {
         bail!("goto-cc failed: {}", tail(&done.output.stderr));
     }
-    Ok(())
+    Ok(true)
 }
 
 fn path(p: &Path) -> String {

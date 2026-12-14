@@ -40,7 +40,7 @@ struct EvalArgs {
     /// Where results.json, summary.md and each case's receipt and report go.
     #[arg(long, default_value = "eval-out")]
     out: PathBuf,
-    /// Seconds the model checker may spend on one case.
+    /// Seconds each function's comparison may take after preprocessing.
     #[arg(long, default_value_t = 600)]
     time_cap: u64,
     /// Seconds for each case's check.
@@ -73,7 +73,8 @@ struct CheckArgs {
     /// Answers per outside function per version.
     #[arg(long, default_value_t = Bounds::default().max_calls)]
     max_calls: u32,
-    /// Seconds the model checker may spend on one function.
+    /// Seconds one function's comparison may take after preprocessing:
+    /// linking, model checking and replays together.
     #[arg(long, default_value_t = 120)]
     time_cap: u64,
     /// Seconds for the whole run; functions not started by then are unknown.

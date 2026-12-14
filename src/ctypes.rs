@@ -9,7 +9,7 @@
 use std::collections::{HashMap, HashSet};
 
 use anyhow::Result;
-use tree_sitter::Node;
+use tree_sitter::{Node, Tree};
 
 use crate::cfuncs::parse;
 
@@ -126,12 +126,16 @@ impl Typedefs {
     /// Reads every file-scope `typedef` of a unit, and every structure and
     /// union it defines.
     pub fn from_unit(src: &str) -> Result<Typedefs> {
-        let tree = parse(src)?;
+        Ok(Typedefs::from_tree(&parse(src)?, src))
+    }
+
+    /// [`Typedefs::from_unit`], read from `tree`, the parse of `src`.
+    pub fn from_tree(tree: &Tree, src: &str) -> Typedefs {
         let mut map = HashMap::new();
         collect_typedefs(tree.root_node(), src.as_bytes(), &mut map);
         let mut holds = HashMap::new();
         collect_holds(tree.root_node(), src.as_bytes(), &mut holds);
-        Ok(Typedefs { map, holds })
+        Typedefs { map, holds }
     }
 
     /// Whether a value of type `c_type` (a structure or union, as the

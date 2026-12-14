@@ -1,0 +1,43 @@
+//! A preprocessed unit, parsed once.
+//!
+//! A preprocessed unit is often tens of thousands of lines of system
+//! headers. The check reads several things from it (its functions, its
+//! prototypes, its typedefs, the functions it declares not to return, and
+//! the index renaming works from); each of these used to parse the unit
+//! again, for every changed function in it. A `ParsedUnit` is read from one
+//! parse, and the check keeps one per unit for the whole run.
+
+use std::collections::BTreeSet;
+
+use anyhow::Result;
+
+use crate::cfuncs::{functions_in, no_return_names_in, parse, prototypes_in};
+use crate::ctypes::Typedefs;
+use crate::model::CFunction;
+use crate::rename::Unit;
+
+#[derive(Debug)]
+pub struct ParsedUnit {
+    /// Every function definition at file scope, in source order.
+    pub functions: Vec<CFunction>,
+    /// Every function declared without a body, in source order.
+    pub prototypes: Vec<CFunction>,
+    pub types: Typedefs,
+    /// The functions the unit declares as never returning.
+    pub no_return: BTreeSet<String>,
+    /// The unit's text and the index renaming and reachability work from.
+    pub unit: Unit,
+}
+
+impl ParsedUnit {
+    pub fn new(text: String) -> Result<ParsedUnit> {
+        let tree = parse(&text)?;
+        Ok(ParsedUnit {
+            functions: functions_in(&tree, &text),
+            prototypes: prototypes_in(&tree, &text),
+            types: Typedefs::from_tree(&tree, &text),
+            no_return: no_return_names_in(&tree, &text),
+            unit: Unit::from_tree(text, &tree),
+        })
+    }
+}
