@@ -1,88 +1,14 @@
-//! Sandbox and sanitizer replay. Linux only: bubblewrap and the sanitizers
-//! need it.
+//! The sanitizer replay. Linux only: bubblewrap and the sanitizers need it.
 #![cfg(target_os = "linux")]
 
 use std::fs;
-use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use shipm::cbmc::{parse_json, InputValue, Property};
 use shipm::harness::RUNTIME_H;
 use shipm::replay::{self, Side};
-use shipm::sandbox;
 use shipm::tools::Toolchain;
-
-fn sh(script: &str) -> Vec<String> {
-    vec!["/bin/sh".into(), "-c".into(), script.into()]
-}
-
-#[test]
-fn sandbox_has_no_network() {
-    let tc = Toolchain::detect().unwrap();
-    let dir = tempfile::tempdir().unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    listener.set_nonblocking(true).unwrap();
-    let argv = vec!["/bin/bash".into(), "-c".into(), format!("echo hi > /dev/tcp/127.0.0.1/{port}")];
-    let done = sandbox::run(&tc, dir.path(), &argv, &[], Duration::from_secs(20)).unwrap();
-    assert!(!done.output.status.success(), "the sandbox reached the host's loopback");
-    assert!(listener.accept().is_err(), "a connection arrived from inside the sandbox");
-}
-
-#[test]
-fn sandbox_cannot_write_outside_workdir() {
-    let tc = Toolchain::detect().unwrap();
-    let dir = tempfile::tempdir().unwrap();
-    let done = sandbox::run(&tc, dir.path(), &sh("echo x > inside.txt"), &[], Duration::from_secs(20)).unwrap();
-    assert!(done.output.status.success(), "{}", String::from_utf8_lossy(&done.output.stderr));
-    assert_eq!(fs::read_to_string(dir.path().join("inside.txt")).unwrap(), "x\n");
-
-    let probe = "/usr/shipm-sandbox-probe";
-    let done = sandbox::run(&tc, dir.path(), &sh(&format!("echo x > {probe}")), &[], Duration::from_secs(20)).unwrap();
-    assert!(!done.output.status.success());
-    assert!(!Path::new(probe).exists());
-}
-
-#[test]
-fn sandbox_cannot_read_outside_its_folders() {
-    let tc = Toolchain::detect().unwrap();
-    let dir = tempfile::tempdir().unwrap();
-    // A folder the host can read that is neither the work folder nor a system one.
-    let outside = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
-    let secret = outside.path().join("secret.txt");
-    fs::write(&secret, "token").unwrap();
-    let argv = sh(&format!("cat {}", secret.display()));
-    let done = sandbox::run(&tc, dir.path(), &argv, &[], Duration::from_secs(20)).unwrap();
-    assert!(!done.output.status.success());
-    assert!(done.output.stdout.is_empty());
-    // A folder handed over read-only is visible.
-    let done = sandbox::run(&tc, dir.path(), &argv, &[outside.path().to_path_buf()], Duration::from_secs(20)).unwrap();
-    assert_eq!(done.output.stdout, b"token");
-}
-
-#[test]
-fn sandbox_stops_at_the_time_cap() {
-    let tc = Toolchain::detect().unwrap();
-    let dir = tempfile::tempdir().unwrap();
-    let done = sandbox::run(&tc, dir.path(), &sh("sleep 30"), &[], Duration::from_millis(300)).unwrap();
-    assert!(done.timed_out);
-}
-
-#[test]
-fn sandbox_stops_a_tool_at_its_memory_cap() {
-    // Preprocessing, goto-cc and goto-instrument run under a memory cap, as
-    // CBMC does: a tool that asks for more than the cap is refused it, and
-    // the machine keeps its memory.
-    let tc = Toolchain::detect().unwrap();
-    let dir = tempfile::tempdir().unwrap();
-    let hold =
-        vec!["/bin/bash".into(), "-c".into(), "x=$(head -c 100000000 /dev/zero | tr '\\0' a); echo ${#x}".into()];
-    let done = sandbox::run_capped(&tc, dir.path(), &hold, &[], Duration::from_secs(60), 32 << 20).unwrap();
-    assert!(!done.output.status.success(), "{}", String::from_utf8_lossy(&done.output.stdout));
-    let done = sandbox::run_capped(&tc, dir.path(), &hold, &[], Duration::from_secs(60), 4 << 30).unwrap();
-    assert_eq!(String::from_utf8_lossy(&done.output.stdout).trim(), "100000000");
-}
 
 mod common;
 

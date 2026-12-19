@@ -14,7 +14,7 @@ use anyhow::{anyhow, bail, Result};
 use serde_json::Value;
 
 use crate::cbmc::InputValue;
-use crate::sandbox;
+use crate::sandbox::{self, Folder, Job};
 use crate::tools::Toolchain;
 
 /// The replay driver: `main` from the runtime header, a unit of its own.
@@ -92,7 +92,7 @@ pub fn build(tc: &Toolchain, workdir: &Path, files: &[PathBuf], timeout: Duratio
     argv.insert(0, tc.cc.to_string_lossy().into_owned());
     argv.extend(files.iter().map(|f| f.to_string_lossy().into_owned()));
     argv.extend(["replay_main.c", "-o", "replay"].map(String::from));
-    let done = sandbox::run(tc, workdir, &argv, &[], timeout)?;
+    let done = sandbox::run(tc, &Job { argv: &argv, folder: Folder::Writable(workdir), timeout, ..Job::default() })?;
     if done.timed_out {
         bail!("building the replay took longer than {timeout:?}");
     }
@@ -147,7 +147,10 @@ pub fn run(
         ),
         ("UBSAN_OPTIONS".to_string(), format!("print_stacktrace=1:halt_on_error=1:exitcode={SANITIZER_EXIT}")),
     ];
-    let done = sandbox::run_with_env(tc, workdir, &argv, &[], &env, timeout)?;
+    let done = sandbox::run(
+        tc,
+        &Job { argv: &argv, folder: Folder::Writable(workdir), env: &env, timeout, ..Job::default() },
+    )?;
     let lines = fs::read_to_string(&out_file).unwrap_or_default();
     let _ = fs::remove_file(&out_file);
     let mut report = String::new();

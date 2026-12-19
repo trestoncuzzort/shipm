@@ -173,7 +173,26 @@ mod linux {
         let tc = Toolchain::detect().unwrap();
         let files = CheckoutFiles::default();
         let checkout = checkout.map(|root| Checkout { root, files: &files });
-        preprocess(&tc, worktree, file, flags, checkout, Duration::from_secs(120))
+        Ok(preprocess(&tc, worktree, file, flags, checkout, Duration::from_secs(120))?.text)
+    }
+
+    #[test]
+    fn preprocess_names_where_each_line_came_from() {
+        let tc = Toolchain::detect().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("h.h"), "int from_header;\n").unwrap();
+        fs::create_dir(dir.path().join("src")).unwrap();
+        let code = "#include <stddef.h>\n#include \"../h.h\"\nvoid *f(void)\n{\n  return NULL;\n}\n";
+        fs::write(dir.path().join("src/a.c"), code).unwrap();
+        let pp = preprocess(&tc, dir.path(), "src/a.c", &[], None, Duration::from_secs(120)).unwrap();
+        let source = |part: &str| {
+            let line = pp.text.lines().position(|l| l.contains(part)).unwrap() as u32 + 1;
+            pp.origins.at(line).map(|(file, line)| format!("{file}:{line}")).unwrap()
+        };
+        assert_eq!(source("*f(void)"), "src/a.c:3");
+        assert_eq!(source("((void *)0)"), "src/a.c:5");
+        assert!(source("from_header").ends_with("h.h:1"), "{}", source("from_header"));
+        assert!(!pp.text.contains("\n# "), "{}", pp.text);
     }
 
     #[test]
@@ -245,7 +264,8 @@ mod linux {
         fs::write(worktree.path().join("a.c"), "#include \"config.h\"\nint g = GENERATED;\n").unwrap();
         let flags = vec!["-Ibuild".to_string()];
         let out = pp(worktree.path(), "a.c", &flags, Some(checkout.path())).unwrap();
-        assert!(out.contains("int g = 7;"), "{out}");
+        // A macro from a system folder is expanded on a line of its own.
+        assert_eq!(out.split_whitespace().collect::<Vec<_>>().join(" "), "int g = 7 ;");
     }
 
     #[test]

@@ -86,14 +86,19 @@ fn cbmc_version(cbmc: &Path) -> Result<String> {
 pub struct Finished {
     pub output: Output,
     pub timed_out: bool,
+    /// It printed more than was kept: the middle of its standard output or
+    /// of its standard error is missing.
+    pub truncated: bool,
 }
 
 /// Runs `cmd` with no input, collecting its output, and kills it once
 /// `timeout` has passed. Output is drained while it runs, so a command
-/// that prints more than a pipe holds cannot stall. On Unix the command
-/// gets a process group of its own and the whole group is killed, so a
-/// child it started cannot keep the output open past the cap.
-pub fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> Result<Finished> {
+/// that prints more than a pipe holds cannot stall; of each stream at most
+/// `output_cap` bytes are kept, the first and the last, so one that prints
+/// without end cannot fill the memory. On Unix the command gets a process
+/// group of its own and the whole group is killed, so a child it started
+/// cannot keep the output open past the cap.
+pub fn run_with_timeout(cmd: &mut Command, timeout: Duration, output_cap: usize) -> Result<Finished> {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -105,15 +110,7 @@ pub fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> Result<Finished
         .stderr(Stdio::piped())
         .spawn()
         .with_context(|| format!("starting {:?}", cmd.get_program()))?;
-    let drain = |stream: Option<Box<dyn Read + Send>>| {
-        thread::spawn(move || {
-            let mut bytes = Vec::new();
-            if let Some(mut s) = stream {
-                let _ = s.read_to_end(&mut bytes);
-            }
-            bytes
-        })
-    };
+    let drain = |stream: Option<Box<dyn Read + Send>>| thread::spawn(move || both_ends(stream, output_cap));
     let stdout = drain(child.stdout.take().map(|s| Box::new(s) as Box<dyn Read + Send>));
     let stderr = drain(child.stderr.take().map(|s| Box::new(s) as Box<dyn Read + Send>));
 
@@ -139,7 +136,39 @@ pub fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> Result<Finished
         }
         thread::sleep(Duration::from_millis(5));
     };
-    let stdout = stdout.join().map_err(|_| anyhow!("reading the command's output failed"))?;
-    let stderr = stderr.join().map_err(|_| anyhow!("reading the command's errors failed"))?;
-    Ok(Finished { output: Output { status, stdout, stderr }, timed_out })
+    let (stdout, cut_out) = stdout.join().map_err(|_| anyhow!("reading the command's output failed"))?;
+    let (stderr, cut_err) = stderr.join().map_err(|_| anyhow!("reading the command's errors failed"))?;
+    Ok(Finished { output: Output { status, stdout, stderr }, timed_out, truncated: cut_out || cut_err })
+}
+
+/// Everything `stream` gives, or its first and last `cap / 2` bytes when
+/// that is more than `cap`; and whether anything was left out.
+fn both_ends(stream: Option<Box<dyn Read + Send>>, cap: usize) -> (Vec<u8>, bool) {
+    let half = cap / 2;
+    let (mut head, mut tail, mut cut) = (Vec::new(), Vec::new(), false);
+    let Some(mut stream) = stream else { return (head, cut) };
+    let mut chunk = vec![0u8; 64 << 10];
+    loop {
+        let n = match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        };
+        let (first, rest) = chunk[..n].split_at(n.min(half - head.len()));
+        head.extend_from_slice(first);
+        tail.extend_from_slice(rest);
+        // Dropped in lumps of at least half the cap, so each byte moves once
+        // or twice, however much comes.
+        if tail.len() > 2 * half.max(1) {
+            tail.drain(..tail.len() - half);
+            cut = true;
+        }
+    }
+    if tail.len() > half {
+        tail.drain(..tail.len() - half);
+        cut = true;
+    }
+    head.append(&mut tail);
+    (head, cut)
 }

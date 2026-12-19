@@ -14,6 +14,7 @@ use anyhow::Result;
 use crate::cfuncs::{functions_in, no_return_names_in, parse, prototypes_in};
 use crate::ctypes::Typedefs;
 use crate::model::CFunction;
+use crate::origin::Origins;
 use crate::rename::Unit;
 
 #[derive(Debug)]
@@ -27,10 +28,12 @@ pub struct ParsedUnit {
     pub no_return: BTreeSet<String>,
     /// The unit's text and the index renaming and reachability work from.
     pub unit: Unit,
+    /// Where each line of the text came from.
+    pub origins: Origins,
 }
 
 impl ParsedUnit {
-    pub fn new(text: String) -> Result<ParsedUnit> {
+    pub fn new(text: String, origins: Origins) -> Result<ParsedUnit> {
         let tree = parse(&text)?;
         Ok(ParsedUnit {
             functions: functions_in(&tree, &text),
@@ -38,6 +41,7 @@ impl ParsedUnit {
             types: Typedefs::from_tree(&tree, &text),
             no_return: no_return_names_in(&tree, &text),
             unit: Unit::from_tree(text, &tree),
+            origins,
         })
     }
 }

@@ -1,9 +1,9 @@
 //! Where untrusted code runs: bubblewrap, with no network and a fresh view
 //! of the file system that holds only the system's program folders (read
-//! only), folders and files the caller hands over read only, and the work folder,
-//! the one place it can write. Home folders, keys and the rest of the
-//! machine are not there at all, so code from a pull request can neither
-//! send anything out nor read anything worth sending.
+//! only) and the files and folders a job names. Home folders, keys, the
+//! caller's environment and the rest of the machine are not there at all, so
+//! code from a pull request can neither send anything out nor read anything
+//! worth sending.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -14,13 +14,63 @@ use anyhow::{bail, Context, Result};
 
 use crate::tools::{run_with_timeout, Finished, Toolchain};
 
+/// One command to run in the sandbox.
+#[derive(Debug, Clone)]
+pub struct Job<'a> {
+    pub argv: &'a [String],
+    pub folder: Folder<'a>,
+    /// Files and folders outside the system's own that the command may read,
+    /// at the same paths as outside.
+    pub read_only: &'a [PathBuf],
+    /// Set on top of the sandbox's own environment ([`ENV`]).
+    pub env: &'a [(String, String)],
+    pub timeout: Duration,
+    /// The most address space the command may take (RLIMIT_AS). Not for
+    /// sanitizer builds: their shadow memory needs more address space than
+    /// they use.
+    pub memory_bytes: Option<u64>,
+    /// The size no file the command writes may pass (RLIMIT_FSIZE).
+    pub file_bytes: Option<u64>,
+    /// How many processes may run at once (RLIMIT_NPROC). The kernel does
+    /// not hold root to it.
+    pub processes: Option<u64>,
+    /// How much of each of standard output and standard error is kept.
+    pub output_bytes: usize,
+}
+
+/// The folder a command starts in, and whether it may write there.
+#[derive(Debug, Clone, Copy)]
+pub enum Folder<'a> {
+    /// The sandbox's own `/tmp`: empty, and gone when the command ends, so
+    /// nothing it writes is left.
+    Own,
+    ReadOnly(&'a Path),
+    /// Also the one place on this machine the command can write to.
+    Writable(&'a Path),
+}
+
+impl Default for Job<'_> {
+    fn default() -> Self {
+        Job {
+            argv: &[],
+            folder: Folder::Own,
+            read_only: &[],
+            env: &[],
+            timeout: Duration::from_secs(60),
+            memory_bytes: None,
+            file_bytes: None,
+            processes: None,
+            output_bytes: 16 << 20,
+        }
+    }
+}
+
 /// Runs `true` in the sandbox, as every check will run its tools. Where
 /// bubblewrap cannot make the namespaces it needs, every run fails at once,
 /// and a check would end as "unknown" for each function; this says so
 /// before anything runs.
 pub fn smoke_test(tc: &Toolchain) -> Result<()> {
-    let work = tempfile::tempdir().context("making a folder for the sandbox test")?;
-    let done = run(tc, work.path(), &["true".to_string()], &[], Duration::from_secs(60))?;
+    let done = run(tc, &Job { argv: &["true".to_string()], ..Job::default() })?;
     if done.output.status.success() {
         return Ok(());
     }
@@ -58,17 +108,8 @@ const SYSTEM_DIRS: &[&str] = &["/bin", "/sbin", "/lib", "/lib32", "/lib64", "/li
 /// `update-alternatives`, and the dynamic linker's cache.
 const ETC_FILES: &[&str] = &["/etc/alternatives", "/etc/ld.so.cache", "/etc/ld.so.conf", "/etc/ld.so.conf.d"];
 
-/// Runs `argv` inside the sandbox with `workdir` as its current and only
-/// writable folder, and stops it at `timeout`.
-pub fn run(
-    tc: &Toolchain,
-    workdir: &Path,
-    argv: &[String],
-    read_only: &[PathBuf],
-    timeout: Duration,
-) -> Result<Finished> {
-    run_with_env(tc, workdir, argv, read_only, &[], timeout)
-}
+/// The most `/tmp` holds, where a compiler keeps its temporary files.
+const TMP_BYTES: u64 = 1 << 30;
 
 /// The memory cap for the tools that read code from a pull request:
 /// preprocessing, goto-cc, goto-instrument and CBMC. Past it they fail, and
@@ -76,39 +117,19 @@ pub fn run(
 /// of memory.
 pub const TOOL_MEMORY_CAP_BYTES: u64 = 4 << 30;
 
-/// [`run`], with the address space of `argv` capped at `memory_bytes`
-/// (prlimit, RLIMIT_AS). Not for sanitizer builds: their shadow memory
-/// needs more address space than they use (the replay caps its memory with
-/// the sanitizer's own option instead).
-pub fn run_capped(
-    tc: &Toolchain,
-    workdir: &Path,
-    argv: &[String],
-    read_only: &[PathBuf],
-    timeout: Duration,
-    memory_bytes: u64,
-) -> Result<Finished> {
-    let mut capped = vec![tc.prlimit.to_string_lossy().into_owned(), format!("--as={memory_bytes}"), "--".into()];
-    capped.extend_from_slice(argv);
-    run(tc, workdir, &capped, read_only, timeout)
-}
-
-/// [`run`], with `env` set inside the sandbox in place of the defaults of
-/// the same names.
-pub fn run_with_env(
-    tc: &Toolchain,
-    workdir: &Path,
-    argv: &[String],
-    read_only: &[PathBuf],
-    env: &[(String, String)],
-    timeout: Duration,
-) -> Result<Finished> {
+/// Runs `job` inside the sandbox and stops it at its time cap.
+pub fn run(tc: &Toolchain, job: &Job) -> Result<Finished> {
     let mut cmd = Command::new(&tc.bwrap);
-    cmd.args(["--unshare-all", "--die-with-parent", "--new-session", "--cap-drop", "ALL", "--clearenv"]);
-    for (key, value) in ENV.iter().filter(|(key, _)| !env.iter().any(|(k, _)| k == key)) {
+    // bubblewrap stays in the sandbox as its first process, and
+    // --clearenv clears only what it hands on: its own environment can be
+    // read there, so it gets none.
+    cmd.env_clear();
+    cmd.args(["--unshare-all", "--unshare-user", "--disable-userns", "--die-with-parent", "--new-session"]);
+    cmd.args(["--cap-drop", "ALL", "--clearenv"]);
+    for (key, value) in ENV.iter().filter(|(key, _)| !job.env.iter().any(|(k, _)| k == key)) {
         cmd.args(["--setenv", key, value]);
     }
-    for (key, value) in env {
+    for (key, value) in job.env {
         cmd.arg("--setenv").arg(key).arg(value);
     }
     cmd.args(["--ro-bind", "/usr", "/usr"]);
@@ -131,13 +152,29 @@ pub fn run_with_env(
     for dir in tools.iter().filter_map(|t| t.parent()).filter(|d| !d.starts_with("/usr")) {
         cmd.arg("--ro-bind").arg(dir).arg(dir);
     }
-    cmd.args(["--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"]);
-    for dir in read_only {
-        cmd.arg("--ro-bind").arg(dir).arg(dir);
+    // /dev is a file system in memory with no size limit: writable, it
+    // would let a command fill the machine's memory.
+    cmd.args(["--dev", "/dev", "--remount-ro", "/dev", "--proc", "/proc"]);
+    cmd.arg("--size").arg(TMP_BYTES.to_string()).args(["--tmpfs", "/tmp"]);
+    for path in job.read_only {
+        cmd.arg("--ro-bind").arg(path).arg(path);
     }
-    // After the /tmp tmpfs, so a work folder under /tmp stays visible.
-    cmd.arg("--bind").arg(workdir).arg(workdir);
-    cmd.arg("--chdir").arg(workdir);
-    cmd.arg("--").args(argv);
-    run_with_timeout(&mut cmd, timeout)
+    // After the /tmp tmpfs, so a folder under /tmp stays visible.
+    match job.folder {
+        Folder::Own => cmd.args(["--chdir", "/tmp"]),
+        Folder::ReadOnly(dir) => cmd.arg("--ro-bind").arg(dir).arg(dir).arg("--chdir").arg(dir),
+        Folder::Writable(dir) => cmd.arg("--bind").arg(dir).arg(dir).arg("--chdir").arg(dir),
+    };
+    // The folders made on the way to a path above sit on the sandbox's own
+    // root, which is in memory too.
+    cmd.args(["--remount-ro", "/", "--"]);
+    cmd.arg(&tc.prlimit).arg("--core=0");
+    for (limit, value) in [("as", job.memory_bytes), ("fsize", job.file_bytes), ("nproc", job.processes)] {
+        if let Some(value) = value {
+            cmd.arg(format!("--{limit}={value}"));
+        }
+    }
+    cmd.arg("--").args(job.argv);
+    run_with_timeout(&mut cmd, job.timeout, job.output_bytes)
+        .with_context(|| format!("running {} in the sandbox", job.argv.first().map_or("nothing", String::as_str)))
 }

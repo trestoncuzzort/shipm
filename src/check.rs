@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, Context, Result};
 use sha2::{Digest, Sha256};
 
-use crate::build::{self, BuildInfo, CompileDb};
+use crate::build::{self, BuildInfo, CompileDb, Preprocessed};
 use crate::cbmc::{self, Property};
 use crate::cfuncs::functions;
 use crate::changed::changed_functions;
@@ -455,7 +455,7 @@ impl Run<'_> {
         if let Some(done) = self.units.get(&key) {
             return done.clone();
         }
-        let parsed = |text: String| ParsedUnit::new(text).map(Rc::new);
+        let parsed = |pp: Preprocessed| ParsedUnit::new(pp.text, pp.origins).map(Rc::new);
         let result = self.preprocess_uncached(head, path, flags).and_then(parsed).map_err(|e| {
             let tree = if head { &self.head_tree } else { &self.base_tree };
             let text = format!("{e:#}");
@@ -468,7 +468,7 @@ impl Run<'_> {
         result
     }
 
-    fn preprocess_uncached(&mut self, head: bool, path: &str, flags: &[String]) -> Result<String> {
+    fn preprocess_uncached(&mut self, head: bool, path: &str, flags: &[String]) -> Result<Preprocessed> {
         let rev = if head { self.head.clone() } else { self.base.clone() };
         let slot = if head { &mut self.head_tree } else { &mut self.base_tree };
         if slot.is_none() {

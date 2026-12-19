@@ -1,5 +1,6 @@
 use shipm::cfuncs::{functions, no_return_names, prototypes};
 use shipm::ctypes::{Kind, Typedefs};
+use shipm::origin::Origins;
 use shipm::parsed::ParsedUnit;
 use shipm::rename::Unit;
 
@@ -15,7 +16,7 @@ const UNIT: &str = "typedef unsigned int u32;\n\
 fn one_parse_reads_what_each_reader_reads() {
     // A unit is parsed once and read for everything the check needs; each
     // part must match what the reader that parses on its own gives.
-    let parsed = ParsedUnit::new(UNIT.to_string()).unwrap();
+    let parsed = ParsedUnit::new(UNIT.to_string(), Origins::default()).unwrap();
     assert_eq!(parsed.functions, functions(UNIT).unwrap());
     assert_eq!(parsed.prototypes, prototypes(UNIT).unwrap());
     assert_eq!(parsed.no_return, no_return_names(UNIT).unwrap());

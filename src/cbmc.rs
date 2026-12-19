@@ -13,8 +13,8 @@ use serde_json::Value;
 
 use crate::harness::Bounds;
 use crate::rename::OLD_SUFFIX;
-use crate::sandbox;
-use crate::tools::Toolchain;
+use crate::sandbox::{self, Folder, Job};
+use crate::tools::{Finished, Toolchain};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Status {
@@ -108,7 +108,7 @@ pub fn undefined_functions(
         return Ok(None);
     }
     let argv = [path(&tc.goto_instrument), "--list-undefined-functions".into(), "undefined.goto".into()];
-    let done = sandbox::run_capped(tc, workdir, &argv, &[], left(deadline), MEMORY_CAP_BYTES)?;
+    let done = run_tool(tc, workdir, &argv, left(deadline))?;
     if done.timed_out {
         return Ok(None);
     }
@@ -160,14 +160,7 @@ pub fn run(
     }
     let mut argv = vec![path(&tc.cbmc), "harness.goto".into()];
     argv.extend(flags(bounds));
-    let done = sandbox::run_capped(
-        tc,
-        workdir,
-        &argv,
-        &[],
-        deadline.saturating_duration_since(Instant::now()),
-        MEMORY_CAP_BYTES,
-    )?;
+    let done = run_tool(tc, workdir, &argv, deadline.saturating_duration_since(Instant::now()))?;
     if done.timed_out {
         return Ok(CbmcResult { properties: Vec::new(), timed_out: true });
     }
@@ -183,7 +176,7 @@ fn goto_cc(tc: &Toolchain, workdir: &Path, files: &[PathBuf], out_name: &str, ti
     let mut argv = vec![path(&tc.goto_cc)];
     argv.extend(files.iter().map(|f| path(f)));
     argv.extend(["-o".to_string(), out_name.to_string()]);
-    let done = sandbox::run_capped(tc, workdir, &argv, &[], timeout.min(TOOL_TIMEOUT), MEMORY_CAP_BYTES)?;
+    let done = run_tool(tc, workdir, &argv, timeout.min(TOOL_TIMEOUT))?;
     if done.timed_out {
         return Ok(false);
     }
@@ -191,6 +184,29 @@ fn goto_cc(tc: &Toolchain, workdir: &Path, files: &[PathBuf], out_name: &str, ti
         bail!("goto-cc failed: {}", tail(&done.output.stderr));
     }
     Ok(true)
+}
+
+/// How much a tool may print. A counterexample's trace takes megabytes.
+const OUTPUT_CAP: usize = 256 << 20;
+
+/// Runs one of CBMC's tools in the sandbox on files in `workdir`, with its
+/// memory capped.
+fn run_tool(tc: &Toolchain, workdir: &Path, argv: &[String], timeout: Duration) -> Result<Finished> {
+    let done = sandbox::run(
+        tc,
+        &Job {
+            argv,
+            folder: Folder::Writable(workdir),
+            timeout,
+            memory_bytes: Some(MEMORY_CAP_BYTES),
+            output_bytes: OUTPUT_CAP,
+            ..Job::default()
+        },
+    )?;
+    if done.truncated && !done.timed_out {
+        bail!("{} printed more than {} MB", argv[0], OUTPUT_CAP >> 20);
+    }
+    Ok(done)
 }
 
 fn path(p: &Path) -> String {

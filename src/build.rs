@@ -15,7 +15,8 @@ use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 
 use crate::git::CheckoutFiles;
-use crate::sandbox;
+use crate::origin::{read_markers, Origins};
+use crate::sandbox::{self, Folder, Job};
 use crate::tools::Toolchain;
 
 /// How a file is compiled, as far as a check needs to know.
@@ -192,10 +193,21 @@ pub struct Checkout<'a> {
     pub files: &'a CheckoutFiles,
 }
 
-/// Runs the preprocessor (`<cc> -E -P`) on `file` inside the sandbox, under
-/// the tools' memory cap, with
-/// the worktree as the working directory, so repository-relative paths in
-/// `flags` resolve inside it. The sandbox holds the worktree, the folders
+/// A unit after preprocessing: its code, and where each line of it came
+/// from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Preprocessed {
+    pub text: String,
+    pub origins: Origins,
+}
+
+/// How much a preprocessed unit may print. The largest real ones are a few
+/// megabytes; a macro that expands to itself many times over is not.
+const PREPROCESSED_CAP: usize = 64 << 20;
+
+/// Runs the preprocessor (`<cc> -E`) on `file` inside the sandbox, under the
+/// tools' memory cap, with the worktree (read only) as the working
+/// directory, so repository-relative paths in `flags` resolve inside it. The sandbox holds the worktree, the folders
 /// the flags name outside the repository, and from `checkout` only the
 /// headers the build generated: every relative header directory is also
 /// searched there, after all others, and a relative forced include missing
@@ -208,7 +220,7 @@ pub fn preprocess(
     flags: &[String],
     checkout: Option<Checkout>,
     timeout: Duration,
-) -> Result<String> {
+) -> Result<Preprocessed> {
     let args = preprocess_args(worktree, file, flags, checkout.map(|c| c.root));
     let reads = match checkout {
         Some(c) => sandbox_reads(&args, worktree, c.root, c.files),
@@ -216,14 +228,29 @@ pub fn preprocess(
     };
     let mut argv = vec![tc.cc.to_string_lossy().into_owned()];
     argv.extend(args);
-    let done = sandbox::run_capped(tc, worktree, &argv, &reads, timeout, sandbox::TOOL_MEMORY_CAP_BYTES)?;
+    let done = sandbox::run(
+        tc,
+        &Job {
+            argv: &argv,
+            folder: Folder::ReadOnly(worktree),
+            read_only: &reads,
+            timeout,
+            memory_bytes: Some(sandbox::TOOL_MEMORY_CAP_BYTES),
+            output_bytes: PREPROCESSED_CAP,
+            ..Job::default()
+        },
+    )?;
     if done.timed_out {
         bail!("preprocessing {file} took longer than {} s", timeout.as_secs());
     }
     if !done.output.status.success() {
         bail!("preprocessing {file} failed: {}", first_lines(&done.output.stderr));
     }
-    Ok(String::from_utf8_lossy(&done.output.stdout).into_owned())
+    if done.truncated {
+        bail!("preprocessing {file} gave more than {} MB", PREPROCESSED_CAP >> 20);
+    }
+    let (text, origins) = read_markers(&String::from_utf8_lossy(&done.output.stdout));
+    Ok(Preprocessed { text, origins })
 }
 
 /// The first lines of a compiler's error output.
@@ -239,7 +266,7 @@ pub fn preprocess_args(worktree: &Path, file: &str, flags: &[String], fallback_r
     // table through a pointer that __ctype_b_loc() returns, which no stand-in
     // can answer; as calls, CBMC models them and the replay links the C
     // library's own, with the same results.
-    let mut args: Vec<String> = vec!["-E".into(), "-P".into(), "-D__NO_CTYPE".into()];
+    let mut args: Vec<String> = vec!["-E".into(), "-D__NO_CTYPE".into()];
     // The same position and time in both versions: a pull request that moves
     // a logging call (`log(__FILE__, __LINE__)`), or a check that reaches the
     // second version a second later, changes no behaviour. `-w` keeps the

@@ -19,6 +19,8 @@ mod linux {
 
     use shipm::tools::{run_with_timeout, Toolchain, PINNED_CBMC};
 
+    const CAP: usize = 16 << 20;
+
     #[test]
     fn wrong_cbmc_version_is_named() {
         let dir = tempfile::tempdir().unwrap();
@@ -41,7 +43,7 @@ mod linux {
     #[test]
     fn run_with_timeout_stops_a_slow_command() {
         let start = Instant::now();
-        let done = run_with_timeout(Command::new("sleep").arg("10"), Duration::from_millis(200)).unwrap();
+        let done = run_with_timeout(Command::new("sleep").arg("10"), Duration::from_millis(200), CAP).unwrap();
         assert!(done.timed_out);
         assert!(start.elapsed() < Duration::from_secs(5));
     }
@@ -49,8 +51,9 @@ mod linux {
     #[test]
     fn run_with_timeout_stops_children_too() {
         let start = Instant::now();
-        let done = run_with_timeout(Command::new("sh").args(["-c", "sleep 10; echo late"]), Duration::from_millis(200))
-            .unwrap();
+        let done =
+            run_with_timeout(Command::new("sh").args(["-c", "sleep 10; echo late"]), Duration::from_millis(200), CAP)
+                .unwrap();
         assert!(done.timed_out);
         assert!(start.elapsed() < Duration::from_secs(5), "a child kept the output pipe open");
         assert!(done.output.stdout.is_empty());
@@ -61,11 +64,26 @@ mod linux {
         let done = run_with_timeout(
             Command::new("sh").args(["-c", "head -c 3000000 /dev/zero; echo err >&2"]),
             Duration::from_secs(30),
+            CAP,
         )
         .unwrap();
-        assert!(!done.timed_out);
+        assert!(!done.timed_out && !done.truncated);
         assert!(done.output.status.success());
         assert_eq!(done.output.stdout.len(), 3_000_000, "a full pipe must not stall the child");
         assert_eq!(done.output.stderr, b"err\n");
+    }
+
+    /// A command that prints without end must not fill the memory. What it
+    /// says first and last is what a message needs.
+    #[test]
+    fn output_past_the_cap_keeps_both_ends_and_says_so() {
+        let cap = 1 << 20;
+        let script = "echo first; head -c 50000000 /dev/zero; echo last; head -c 9000000 /dev/zero >&2; echo end >&2";
+        let done = run_with_timeout(Command::new("sh").args(["-c", script]), Duration::from_secs(60), cap).unwrap();
+        assert!(done.truncated);
+        assert!(done.output.stdout.starts_with(b"first\n"));
+        assert!(done.output.stdout.ends_with(b"last\n"));
+        assert!(done.output.stderr.ends_with(b"end\n"));
+        assert!(done.output.stdout.len() <= cap && done.output.stderr.len() <= cap);
     }
 }

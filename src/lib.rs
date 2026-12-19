@@ -11,6 +11,7 @@ pub mod eval;
 pub mod git;
 pub mod harness;
 pub mod model;
+pub mod origin;
 pub mod parsed;
 pub mod receipt;
 pub mod rename;
