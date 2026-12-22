@@ -1,0 +1,11 @@
+# libuv "win: fix style nits [NFC]". The message says "[NFC]" in its subject.
+# Internal functions get a uv__ prefix. uv_listen on Unix now calls uv__tcp_listen and uv__pipe_listen where it called uv_tcp_listen and uv_pipe_listen.
+# The callees are renamed, not rewritten, so every input gets the same result. Comparing this function alone depends on treating the old and the new name as one function.
+repo = "https://github.com/libuv/libuv"
+pull_request = "https://github.com/libuv/libuv/pull/3474"
+base = "d41a9a07e4806e9c07485a6d807ceec2df57e867"
+head = "d54c92e3e68f0b8152617d8e97f704dd1e586bd6"
+file = "src/unix/stream.c"
+function = "uv_listen"
+build = ["cmake -S . -B build -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DBUILD_TESTING=OFF"]
+expect = "same"

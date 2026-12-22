@@ -1,0 +1,11 @@
+# zstd "[huf] Fix null pointer addition". The message says: "This is no change in behavior, because the function was already exiting 0 in this case, just slightly later."
+# HUF_DecompressFastArgs_init returns 0 at once when dstSize is 0, before it looks at the source, and asserts dst != NULL after that.
+# We believe the function does change for some inputs. With dstSize == 0 the old code could still return ERROR(corruption_detected), for srcSize < 10 or a jump table whose lengths exceed srcSize; the new code returns 0 there. Whether a caller can reach the function with such input was not checked. The case stays: the set takes the message's claim.
+repo = "https://github.com/facebook/zstd"
+commit = "https://github.com/facebook/zstd/commit/dd4de1dd7a78ccff933025cf1de08a75d310802b"
+base = "5ab78c0418dd2b77e76e8350a563b9771a424b27"
+head = "dd4de1dd7a78ccff933025cf1de08a75d310802b"
+file = "lib/decompress/huf_decompress.c"
+function = "HUF_DecompressFastArgs_init"
+build = ["cmake -S build/cmake -B build -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DZSTD_BUILD_TESTS=OFF"]
+expect = "same"

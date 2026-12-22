@@ -1,0 +1,13 @@
+# libgit2 "patch_parse: copy header path prefix by length". The message says: "No change in behavior."
+# check_prefix copies the path prefix with git__substrdup(path_start, len) instead of git__strndup(path_start, len).
+# strndup stops at a NUL byte and substrdup copies exactly len bytes. len ends at or before the first NUL (the scan stops there), so the two copies are the same.
+# Not tried with these build commands where the set was built: that PC lacks libssl-dev.
+repo = "https://github.com/libgit2/libgit2"
+commit = "https://github.com/libgit2/libgit2/commit/761b09ac3eab8a1cdf836d412ce9419ce3226be4"
+base = "964a1f019e3a39fe7728a5e29ac5b61ea81e7e17"
+head = "761b09ac3eab8a1cdf836d412ce9419ce3226be4"
+file = "src/libgit2/patch_parse.c"
+function = "check_prefix"
+apt = ["libssl-dev"]
+build = ["cmake -S . -B build -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DBUILD_TESTS=OFF"]
+expect = "same"

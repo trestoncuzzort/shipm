@@ -1,0 +1,13 @@
+# curl "url.c: code/comment cleanup around conn creation". The message says: "No functional change."
+# Curl_connect called create_conn(data, &conn, &reused); it now calls url_find_or_create_conn(data), reads the connection from data->conn and the reuse flag from conn->bits.reuse. create_conn is split and renamed in the same commit.
+# This is a real restructuring: the function calls a different function with a different signature, so it is the same only if the new callees leave data->conn and bits.reuse as create_conn left its two outputs. That was not checked here.
+# Not tried with these build commands where the set was built: that PC lacks libssl-dev and libpsl-dev.
+repo = "https://github.com/curl/curl"
+pull_request = "https://github.com/curl/curl/pull/20464"
+base = "161be3085494b42e7904c3a74419a4dcace3c0d3"
+head = "d7a9f1ab15e48a08fe2e927caabefaa09600d445"
+file = "lib/url.c"
+function = "Curl_connect"
+apt = ["libssl-dev", "libpsl-dev"]
+build = ["cmake -S . -B build -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DBUILD_TESTING=OFF"]
+expect = "same"

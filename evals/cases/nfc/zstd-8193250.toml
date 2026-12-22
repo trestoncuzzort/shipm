@@ -1,0 +1,11 @@
+# zstd "Modernize macros to use `do { } while (0)`". The message says: "This PR introduces no functional changes."
+# Macros written as { ... } are written as do { ... } while (0). ZSTD_clampCParams defines one of them, CLAMP_TYPE, in its body and uses it seven times.
+# A do-while(0) block without break or continue runs its body once, so every input gets the same result.
+repo = "https://github.com/facebook/zstd"
+commit = "https://github.com/facebook/zstd/commit/8193250615f56ace446a3bf963d195f9f33fa9a9"
+base = "6b3d12fe5479940a274d8b54db5d99b91a6bce41"
+head = "8193250615f56ace446a3bf963d195f9f33fa9a9"
+file = "lib/compress/zstd_compress.c"
+function = "ZSTD_clampCParams"
+build = ["cmake -S build/cmake -B build -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DZSTD_BUILD_TESTS=OFF"]
+expect = "same"

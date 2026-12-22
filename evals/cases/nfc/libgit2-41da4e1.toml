@@ -1,0 +1,13 @@
+# libgit2 "Cache the parsed submodule config when diffing". The message says: "we can do that safely for the user with no change in semantics."
+# maybe_modified_submodule builds a map of all submodules on first use and looks each one up through it (git_submodule__lookup_with_cache) instead of calling git_submodule_lookup, which parses .gitmodules every time.
+# The claim is that results are the same and only the time differs. The function now calls other functions and keeps new state, so it is the same only if the cached lookup returns what the direct one did, error codes included. That was not checked here.
+# Not tried with these build commands where the set was built: that PC lacks libssl-dev.
+repo = "https://github.com/libgit2/libgit2"
+pull_request = "https://github.com/libgit2/libgit2/pull/5727"
+base = "03ea04bfacc601c9d573fabf4c1da3f9f85e148c"
+head = "41da4e16eb01a7bb19c52bbc4251963be192ba69"
+file = "src/diff_generate.c"
+function = "maybe_modified_submodule"
+apt = ["libssl-dev"]
+build = ["cmake -S . -B build -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DBUILD_CLAR=OFF"]
+expect = "same"

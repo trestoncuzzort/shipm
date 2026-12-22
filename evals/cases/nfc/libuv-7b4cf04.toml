@@ -1,0 +1,11 @@
+# libuv "unix: refactor udp sendmsg code". The message says: "NFC barring bugs."
+# In uv__udp_send the request field req->addr is now req->u.storage, a member of a union; the sending code is moved into new helper functions.
+# The same bytes are stored in the same kind of struct sockaddr_storage. The field is renamed in the header, so old and new code name the memory differently.
+repo = "https://github.com/libuv/libuv"
+pull_request = "https://github.com/libuv/libuv/pull/4644"
+base = "acebb97490a2ed6cacbdab7049d4c15c78022f6b"
+head = "7b4cf04a914116d998c5ebcbf2d53b6848b2f65e"
+file = "src/unix/udp.c"
+function = "uv__udp_send"
+build = ["cmake -S . -B build -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DBUILD_TESTING=OFF"]
+expect = "same"

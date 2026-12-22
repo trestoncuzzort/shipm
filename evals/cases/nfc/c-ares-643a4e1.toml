@@ -1,0 +1,11 @@
+# c-ares "ci: fix BSD/Solaris/OpenBSD/MSYS2 failures on main". The message says: "Test-only and warning fixes; no behavior change."
+# Outside the tests, the write-only static ares_init_flags is removed: ares_library_init no longer stores its flags argument in it, and ares_library_cleanup no longer resets it.
+# Nothing read the variable, so return values and every other global are the same. A tool that compares static variables could see the lost store.
+repo = "https://github.com/c-ares/c-ares"
+pull_request = "https://github.com/c-ares/c-ares/pull/1334"
+base = "e2816497e30240408cf486df0b4afb52a2dd31cb"
+head = "643a4e13190e1c804858246dbc7d26c9d351058c"
+file = "src/lib/ares_library_init.c"
+function = "ares_library_init"
+build = ["cmake -S . -B build -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DCARES_BUILD_TESTS=OFF"]
+expect = "same"

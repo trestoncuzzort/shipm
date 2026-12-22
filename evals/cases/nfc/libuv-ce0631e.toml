@@ -1,0 +1,11 @@
+# libuv "unix,win: remove UV_HANDLE_READ_EOF flag [NFC]". The message says "[NFC]" in its subject, and: "The flag was only ever used as a local variable."
+# uv__stream_eof no longer does stream->flags |= UV_HANDLE_READ_EOF. uv__stream_io stops testing the flag and uv__read_start stops clearing it.
+# Seen alone, this function does differ: the old one leaves one more bit set in stream->flags. The claim is about the library, where nothing else reads that bit (read_cb, cleared here too, tells the same). A difference in stream->flags reported for this function would be real for the function and not for the library.
+repo = "https://github.com/libuv/libuv"
+pull_request = "https://github.com/libuv/libuv/pull/5311"
+base = "c545b5c8bd30da87c170372fccbdb5878f2ee3c1"
+head = "ce0631e53017c39b3355986231af844d78802e4a"
+file = "src/unix/stream.c"
+function = "uv__stream_eof"
+build = ["cmake -S . -B build -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DBUILD_TESTING=OFF"]
+expect = "same"

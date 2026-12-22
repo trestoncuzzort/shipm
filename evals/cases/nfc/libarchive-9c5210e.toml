@@ -1,0 +1,11 @@
+# libarchive "pax: remove redundant hardlink size assignment". The message says: "No functional change intended."
+# Removes "if the format is not pax interchange and the entry is a hardlink, set its size to 0". A few lines further down, with nothing in between that reads the size, every hardlink entry is set to size 0.
+# The removed assignment was overwritten by the same value, so every input writes the same header.
+repo = "https://github.com/libarchive/libarchive"
+pull_request = "https://github.com/libarchive/libarchive/pull/3237"
+base = "426f2aef8635708ceee9f7d501ebc37535294f86"
+head = "9c5210e8a566d76c05aee7c7190606b2ba51e53c"
+file = "libarchive/archive_write_set_format_pax.c"
+function = "archive_write_pax_header"
+build = ["cmake -S . -B build -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DENABLE_TEST=OFF"]
+expect = "same"

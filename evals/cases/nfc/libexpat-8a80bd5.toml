@@ -1,0 +1,11 @@
+# libexpat "lib/xmlparse.c: avoid signed left shift in storeAtts". The message says: "No functional change."
+# The test for growing the namespace attribute table, (nPrefixes << 1) >> m_nsAttsPower, becomes m_nsAttsPower == 0 || (nPrefixes >> (m_nsAttsPower - 1)).
+# The line is reached only with nPrefixes > 0, where both forms are true or false together. They differ only if nPrefixes << 1 overflows an int, which is undefined in the old version, or if nPrefixes were 0.
+repo = "https://github.com/libexpat/libexpat"
+pull_request = "https://github.com/libexpat/libexpat/pull/1315"
+base = "579ea398174b015ed541ecb1c652d98e971ec59f"
+head = "8a80bd5bb8b10e4f95d4102e29b20ffb9e3d9705"
+file = "expat/lib/xmlparse.c"
+function = "storeAtts"
+build = ["cmake -S expat -B build -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DEXPAT_BUILD_TESTS=OFF"]
+expect = "same"

@@ -1,0 +1,11 @@
+# libarchive "tar: avoid parsing mode field twice". The message says: "No functional change intended."
+# header_common parsed header->mode with tar_atol once for the file type and again for the permissions; it parses once into header_mode and uses that for both.
+# tar_atol only reads the eight bytes of the field, so both calls gave the same number. Every input gets the same result.
+repo = "https://github.com/libarchive/libarchive"
+pull_request = "https://github.com/libarchive/libarchive/pull/3237"
+base = "42b2444920ecb1d6a08fbe9c4e1d89dc05384db8"
+head = "426f2aef8635708ceee9f7d501ebc37535294f86"
+file = "libarchive/archive_read_support_format_tar.c"
+function = "header_common"
+build = ["cmake -S . -B build -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DENABLE_TEST=OFF"]
+expect = "same"

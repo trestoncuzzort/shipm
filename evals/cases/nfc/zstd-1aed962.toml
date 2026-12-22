@@ -1,0 +1,11 @@
+# zstd "introduce macros STORE_OFFSET() and STORE_REPCODE()". The message says: "This commit doesn't change the behavior, it only introduces and employes the macros, but eventually the resulting code remains identical."
+# In ZSTD_seqStore_resolveOffCodes the local offCode becomes const and the test offCode <= ZSTD_REP_MOVE becomes offCode < ZSTD_REP_NUM.
+# ZSTD_REP_NUM is 3 and ZSTD_REP_MOVE is ZSTD_REP_NUM - 1, and offCode is unsigned, so the two tests agree for every value.
+repo = "https://github.com/facebook/zstd"
+pull_request = "https://github.com/facebook/zstd/pull/2962"
+base = "bec7bbb5a4b7af89f318202df5b157de9d184015"
+head = "1aed962216373a6683ff6f26e4ae0ff8fa62f4e4"
+file = "lib/compress/zstd_compress.c"
+function = "ZSTD_seqStore_resolveOffCodes"
+build = ["cmake -S build/cmake -B build -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DZSTD_BUILD_TESTS=OFF"]
+expect = "same"

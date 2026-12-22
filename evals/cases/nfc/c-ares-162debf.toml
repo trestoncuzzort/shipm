@@ -1,0 +1,11 @@
+# c-ares "Fix modern gcc warning: argument to 'sizeof' in 'strncpy' call is the same expression as the source". The message says: "there is no functionality change."
+# ares_dup copies local_dev_name with sizeof((*dest)->local_dev_name) instead of sizeof(src->local_dev_name). The rest of the diff is trailing white space.
+# Both are the same char[32] field of the same struct, so the length is the same and every input gets the same result.
+repo = "https://github.com/c-ares/c-ares"
+pull_request = "https://github.com/c-ares/c-ares/pull/209"
+base = "7ebedab25dab50b2f008fbef8601c223096bb780"
+head = "162debf3cc5aca7e552552b2b353191315807acd"
+file = "ares_init.c"
+function = "ares_dup"
+build = ["cmake -S . -B build -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DCARES_BUILD_TESTS=OFF"]
+expect = "same"

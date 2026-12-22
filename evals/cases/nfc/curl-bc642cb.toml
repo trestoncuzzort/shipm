@@ -1,0 +1,14 @@
+# curl "websocket: rename arguments/variables to match docs". The message says: "No functional change intended."
+# curl_ws_send: parameters totalsize and sendflags are renamed fragsize and flags, and the first parameter is declared CURL * (the same type as struct Curl_easy * inside libcurl).
+# Only names differ, so every input gets the same result.
+# ENABLE_WEBSOCKETS is on because without it only a stub of curl_ws_send, which did not change in meaning, is compiled.
+# Not tried with these build commands where the set was built: that PC lacks libssl-dev.
+repo = "https://github.com/curl/curl"
+pull_request = "https://github.com/curl/curl/pull/11493"
+base = "3b3c41f9337779723d0236c74c3fba14776dc702"
+head = "bc642cb333052347a1ddf8247ff4f8e2132bf7c6"
+file = "lib/ws.c"
+function = "curl_ws_send"
+apt = ["libssl-dev"]
+build = ["cmake -S . -B build -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DBUILD_TESTING=OFF -DENABLE_WEBSOCKETS=ON"]
+expect = "same"

@@ -1,0 +1,11 @@
+# c-ares "ares_addr_common_prefix_len: use ntohl() for IPv4, drop a blank line". The message says: "No change in behaviour."
+# ares_addr4_word copied the four bytes of a struct in_addr into an array and shifted them together, most significant first; it now returns ntohl(addr->s_addr). The other changed file loses a blank line.
+# Both give the address as a host byte order number, on either endianness. Neither version can crash for a valid pointer; both read the same four bytes.
+repo = "https://github.com/c-ares/c-ares"
+pull_request = "https://github.com/c-ares/c-ares/pull/1490"
+base = "d65a0e996589597ab13db6efe67aa371cce6c63a"
+head = "6a4206f50a0c95af86fb87ec5779459bfcf9d1ec"
+file = "src/lib/ares_update_servers.c"
+function = "ares_addr4_word"
+build = ["cmake -S . -B build -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DCARES_BUILD_TESTS=OFF"]
+expect = "same"

@@ -1,0 +1,11 @@
+# libarchive "lz4/zstd: Apply style guide in bidding function". The message says: "No functional change."
+# lz4_reader_bid: // comments become /* */ comments, declarations move to the start of their block, a few variables become const, long lines are wrapped.
+# No statement changes what it computes, so every input gets the same result.
+repo = "https://github.com/libarchive/libarchive"
+pull_request = "https://github.com/libarchive/libarchive/pull/3073"
+base = "4db79557822195c824fa25f3fefd7077b946a42f"
+head = "922c97d681461703fc76133eb7ca7e7a9c920ab2"
+file = "libarchive/archive_read_support_filter_lz4.c"
+function = "lz4_reader_bid"
+build = ["cmake -S . -B build -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DENABLE_TEST=OFF"]
+expect = "same"

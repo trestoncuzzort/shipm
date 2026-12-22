@@ -1,0 +1,11 @@
+# libgit2 "Rename diff objects and split patch.h". The message says: "This makes no functional change to diff but renames a couple of the objects and splits the new git_patch (formerly git_diff_patch) into a new header file."
+# In git_checkout_iterator the call git_diff_list_free(data.diff) is now git_diff_free(data.diff), the new name of the same function.
+# Renames only in this function, so every input gets the same result.
+repo = "https://github.com/libgit2/libgit2"
+pull_request = "https://github.com/libgit2/libgit2/pull/1897"
+base = "743531372a00e41246026910e2361684e2aad59f"
+head = "3ff1d123736e5686fb9ec16e65828d5b8ffa2b30"
+file = "src/checkout.c"
+function = "git_checkout_iterator"
+build = ["cmake -S . -B build -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DBUILD_CLAR=OFF"]
+expect = "same"

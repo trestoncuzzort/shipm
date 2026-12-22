@@ -1,0 +1,13 @@
+# curl "clang-tidy: enable `readability-math-missing-parentheses`, adjust code". The message says: "No functional changes."
+# Parentheses added around multiplications in sums, in 29 .c files. In on_resp_header: (header[9] - '0') * 100 + (header[10] - '0') * 10 + ... becomes ((header[9] - '0') * 100) + ((header[10] - '0') * 10) + ...
+# The added parentheses follow C precedence, so every input gets the same result.
+# Not tried with these build commands where the set was built: that PC lacks libssl-dev and libpsl-dev.
+repo = "https://github.com/curl/curl"
+pull_request = "https://github.com/curl/curl/pull/20691"
+base = "29bca12978f3adebe33b63c18aa3c3fe6439381a"
+head = "65262be0ab08b7c696ed127adf207b1b0e6d006d"
+file = "lib/cf-h1-proxy.c"
+function = "on_resp_header"
+apt = ["libssl-dev", "libpsl-dev"]
+build = ["cmake -S . -B build -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DBUILD_TESTING=OFF"]
+expect = "same"

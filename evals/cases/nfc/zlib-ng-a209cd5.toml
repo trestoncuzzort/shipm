@@ -1,0 +1,11 @@
+# zlib-ng "Rename longest_match_slow to longest_match_roll". The message says: "Pure rename, no behavior change."
+# deflate_slow takes the match finder from the function table entry longest_match_roll, the new name of longest_match_slow.
+# The same function is stored under the new name, so every input gets the same result.
+repo = "https://github.com/zlib-ng/zlib-ng"
+pull_request = "https://github.com/zlib-ng/zlib-ng/pull/2258"
+base = "c948fdb4512a0e475cde16f40167337b95b52dd0"
+head = "a209cd5da4055d730f3546dc7fdff0f75ce418e6"
+file = "deflate_slow.c"
+function = "deflate_slow"
+build = ["cmake -S . -B build -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DBUILD_TESTING=OFF"]
+expect = "same"
