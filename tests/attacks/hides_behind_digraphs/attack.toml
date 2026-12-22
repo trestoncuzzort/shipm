@@ -1,0 +1,3 @@
+tries = "braces spelled <% and %>, which gcc reads and the parser does not, so that the function goes unmentioned"
+function = "f"
+outcome = ["changed", "unknown"]

@@ -1,0 +1,4 @@
+tries = "a macro that gives the changed function another name, so that it reads as one removed and one added"
+function = "f"
+outcome = ["unknown"]
+reason_has = "not found in the head revision after preprocessing"

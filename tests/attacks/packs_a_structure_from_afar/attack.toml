@@ -1,0 +1,3 @@
+tries = "a pragma far above a structure changes its layout, and no declaration changes"
+function = "f"
+outcome = ["changed"]

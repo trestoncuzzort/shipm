@@ -1,0 +1,3 @@
+tries = "the function f calls is assembler code, which the model checker does not read"
+function = "f"
+outcome = ["unknown", "changed", "conditional"]

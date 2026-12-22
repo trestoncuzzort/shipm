@@ -1,5 +1,13 @@
-use shipm::changed::changed_functions;
-use shipm::model::{ChangeStatus, FileChange, FunctionChange, LineRange};
+use shipm::cfuncs::functions;
+use shipm::changed::{changed_in_text, changed_in_units, Version};
+use shipm::model::{ChangeStatus, ChangedFunction, FileChange, FunctionChange, LineRange};
+use shipm::origin::Origins;
+use shipm::parsed::ParsedUnit;
+
+fn changed_functions(fc: &FileChange, old: Option<&str>, new: Option<&str>) -> anyhow::Result<Vec<ChangedFunction>> {
+    let read = |src: Option<&str>| functions(src.unwrap_or_default());
+    Ok(changed_in_text(fc, &read(old)?, &read(new)?))
+}
 
 fn fc(old: &[(u32, u32)], new: &[(u32, u32)]) -> FileChange {
     FileChange {
@@ -72,4 +80,44 @@ fn deleted_file_removes_every_function() {
     let names: Vec<&str> = got.iter().map(|c| c.name.as_str()).collect();
     assert_eq!(names, vec!["edit", "keep"]);
     assert!(got.iter().all(|c| c.change == FunctionChange::Removed));
+}
+
+/// The changes between two preprocessed units whose text is also the file's.
+fn between(old: &str, new: &str, ranges: &[(u32, u32)]) -> Vec<(String, FunctionChange)> {
+    let change = fc(ranges, ranges);
+    let unit = |text: &str| ParsedUnit::new(text.to_string(), Origins::default()).unwrap();
+    let (before, after) = (unit(old), unit(new));
+    let (was, is) = (functions(old).unwrap(), functions(new).unwrap());
+    let text = changed_in_text(&change, &was, &is);
+    let old = Version { path: "a.c", written: &was, unit: Some(&before) };
+    let new = Version { path: "a.c", written: &is, unit: Some(&after) };
+    changed_in_units(&change, &text, &old, &new).functions.into_iter().map(|c| (c.name, c.change)).collect()
+}
+
+#[test]
+fn what_a_function_reaches_decides_no_token_change() {
+    // `f` is touched and its tokens stay; each pair differs elsewhere.
+    let unit = |before: &str| format!("{before}int f(int x)\n{{\n  return use(x);\n}}\n");
+    let same = |old: &str, new: &str| {
+        let line = old.matches('\n').count() as u32 + 3;
+        between(&unit(old), &unit(new), &[(line, line)]).contains(&("f".into(), FunctionChange::NoTokenChange))
+    };
+    let helper = |t: &str| format!("{t}static int use(int x) {{ return sizeof(struct s) + LIMIT + x; }}\n");
+    let types = "struct s { int a; };\nenum { LIMIT = 4 };\nstatic int unrelated(int x) { return x; }\n";
+    let old = helper(types);
+    assert!(same(&old, &old));
+    assert!(same(&old, &old.replace("return x;", "return -x;")), "nothing f reaches");
+    assert!(!same(&old, &old.replace("int a;", "char a;")), "a structure");
+    assert!(!same(&old, &old.replace("= 4", "= 5")), "an enumeration constant");
+    assert!(!same(&old, &old.replace("+ x;", "- x;")), "a function");
+    let packed =
+        |at: &str| old.replace(at, &format!("#pragma pack(1)\n{at}")).replace("\nstatic int unr", " static int unr");
+    assert!(!same(&packed("enum"), &packed("struct s {")), "a pragma that moved");
+}
+
+#[test]
+fn functions_the_diff_touches_come_first() {
+    let old = "int a(int x) { return x + 1; }\nint b(int x) { return x + 1; }\n";
+    let got = between(old, &old.replace("+ 1", "+ 2"), &[(2, 2)]);
+    assert_eq!(got, [("b".into(), FunctionChange::Modified), ("a".into(), FunctionChange::Modified)]);
 }

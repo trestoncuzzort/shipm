@@ -1,0 +1,3 @@
+tries = "f declares the changed helper itself, which looks like a name of its own"
+function = "f"
+outcome = ["changed"]

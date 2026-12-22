@@ -15,15 +15,22 @@ use tree_sitter::Tree;
 use crate::audit::Source;
 use crate::cfuncs::{functions_in, no_return_names_in, parse, prototypes_in};
 use crate::ctypes::Typedefs;
+use crate::definitions::{definitions, Definition};
 use crate::model::CFunction;
 use crate::origin::Origins;
 use crate::probe::Probe;
 use crate::rename::Unit;
+use crate::uses::{items, Item};
 
 #[derive(Debug)]
 pub struct ParsedUnit {
     /// Every function definition at file scope, in source order.
     pub functions: Vec<CFunction>,
+    /// The same by shape alone, with those the parser could not read.
+    /// `None` when the unit's brackets do not pair up.
+    pub definitions: Option<Vec<Definition>>,
+    /// Everything at file scope, in order.
+    pub items: Vec<Item>,
     /// Every function declared without a body, in source order.
     pub prototypes: Vec<CFunction>,
     pub types: Typedefs,
@@ -48,8 +55,11 @@ impl ParsedUnit {
     /// a reader that needs it once, and not to be kept.
     pub fn with_tree(text: String, origins: Origins) -> Result<(ParsedUnit, Tree)> {
         let tree = parse(&text)?;
+        let definitions = definitions(&text);
         let unit = ParsedUnit {
             functions: functions_in(&tree, &text),
+            items: items(&tree, &text, definitions.as_deref().unwrap_or_default()),
+            definitions,
             prototypes: prototypes_in(&tree, &text),
             types: Typedefs::from_tree(&tree, &text),
             no_return: no_return_names_in(&tree, &text),
@@ -59,5 +69,14 @@ impl ParsedUnit {
             probe: Probe::default(),
         };
         Ok((unit, tree))
+    }
+
+    /// The function that keeps `name` from being compared: `name` or one it
+    /// reaches, where the parser does not see the definition that is there or
+    /// sees another end of it. What such a function does is not known.
+    pub fn misread(&self, name: &str) -> Option<&str> {
+        let used = self.unit.names_used(name);
+        let reached = self.definitions.iter().flatten().filter(|d| d.name == name || used.contains(&d.name));
+        reached.into_iter().find(|d| !self.unit.defines_until(&d.name, d.span.end)).map(|d| d.name.as_str())
     }
 }

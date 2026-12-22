@@ -20,7 +20,7 @@ pub const MAX_UNTRUSTED: usize = 5 << 20;
 /// What a "same" in this receipt does not cover. Every receipt lists them,
 /// so nobody reads more into an outcome than was checked.
 pub const LIMITS: &[&str] = &[
-    "Changes outside every function in a .c file (macros, global variables, types, and anything in a header) are not traced to the functions that use them; a changed header is named in the report.",
+    "Only the .c files the range touches are read, as the compiler sees them with the check's flags, and a function there is compared when its own code differs or when something it reaches in the same file and its headers does: a macro, a function it calls, a global variable or its initial value, a type, an enumeration constant. A static function that nothing there can call is not. A changed header is named in the report; what it changes in other .c files is not checked.",
     "Headers the build generated (a folder git tracks nothing in, or an untracked header beside tracked sources) are read from the checkout shipm runs in, so both versions see the same ones; nothing else of that checkout is visible to the code under check.",
     "__LINE__ is 0, and __DATE__, __TIME__ and __TIMESTAMP__ are fixed, in both versions, so moving code is not a change. A function that does more with one of them, or with __FILE__, than hand it to outside code is unknown, and so is one whose code the preprocessor chooses by it; a macro that makes names from __LINE__ may then not compile, which is unknown.",
     "The code is read as gcc compiles it for x86-64 without optimization, with the build's header, macro and language flags. A function whose code comes out different under the build's other flags (-O2, -fPIC, -march=) is unknown, and so is every function of a file whose build uses a flag that changes what code means, or one shipm does not know. When the build names another compiler, finding no difference is unknown, not same; a cc or gcc that is not on this machine is taken for the gcc used here. A file the compile database lists more than once is checked as its first entry compiles it; finding no difference is unknown unless every other entry gives the very same code.",
@@ -37,6 +37,7 @@ pub const LIMITS: &[&str] = &[
     "A function or a constant that only one version defines in the file, while the other uses one from outside it, is unknown: the outside one cannot be seen.",
     "Constructors run before the function in both programs. When one ends the program or loops past the unwind bound, every function of its file is unknown.",
     "Global variables start from any value their type holds, the same in both versions, so a finding can start from one the program never gives them; the report says which. Afterwards they are compared as bytes. A global in only one version keeps its initial value and is not compared.",
+    "A global variable that can change starts from the same value, any it can hold, in both versions: a function that reaches one whose initial value may have changed is unknown when nothing else in it differs.",
     "errno is compared like a global variable when either version's file uses it: it starts from one value, any value, in both, and stand-ins leave it as it is. When neither file uses it, it is not compared.",
     "Global variables defined in no version and not comparable (pointers, structures) are shared by both copies.",
     "Static local variables start from their initial values.",
@@ -48,7 +49,7 @@ pub const LIMITS: &[&str] = &[
     "A version still running after 10 s of replay, where the other one ended, counts as one that never ends; on a slow machine it may only be slow. Loops that pass the unwind bound are looked at this way on one input each, and a loop is not replayed past the calls a stand-in answers (max_calls).",
     "Where both versions fail a check on the same input, the search goes on among the inputs on which the old version fails none, and the outcome's reason says what came of it. A C library call that shipm has no such rule for (free, for one) can still hide a crash that only the new version has.",
     "A function that reaches a variable with a cleanup attribute is unknown when no difference is found: the model checker does not run the cleanup.",
-    "A changed line of the new version is named when code on it runs for no input that then gets to the comparison: a bound, or an end in exit or abort, is in the way. Part of a condition that shares its line with code that does run is not named, and neither is a line the change removes.",
+    "A changed line of the new version is named when code on it runs for no input that then gets to the comparison: a bound, or an end in exit or abort, is in the way. Part of a condition that shares its line with code that does run is not named, and neither is a line the change removes. The lines are those of the function and of what it reaches in its file: other functions, constants, entries of a table. A function that reaches a change no such line shows (a macro, a type, anything in a header) has no list of lines: the report says so.",
     "There is no fuzzing fallback: a model checker time-out is unknown.",
     "Replay results are read from the standard output each version's program was started with; what the code under check prints goes nowhere. Code written to find that output and forge results can misstate what its own version does, never what the other one does: the two are separate programs, run apart.",
 ];
@@ -171,9 +172,9 @@ pub struct FunctionReceipt {
     /// Outside C library functions left to CBMC's own models.
     pub library_models: Vec<String>,
     /// For a function that is the same: the changed lines of the head
-    /// revision, sorted, whose code no input within the bounds runs on its
-    /// way to the comparison. `None` when that is not known, and for every
-    /// other outcome.
+    /// revision, in it or in what it reaches in its file, sorted, whose code
+    /// no input within the bounds runs on its way to the comparison. `None`
+    /// when that is not known, and for every other outcome.
     #[serde(default)]
     pub unreached_lines: Option<Vec<u32>>,
 }

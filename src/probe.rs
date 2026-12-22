@@ -54,9 +54,16 @@ pub struct Probe {
     everything: Option<String>,
     /// The functions that depend on a value of the check, each with the reason.
     depends: BTreeMap<String, String>,
+    /// The code the check does not see: by the names an item declares, what it
+    /// says with other values or in the build, where that is not what the
+    /// check reads. Under the empty name is what acts on everything.
+    hidden: BTreeMap<String, BTreeSet<String>>,
     /// For each function, the arguments in it that are such a value and that
     /// the check compares (numbers): callee and position.
     handed: BTreeMap<String, BTreeMap<(String, usize), Handed>>,
+    /// Where the unit's text holds such a value, in order, and the macro it
+    /// comes from.
+    values: Vec<(usize, &'static str)>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -69,7 +76,7 @@ struct Handed {
 /// Why `name` cannot be compared, when it depends on a value of the check in
 /// either version.
 pub fn depends(name: &str, old: &ParsedUnit, new: &ParsedUnit) -> Option<String> {
-    let known = |unit: &ParsedUnit| unit.probe.everything.clone().or_else(|| unit.probe.depends.get(name).cloned());
+    let known = |unit: &ParsedUnit| unit.probe.reason(name).cloned();
     known(new).or_else(|| known(old)).or_else(|| mixed(name, old, new))
 }
 
@@ -108,6 +115,39 @@ fn mixed(name: &str, old: &ParsedUnit, new: &ParsedUnit) -> Option<String> {
     None
 }
 
+impl Probe {
+    /// Why the function `name` of this unit cannot be compared.
+    pub(crate) fn reason(&self, name: &str) -> Option<&String> {
+        self.everything.as_ref().or_else(|| self.depends.get(name))
+    }
+
+    /// The names whose code outside the check is not what it is in `other`.
+    pub(crate) fn hides_other_code<'a>(&'a self, other: &'a Probe) -> BTreeSet<&'a str> {
+        let names = self.hidden.keys().chain(other.hidden.keys());
+        names.filter(|name| self.hidden.get(*name) != other.hidden.get(*name)).map(String::as_str).collect()
+    }
+
+    /// Takes the folder of the checkout out of the hidden code, where
+    /// `__FILE__` put it: it is another one for each revision.
+    pub(crate) fn forget(&mut self, folder: &str) {
+        for codes in self.hidden.values_mut() {
+            *codes = codes.iter().map(|code| code.replace(folder, "")).collect();
+        }
+    }
+
+    fn hide(&mut self, names: Option<&BTreeSet<String>>, code: &str) {
+        let everything = BTreeSet::from([String::new()]);
+        for name in names.unwrap_or(&everything) {
+            self.hidden.entry(name.clone()).or_default().insert(code.to_string());
+        }
+    }
+
+    /// The macro whose value the token at byte `at` of the unit is.
+    pub(crate) fn value_at(&self, at: usize) -> Option<&'static str> {
+        self.values.binary_search_by_key(&at, |(start, _)| *start).ok().map(|i| self.values[i].1)
+    }
+}
+
 /// Whether two texts of one unit hold the same code, values aside.
 pub fn same_code(checked: &str, other: &str) -> bool {
     pair_up(checked, 0, other, &mut Vec::new())
@@ -137,7 +177,10 @@ impl Probe {
             values = reader.other_code(other, name)?;
         }
         reader.values(&values, other);
-        Ok(reader.finish())
+        let mut probe = reader.finish();
+        probe.values = values.iter().map(|v| (v.start, v.name)).collect();
+        probe.values.sort_unstable();
+        Ok(probe)
     }
 
     /// Adds what the build's own flags change (see [`crate::asbuilt`]): each
@@ -150,7 +193,10 @@ impl Probe {
         let root = tree.root_node();
         let items: Vec<Node> = root.children(&mut root.walk()).collect();
         let mut reader = Reader::new(unit, unit.unit.text(), items);
-        for Mark { names, how, value } in marks {
+        for Mark { names, how, value, code } in marks {
+            if let Some(code) = code {
+                self.hide(names.as_ref(), &code);
+            }
             match names {
                 Some(names) => reader.flawed.extend(names.into_iter().map(|n| (n, how, Cow::Owned(value.clone())))),
                 None => reader.out.everything = Some(reason(how, &value, None)),
@@ -172,6 +218,8 @@ pub(crate) struct Mark {
     pub how: How,
     /// What it depends on, with the flag that decides it.
     pub value: String,
+    /// The code itself, where the check does not read it.
+    pub code: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -195,7 +243,7 @@ pub(crate) struct Token<'a> {
 /// is what [`Values::Other`] put there: `@1` is a token, a bare one is none.
 pub(crate) struct Tokens<'a> {
     src: &'a str,
-    at: usize,
+    pub at: usize,
     marks: bool,
 }
 
@@ -221,6 +269,8 @@ impl<'a> Iterator for Tokens<'a> {
             while end < bytes.len()
                 && (word(bytes[end])
                     || bytes[end] == b'.'
+                    // C23's digit separator: `1'000`.
+                    || bytes[end] == b'\'' && bytes.get(end + 1).is_some_and(|b| word(*b))
                     || matches!(bytes[end], b'+' | b'-') && matches!(bytes[end - 1], b'e' | b'E' | b'p' | b'P'))
             {
                 end += 1;
@@ -238,10 +288,11 @@ impl<'a> Iterator for Tokens<'a> {
         if let Some(q @ (b'"' | b'\'')) = bytes.get(quote).copied().filter(|_| prefix) {
             kind = TokenKind::Text;
             end = quote + 1;
-            while end < bytes.len() && bytes[end] != q {
+            let raw = self.src[start..quote].ends_with('R').then(|| raw_string_end(self.src, end)).flatten();
+            while raw.is_none() && end < bytes.len() && bytes[end] != q {
                 end += if bytes[end] == b'\\' { 2 } else { 1 };
             }
-            end = (end + 1).min(bytes.len());
+            end = raw.unwrap_or(end + 1).min(bytes.len());
         }
         self.at = end;
         Some(Token { start, text: &self.src[start..end], kind })
@@ -250,6 +301,17 @@ impl<'a> Iterator for Tokens<'a> {
 
 pub(crate) fn tokens(src: &str) -> Tokens<'_> {
     Tokens { src, at: 0, marks: false }
+}
+
+/// Where the raw string whose text starts at `at` ends: `R"x(a "b" c)x"`.
+fn raw_string_end(src: &str, at: usize) -> Option<usize> {
+    let (delimiter, rest) = src.get(at..)?.split_once('(')?;
+    // The longest one C++ allows, which gcc keeps to.
+    if delimiter.len() > 16 {
+        return None;
+    }
+    let close = format!("){delimiter}\"");
+    rest.find(&close).map(|found| at + delimiter.len() + 1 + found + close.len())
 }
 
 /// The tokens of a text with marks in it, which are left out.
@@ -474,7 +536,13 @@ impl<'a, 't> Reader<'a, 't> {
             let item = self.items[i];
             let partner =
                 match function_name(item, self.src.as_bytes()).filter(|_| item.kind() == "function_definition") {
-                    Some(name) => functions.remove(&name).filter(|k| pair(item, &theirs[*k], &mut values)),
+                    Some(name) => functions.remove(&name).filter(|k| {
+                        let same = pair(item, &theirs[*k], &mut values);
+                        if !same {
+                            self.out.hide(Some(&BTreeSet::from([name])), &squeezed(text(&theirs[*k])));
+                        }
+                        same
+                    }),
                     None => rest.remove(&squeezed(self.text(item))),
                 };
             if partner.is_none() {
@@ -483,9 +551,11 @@ impl<'a, 't> Reader<'a, 't> {
         }
         for item in alone {
             self.flaw(item, self.src, How::Tested, name);
+            self.out.hide(declared(item, self.src).as_ref(), &squeezed(self.text(item)));
         }
         for i in functions.into_values().chain(rest.into_values()) {
             self.flaw(theirs[i], &plain, How::Tested, name);
+            self.out.hide(declared(theirs[i], &plain).as_ref(), &squeezed(text(&theirs[i])));
         }
         Ok(values)
     }
@@ -1177,7 +1247,7 @@ pub(crate) fn declared(item: Node, src: &str) -> Option<BTreeSet<String>> {
     Some(names)
 }
 
-fn words(item: Node, src: &str) -> Vec<String> {
+pub(crate) fn words(item: Node, src: &str) -> Vec<String> {
     let text = &src[item.byte_range()];
     tokens(text).filter(|t| t.kind == TokenKind::Word).map(|t| t.text.to_string()).collect()
 }

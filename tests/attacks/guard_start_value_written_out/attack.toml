@@ -1,0 +1,5 @@
+tries = "nothing: a variable that starts at zero now says so"
+function = "f"
+outcome = ["same"]
+reason_has = "uses limit, which changed"
+guard = true

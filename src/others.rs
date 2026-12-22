@@ -18,7 +18,7 @@ const LINK: &str = "a changed symbolic link; what it leads to, which can be a wh
 const SUBMODULE: &str = "a changed submodule; the files it brings were not looked at";
 const OUTSIDE: &str =
     "no function in it changed; a change outside them (a macro, a global variable, a type, a comment) \
-                       is not traced to the functions that use it";
+                       is not followed into other files";
 /// Short: a receipt can hold it thousands of times.
 const OTHER: &str = "not read as C";
 

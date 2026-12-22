@@ -1,0 +1,5 @@
+tries = "only the value that an optimized build gives a macro changes, and the diff touches no function"
+function = "pick"
+outcome = ["unknown"]
+reason_has = "__OPTIMIZE__ (the build's -O2)"
+build = "gcc -std=c11 -O2"

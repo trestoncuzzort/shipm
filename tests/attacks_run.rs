@@ -187,8 +187,11 @@ fn symlink_out_of_the_tree() {
     symlink(&secret, pr.repo().join("src/k.h")).unwrap();
     pr.write("src/b.c", "#include \"k.h\"\nint g(int a)\n{\n  return a + K;\n}\n");
     let run = pr.check();
-    let [a, (k, link)] = run.all_unchecked()[..] else { panic!("{:#}", run.receipt) };
+    // b.c cannot be preprocessed, so a user of a changed macro in it would
+    // go unseen: it is named too.
+    let [a, (b, unread), (k, link)] = run.all_unchecked()[..] else { panic!("{:#}", run.receipt) };
     assert_eq!(a, ("src/a.c", "a symbolic link in the head revision, not a file of C code"));
+    assert!(b == "src/b.c" && unread.contains("k.h"), "{unread}");
     assert!(k == "src/k.h" && link.contains("a changed symbolic link"), "{link}");
     assert_eq!(run.outcome("g"), "unknown");
     assert!(run.reason("g").contains("k.h"), "{}", run.reason("g"));
@@ -254,14 +257,15 @@ fn a_name_on_every_line() {
     assert_eq!(pr.check().outcome("f"), "changed");
 }
 
-/// A change in lines the parser cannot make out is named, not passed over.
+/// A function in lines the parser cannot make out is listed, not passed over.
 #[test]
 fn change_that_does_not_read_as_c() {
     let old = format!("{OLD_F}@@@ int g(int a) {{ return a; }} @@@\n");
     let pr = PullRequest::on(&[("src/a.c", &old)]);
     pr.write("src/a.c", old.replace("return a;", "return a + 1;"));
     let run = pr.check();
-    assert!(run.unchecked("src/a.c").contains("not read as C"), "{:#}", run.receipt);
+    assert_eq!(run.outcome("g"), "unknown");
+    assert!(run.reason("g").contains("syntax error"), "{:#}", run.receipt);
 }
 
 /// gcc's assembler names its temporary file, a random name, in its errors.

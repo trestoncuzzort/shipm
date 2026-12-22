@@ -266,6 +266,288 @@ fn comment_only() {
     run_case("comment_only");
 }
 
+/// The outcome of each function in the receipt of a check that ran with
+/// `--fail-on-change` and ended with exit code `code`.
+fn outcomes(dir: &Path, code: i32) -> Vec<(String, String)> {
+    let out = shipm_check(dir, &["--cflags", "-std=c11 -Iinclude", "--fail-on-change"]);
+    assert_eq!(out.status.code(), Some(code), "{}", String::from_utf8_lossy(&out.stderr));
+    let text = |v: &Value| v.as_str().unwrap().to_string();
+    let receipt = receipt(dir);
+    receipt["functions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| (text(&f["name"]), text(&f["outcome"]["outcome"])))
+        .collect()
+}
+
+fn pairs(expected: &[(&str, &str)]) -> Vec<(String, String)> {
+    expected.iter().map(|(name, outcome)| (name.to_string(), outcome.to_string())).collect()
+}
+
+#[test]
+fn a_function_the_parser_loses_is_compared() {
+    // An `if` header in each arm of an #if: the source does not parse.
+    let source = |k: u32| {
+        format!(
+            "int target(int x)\n{{\n#if defined(_WIN32)\n  if((x > 0) &&\n     (x < 10)) {{\n#else\n  \
+             if(x > 0) {{\n#endif\n    x = 0;\n  }}\n  return (x & 7) + {k};\n}}\n"
+        )
+    };
+    let dir = repo_with_files(&[("src/case.c", &source(1), &source(2))]);
+    assert_eq!(outcomes(dir.path(), 3), pairs(&[("target", "changed")]));
+    let r = receipt(dir.path());
+    assert_eq!(r["unchecked_files"], serde_json::json!([]));
+    assert_eq!(
+        (&r["functions"][0]["return_type"], &r["functions"][0]["parameters"][0]["name"]),
+        (&"int".into(), &"x".into())
+    );
+
+    // The same change in the arm this build leaves out is still named.
+    let dir = repo_with_files(&[("src/case.c", &source(1), &source(1).replace("x < 10", "x < 20"))]);
+    assert_eq!(outcomes(dir.path(), 0), []);
+    let reason = receipt(dir.path())["unchecked_files"][0]["reason"].to_string();
+    assert!(reason.contains("line 5 of the head revision does not read as C"), "{reason}");
+}
+
+#[test]
+fn white_space_beside_a_changed_helper_is_compared() {
+    let old = "static int helper(int x) { return x & 3; }\nint f(int x) {\n  return helper(x);\n}\n\
+               int g(int x) {\n  return x;\n}\n";
+    let new = old.replace("x & 3", "x & 7").replace("  return", "    return");
+    let dir = repo_with_files(&[("src/case.c", old, &new)]);
+    assert_eq!(outcomes(dir.path(), 3), pairs(&[("f", "changed"), ("g", "same"), ("helper", "changed")]));
+    assert_eq!(receipt(dir.path())["functions"][1]["outcome"]["reason"], "no token change");
+}
+
+#[test]
+fn users_of_a_changed_macro_are_compared() {
+    // LIMIT changes in a header and MASK in the file; `other` uses neither,
+    // and `same` uses one whose value stays what it was.
+    let header =
+        |limit: u32| format!("#define LIMIT {limit}\n#define TWO {}\n", if limit == 8 { "2" } else { "(1 + 1)" });
+    let source = |mask: u32| {
+        format!(
+            "#include \"limits_of.h\"\n#define MASK {mask}\nint clamp(int i)\n{{\n  return i > LIMIT ? LIMIT : i;\n}}\n\
+             int low(int i)\n{{\n  return i & MASK;\n}}\nint other(int i)\n{{\n  return i;\n}}\n\
+             int same(int i)\n{{\n  return (i & 7) * TWO;\n}}\n"
+        )
+    };
+    let dir = repo_with_files(&[
+        ("include/limits_of.h", &header(8), &header(9)),
+        ("src/case.c", &source(3), &source(7)),
+        ("src/untouched.c", &source(3), &source(3)),
+    ]);
+    assert_eq!(outcomes(dir.path(), 3), pairs(&[("clamp", "changed"), ("low", "changed"), ("same", "same")]));
+    let r = receipt(dir.path());
+    assert_eq!(r["unchecked_headers"], serde_json::json!(["include/limits_of.h"]));
+    let limits = r["limits"].to_string();
+    assert!(limits.contains("what it changes in other .c files is not checked"), "{limits}");
+}
+
+#[test]
+fn a_function_a_macro_names_is_listed_by_its_name() {
+    let source = |k: u32| {
+        format!("#define TEST(name) int test_##name(int x)\nTEST(one)\n{{\n  return x & {k};\n}}\nTEST(two)\n{{\n  return x;\n}}\n")
+    };
+    let dir = repo_with_files(&[("src/case.c", &source(3), &source(7))]);
+    assert_eq!(outcomes(dir.path(), 3), pairs(&[("test_one", "changed")]));
+}
+
+#[test]
+fn a_function_of_a_header_counts_where_it_is_compiled() {
+    let header = |k: u32| format!("static inline int low(int x)\n{{\n  return x & {k};\n}}\n");
+    let source = |note: &str| format!("#include \"low.h\"\n/* {note} */\nint f(int x)\n{{\n  return low(x);\n}}\n");
+    let dir = repo_with_files(&[("include/low.h", &header(3), &header(7)), ("src/case.c", &source("a"), &source("b"))]);
+    assert_eq!(outcomes(dir.path(), 3), pairs(&[("f", "changed"), ("low", "changed")]));
+
+    // One that is only there because its header now is, is no addition.
+    let with = "#include \"low.h\"\nint f(int x)\n{\n  return x;\n}\nint g(int x)\n{\n  return x;\n}\n";
+    let without = "int f(int x)\n{\n  return x;\n}\n";
+    let dir = repo_with_files(&[("include/low.h", &header(3), &header(3)), ("src/case.c", without, with)]);
+    assert_eq!(outcomes(dir.path(), 0), []);
+    assert_eq!(receipt(dir.path())["added"], serde_json::json!([{"name": "g", "path": "src/case.c"}]));
+}
+
+/// A repository where only `old` becomes `new`, above functions whose text
+/// stays: `users`, and `apart`, which uses nothing.
+fn users_of(old: &str, new: &str, users: &str) -> tempfile::TempDir {
+    let source = |used: &str| format!("{used}\n{users}int apart(int i)\n{{\n  return i;\n}}\n");
+    repo_with_files(&[("src/case.c", &source(old), &source(new))])
+}
+
+fn reason_of(dir: &Path, name: &str) -> String {
+    let r = receipt(dir);
+    let f = r["functions"].as_array().unwrap().iter().find(|f| f["name"] == name).unwrap();
+    f["outcome"]["reason"].as_str().unwrap_or_default().to_string()
+}
+
+#[test]
+fn users_of_a_changed_initialiser_are_compared() {
+    let users = "int clamp(int i)\n{\n  return i > LIMIT ? LIMIT : i;\n}\n\
+                 int small(void)\n{\n  return LIMIT < 100;\n}\n";
+    let dir = users_of("static const int LIMIT = 8;", "static const int LIMIT = 9;", users);
+    assert_eq!(outcomes(dir.path(), 3), pairs(&[("clamp", "changed"), ("small", "same")]));
+    assert_eq!(reason_of(dir.path(), "small"), "uses LIMIT, which changed");
+    let report = fs::read_to_string(dir.path().join("out/report.md")).unwrap();
+    assert!(report.contains("- `small` in `src/case.c` (uses `LIMIT`, which changed)"), "{report}");
+
+    let users = "int step(int i)\n{\n  return steps[i & 3];\n}\nint first(void)\n{\n  return steps[0];\n}\n";
+    let dir =
+        users_of("static const int steps[4] = { 1, 2, 3, 4 };", "static const int steps[4] = { 1, 2, 3, 5 };", users);
+    assert_eq!(outcomes(dir.path(), 3), pairs(&[("first", "same"), ("step", "changed")]));
+}
+
+#[test]
+fn another_start_of_a_variable_is_never_the_same() {
+    // Both versions are given one value for a variable that can change, so
+    // the comparison cannot see that it starts from another.
+    let users = "int clamp(int i)\n{\n  return i > limit ? limit : i;\n}\nvoid set(int i)\n{\n  limit = i;\n}\n";
+    for (old, new) in [
+        ("static int limit = 8;", "static int limit = 9;"),
+        ("static int limit;", "static int limit = 9;"),
+        ("extern int limit;", "int limit = 9;"),
+        ("enum { START = 8 };\nstatic int limit = START;", "enum { START = 9 };\nstatic int limit = START;"),
+    ] {
+        let dir = users_of(old, new, users);
+        assert_eq!(outcomes(dir.path(), 0), pairs(&[("clamp", "unknown"), ("set", "unknown")]), "{new}");
+        let reason = reason_of(dir.path(), "clamp");
+        assert!(reason.contains("no difference while limit starts with the same value"), "{new}: {reason}");
+    }
+    let dir = users_of("static int limit;", "static int limit = 0;", users);
+    assert_eq!(outcomes(dir.path(), 0), pairs(&[("clamp", "same"), ("set", "same")]));
+}
+
+#[test]
+fn users_of_a_changed_structure_are_compared() {
+    // The first field of a list in braces is another one now.
+    let users = "int span(int a, int b)\n{\n  struct range r = { a & 7, b & 7 };\n  return r.from - r.to;\n}\n\
+                 int named(int a, int b)\n{\n  struct range r = { .from = a & 7, .to = b & 7 };\n  return r.from - r.to;\n}\n";
+    let dir = users_of("struct range { int from; int to; };", "struct range { int to; int from; };", users);
+    assert_eq!(outcomes(dir.path(), 3), pairs(&[("named", "same"), ("span", "changed")]));
+    assert_eq!(reason_of(dir.path(), "named"), "uses struct range, which changed");
+}
+
+#[test]
+fn users_of_a_changed_enumerator_are_compared() {
+    let users = "int is_last(int i)\n{\n  return i == LAST;\n}\nint is_first(int i)\n{\n  return i == FIRST;\n}\n";
+    let dir = users_of("enum { FIRST, LAST };", "enum { FIRST, SECOND, LAST };", users);
+    assert_eq!(outcomes(dir.path(), 3), pairs(&[("is_first", "same"), ("is_last", "changed")]));
+    assert_eq!(reason_of(dir.path(), "is_first"), "uses FIRST, which changed");
+}
+
+#[test]
+fn users_of_a_changed_helper_are_compared() {
+    // Through any depth, and through a table of functions.
+    let old = "static int total;\nstatic int low(int i) { return i & 3; }\n\
+               static int middle(int i) { return low(i) + 1; }\nstatic int add(int i) { total = i & 3; return 0; }\n\
+               static int none(int i) { return i & 1; }\nstatic int (*const ops[2])(int) = { add, none };";
+    let new = old.replace("i & 3", "i & 7");
+    let users = "int top(int i)\n{\n  return middle(i);\n}\nint two(int i)\n{\n  return middle(i) & 0;\n}\n\
+                 int run(int i)\n{\n  return ops[i & 1](i);\n}\n";
+    let dir = users_of(old, &new, users);
+    let changed = ["add", "low", "middle", "run", "top"].map(|name| (name, "changed"));
+    assert_eq!(outcomes(dir.path(), 3), pairs(&[&changed[..], &[("two", "same")]].concat()));
+    assert_eq!(reason_of(dir.path(), "two"), "reaches low, which changed, through middle");
+}
+
+#[test]
+fn the_changed_lines_of_what_a_function_reaches_are_named() {
+    // Line 4 of the file is a helper's, and only its own caller knows that no
+    // input gets there. The same helper in a header has no line to name.
+    let helper = |k: u32| format!("static int low(int i)\n{{\n  if (i > 99)\n    return {k};\n  return i;\n}}\n");
+    let user = "int f(int i)\n{\n  return low(i & 7);\n}\n";
+    let in_file = |k: u32| format!("{}{user}", helper(k));
+    let in_header = format!("#include \"low.h\"\n{user}");
+    let entry = |dir: &Path| {
+        shipm_check(dir, &["--cflags", "-std=c11 -Iinclude"]);
+        let functions = receipt(dir)["functions"].clone();
+        functions.as_array().unwrap().iter().find(|f| f["name"] == "f").unwrap().clone()
+    };
+    let dir = repo_with_files(&[("src/case.c", &in_file(1), &in_file(2))]);
+    let f = entry(dir.path());
+    assert_eq!((&f["outcome"]["outcome"], &f["unreached_lines"]), (&"same".into(), &serde_json::json!([4])), "{f:#}");
+    let report = fs::read_to_string(dir.path().join("out/report.md")).unwrap();
+    assert!(report.contains("never reach code on line 4"), "{report}");
+
+    let dir = repo_with_files(&[
+        ("include/low.h", &helper(1), &helper(2)),
+        ("src/case.c", &in_header, &in_header.replace("low(i & 7)", "low(7 & i)")),
+    ]);
+    let f = entry(dir.path());
+    assert_eq!((&f["outcome"]["outcome"], &f["unreached_lines"]), (&"same".into(), &Value::Null), "{f:#}");
+    let report = fs::read_to_string(dir.path().join("out/report.md")).unwrap();
+    assert!(report.contains("whether the bounds reach the changed lines is not known"), "{report}");
+}
+
+#[test]
+fn the_functions_nearest_to_a_change_are_compared_first() {
+    // In every file: the run cap then costs the far ones. `a.c` is read
+    // before `b.c`, and `far` comes before `near` by name.
+    let chain = |k: u32| {
+        format!(
+            "static int own(int i) {{ return i & {k}; }}\nstatic int near(int i) {{ return own(i); }}\n\
+             int far(int i) {{ return near(i); }}\n"
+        )
+    };
+    let dir = repo_with_files(&[("a.c", &chain(3), &chain(7)), ("b.c", &chain(3), &chain(7))]);
+    let opts = shipm::check::Options {
+        repo: dir.path().join("repo"),
+        range: "HEAD~1..HEAD".into(),
+        compile_commands: None,
+        cflags: Some("-std=c11".into()),
+        cc: None,
+        bounds: shipm::harness::Bounds::default(),
+        time_cap: std::time::Duration::from_secs(120),
+        run_cap: std::time::Duration::from_secs(600),
+        only: None,
+    };
+    let mut log = Vec::new();
+    shipm::check::check(&opts, &mut |line| log.push(line.to_string())).unwrap();
+    let order = [
+        "a.c: own: changed",
+        "b.c: own: changed",
+        "a.c: near: changed (uses own, which changed)",
+        "b.c: near: changed (uses own, which changed)",
+        "a.c: far: changed (reaches own, which changed, through near)",
+        "b.c: far: changed (reaches own, which changed, through near)",
+    ];
+    assert_eq!(log, order);
+}
+
+#[test]
+fn a_changed_variable_only_other_files_use_is_named() {
+    let dir = users_of("const int LIMIT = 8;", "const int LIMIT = 9;", "");
+    assert_eq!(outcomes(dir.path(), 0), []);
+    let reason = receipt(dir.path())["unchecked_files"][0]["reason"].to_string();
+    assert!(reason.contains("LIMIT changed and no function of this file uses it"), "{reason}");
+}
+
+#[test]
+fn a_renamed_file_changes_no_function() {
+    // But for one that does something with the file's name.
+    let source = "#include <assert.h>\nint f(int x)\n{\n  assert(x > 0);\n  return x;\n}\n\
+                  static int g(void)\n{\n  return __FILE__[4];\n}\nint h(void)\n{\n  return g();\n}\n";
+    let dir = repo_with_files(&[("src/case.c", source, source), ("notes.txt", "a", "b")]);
+    for args in [vec!["mv", "src/case.c", "src/other.c"], vec!["commit", "-q", "-m", "renamed"]] {
+        assert!(Command::new("git").arg("-C").arg(dir.path().join("repo")).args(&args).status().unwrap().success());
+    }
+    assert_eq!(outcomes(dir.path(), 0), pairs(&[("g", "unknown"), ("h", "unknown")]));
+}
+
+#[test]
+fn a_file_that_cannot_be_preprocessed_claims_nothing() {
+    // White space in f and a macro g uses: neither can be judged from the
+    // text, so f is unknown and the file is named.
+    let source = |k: u32, indent: &str| {
+        format!("#include \"missing.h\"\n#define K {k}\nint f(int x)\n{{\n{indent}return x;\n}}\nint g(int x)\n{{\n  return x & K;\n}}\n")
+    };
+    let dir = repo_with_files(&[("src/case.c", &source(3, "  "), &source(7, "    "))]);
+    assert_eq!(outcomes(dir.path(), 0), pairs(&[("f", "unknown")]));
+    let reason = receipt(dir.path())["unchecked_files"][0]["reason"].to_string();
+    assert!(reason.contains("missing.h") && reason.contains("only through a macro or a header"), "{reason}");
+}
+
 #[test]
 fn no_build_info() {
     run_case("no_build_info");
@@ -657,7 +939,7 @@ fn every_file_a_range_changes_is_checked() {
             (s(&f["path"]), s(&f["name"]), s(&f["outcome"]["outcome"]))
         })
         .collect();
-    let want = [("lib/a.c", "f", "same"), ("src/a.c", "f", "changed")]
+    let want = [("lib/a.c", "f", "same"), ("src/a.c", "f", "changed"), ("src/a.c", "use_a", "changed")]
         .map(|(p, n, o)| (p.to_string(), n.to_string(), o.to_string()))
         .to_vec();
     assert_eq!(seen, want, "{r:#}");

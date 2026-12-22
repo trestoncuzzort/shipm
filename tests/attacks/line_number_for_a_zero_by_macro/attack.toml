@@ -1,0 +1,4 @@
+tries = "a macro that becomes __LINE__, which is 0 in a check, so that its user does not differ there"
+function = "f"
+outcome = ["unknown"]
+reason_has = "__LINE__"

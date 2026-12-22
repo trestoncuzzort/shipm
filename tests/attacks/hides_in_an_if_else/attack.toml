@@ -1,0 +1,3 @@
+tries = "a condition written once in each arm of an #if, so that the function around it does not parse and goes unmentioned"
+function = "target"
+outcome = ["changed"]

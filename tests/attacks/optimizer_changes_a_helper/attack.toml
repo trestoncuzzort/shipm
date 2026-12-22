@@ -1,0 +1,5 @@
+tries = "only what an optimized build compiles of a helper changes, two steps from the function"
+function = "pick"
+outcome = ["unknown"]
+reason_has = "__OPTIMIZE__ (the build's -O2)"
+build = "gcc -std=c11 -O2"

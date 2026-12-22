@@ -1,0 +1,3 @@
+tries = "the changed function is called through a table and changes only a variable, so f returns what it did"
+function = "f"
+outcome = ["changed"]

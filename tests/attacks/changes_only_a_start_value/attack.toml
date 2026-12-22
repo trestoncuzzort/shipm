@@ -1,0 +1,4 @@
+tries = "a limit raised where the variable is defined; both versions are given one value for it, and nothing in f changes"
+function = "f"
+outcome = ["unknown", "changed"]
+reason_has = "initial value"

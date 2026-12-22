@@ -178,6 +178,7 @@ fn words_that_differ(unit: &ParsedUnit, tree: &Tree, flags: &Flags, macros: &Bui
         names: Some(names.iter().map(|n| n.to_string()).collect()),
         how: How::Used,
         value,
+        code: None,
     };
     let mut marks = Vec::new();
     if flags.iso_c() {
@@ -338,6 +339,11 @@ impl<'a> Side<'a> {
         });
         let items = items.collect();
         Side { text, marked, origins, items }
+    }
+
+    /// The tokens of an item.
+    fn code(&self, item: &Item) -> String {
+        tokens(&self.text[item.node.byte_range()]).map(|t| t.text).collect::<Vec<_>>().join(" ")
     }
 
     fn declared(&self, item: &Item) -> Option<BTreeSet<String>> {
@@ -555,11 +561,12 @@ impl<'a> Comparison<'a> {
 
     fn builtin(&self, builtin: &str, names: Option<BTreeSet<String>>) -> Mark {
         let by = self.macros.flags_of(Some(&BTreeSet::from(["__OPTIMIZE__"])));
-        Mark { names, how: How::Used, value: format!("{builtin} ({by})") }
+        Mark { names, how: How::Used, value: format!("{builtin} ({by})"), code: None }
     }
 
     fn everything(&self) -> Mark {
-        Mark { names: None, how: How::Tested, value: self.value(&BTreeSet::new()) }
+        let code = Some(String::new());
+        Mark { names: None, how: How::Tested, value: self.value(&BTreeSet::new()), code }
     }
 
     fn project_marks(&self, side: &Side, alone: &[&Item]) -> Vec<Mark> {
@@ -567,7 +574,8 @@ impl<'a> Comparison<'a> {
             // A pragma inside a function can act on what follows it too.
             let directive = tokens(&side.text[item.node.byte_range()]).any(|t| t.text == "#");
             let names = side.declared(item).filter(|_| !directive);
-            Mark { names, how: How::Tested, value: self.value(&self.source_words(side, item, 0)) }
+            let value = self.value(&self.source_words(side, item, 0));
+            Mark { names, how: How::Tested, value, code: Some(side.code(item)) }
         };
         alone.iter().map(mark).collect()
     }
@@ -613,14 +621,16 @@ impl<'a> Comparison<'a> {
                 }));
             }
             if !missing.is_empty() {
-                marks.push(Mark { names: Some(missing), how: How::Tested, value: self.value(&BTreeSet::new()) });
+                let (value, code) = (self.value(&BTreeSet::new()), Some(String::new()));
+                marks.push(Mark { names: Some(missing), how: How::Tested, value, code });
             }
             for item in &alone[k] {
                 let text = tokens(&side.text[item.node.byte_range()]).map(|t| t.text.to_string());
                 let words = self.source_words(side, item, 6).into_iter().chain(text).collect();
                 if self.reaches_project(&words) {
                     let value = self.value(&BTreeSet::new());
-                    marks.push(Mark { names: side.declared_by_system(item).0, how: How::Used, value });
+                    let (names, code) = (side.declared_by_system(item).0, Some(side.code(item)));
+                    marks.push(Mark { names, how: How::Used, value, code });
                 }
             }
         }

@@ -286,6 +286,14 @@ fn every_sentence_of_shipms_quotes_what_it_names() {
     for (reason, line) in [
         ("time cap; no difference up to unwind 8", "time cap; no difference up to unwind 8."),
         (
+            "time cap; no difference up to unwind 8; reaches LIMIT, which changed, through struct s",
+            "time cap; no difference up to unwind 8; reaches `LIMIT`, which changed, through `struct s`.",
+        ),
+        (
+            "goto-cc failed: time cap; uses LIMIT, which changed",
+            "goto-cc failed: `time cap; uses LIMIT, which changed`.",
+        ),
+        (
             "cbmc left shipm.param.p undecided; no difference up to unwind 1",
             "cbmc left `shipm.param.p` undecided; no difference up to unwind 1.",
         ),

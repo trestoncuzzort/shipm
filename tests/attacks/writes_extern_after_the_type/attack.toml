@@ -1,0 +1,4 @@
+tries = "the variable whose start changes is declared again in f, with extern in an odd place"
+function = "f"
+outcome = ["unknown", "changed"]
+reason_has = "initial value"

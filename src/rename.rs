@@ -7,6 +7,7 @@
 //! lines).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ops::Range;
 
 use anyhow::Result;
 use tree_sitter::{Node, Tree};
@@ -25,10 +26,12 @@ const LINKAGE_SPECIFIERS: &[&str] = &["static", "inline", "__inline", "__inline_
 /// What a function can reach inside its own unit.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Reach {
-    /// The function itself and every function of the unit it names,
-    /// directly or through others (calls and uses as values alike).
+    /// The function itself and every function of the unit it names, directly,
+    /// through others or through a variable's initial value (calls and uses
+    /// as values alike: `ops[i](x)` calls what the table holds).
     pub functions: BTreeSet<String>,
-    /// File-scope variables named in those functions' bodies.
+    /// File-scope variables named in those functions' bodies and in the
+    /// initial values of these variables.
     pub globals: BTreeSet<String>,
 }
 
@@ -57,6 +60,8 @@ pub struct Unit {
     variables: BTreeMap<String, String>,
     /// Variables this unit defines (not only declares `extern`).
     defined: BTreeSet<String>,
+    /// Where the initial value of a variable stands, for those that have one.
+    initial: HashMap<String, Span>,
     /// The names inside `alias("...")` attributes, in source order.
     aliased: Vec<Span>,
     /// Byte spans of the `static`/`inline` specifiers in each file-scope
@@ -91,11 +96,26 @@ impl Unit {
         let mut variables = index.externs;
         variables.extend(index.definitions);
 
-        Unit { text, idents, functions: index.functions, variables, defined, aliased, linkage: index.linkage }
+        Unit {
+            text,
+            idents,
+            functions: index.functions,
+            variables,
+            defined,
+            aliased,
+            initial: index.initial,
+            linkage: index.linkage,
+        }
     }
 
     pub fn text(&self) -> &str {
         &self.text
+    }
+
+    /// Whether a definition of `name` ends at byte `end`.
+    pub(crate) fn defines_until(&self, name: &str, end: usize) -> bool {
+        let at = self.functions.partition_point(|f| f.span.end < end);
+        self.functions[at..].iter().take_while(|f| f.span.end == end).any(|f| f.name == name)
     }
 
     /// How often each identifier is written in the definitions of
@@ -124,6 +144,11 @@ impl Unit {
         self.defined.clone()
     }
 
+    /// Where the unit writes the initial value of the variable `name`.
+    pub(crate) fn initial_value(&self, name: &str) -> Option<Range<usize>> {
+        self.initial.get(name).map(|span| span.start..span.end)
+    }
+
     /// Names of the functions this unit defines.
     pub fn defined_functions(&self) -> BTreeSet<String> {
         self.functions.iter().map(|f| f.name.clone()).collect()
@@ -145,17 +170,15 @@ impl Unit {
     }
 
     /// Every identifier written in the definitions of the functions
-    /// reachable from `root`: callees outside the unit among them (and
-    /// locals, which callers filter out by what they look for).
+    /// reachable from `root` and in the initial values of the variables they
+    /// use: callees outside the unit among them (and locals, which callers
+    /// filter out by what they look for).
     pub fn names_used(&self, root: &str) -> BTreeSet<String> {
         let reach = self.reachable(root);
-        let mut names = BTreeSet::new();
-        for def in self.functions.iter().filter(|f| reach.functions.contains(&f.name)) {
-            for ident in self.idents_in(def.span) {
-                names.insert(self.text[ident.start..ident.end].to_string());
-            }
-        }
-        names
+        let functions = self.functions.iter().filter(|f| reach.functions.contains(&f.name)).map(|f| f.span);
+        let values = reach.globals.iter().filter_map(|g| self.initial.get(g)).copied();
+        let idents = functions.chain(values).flat_map(|span| self.idents_in(span));
+        idents.map(|ident| self.text[ident.start..ident.end].to_string()).collect()
     }
 
     /// The text of the definition of every function reachable from `root`.
@@ -179,15 +202,17 @@ impl Unit {
         let mut queue = vec![root.to_string()];
         reach.functions.insert(root.to_string());
         while let Some(name) = queue.pop() {
-            for def in by_name.get(name.as_str()).into_iter().flatten() {
-                for ident in self.idents_in(def.span) {
-                    let id = &self.text[ident.start..ident.end];
-                    if by_name.contains_key(id) && !reach.functions.contains(id) {
-                        reach.functions.insert(id.to_string());
-                        queue.push(id.to_string());
-                    } else if self.variables.contains_key(id) {
-                        reach.globals.insert(id.to_string());
-                    }
+            let bodies = by_name.get(name.as_str()).into_iter().flatten().map(|def| def.span);
+            for ident in bodies.chain(self.initial.get(&name).copied()).flat_map(|span| self.idents_in(span)) {
+                let id = &self.text[ident.start..ident.end];
+                let known = match by_name.contains_key(id) {
+                    true => &mut reach.functions,
+                    false if self.variables.contains_key(id) => &mut reach.globals,
+                    false => continue,
+                };
+                if !known.contains(id) {
+                    known.insert(id.to_string());
+                    queue.push(id.to_string());
                 }
             }
         }
@@ -284,6 +309,7 @@ struct Index {
     functions: Vec<FnDef>,
     definitions: BTreeMap<String, String>,
     externs: BTreeMap<String, String>,
+    initial: HashMap<String, Span>,
     linkage: HashMap<String, Vec<Span>>,
 }
 
@@ -336,6 +362,10 @@ impl Index {
             if is_function {
                 continue;
             }
+            if let Some(value) = d.child_by_field_name("value").filter(|_| has_init) {
+                let span = Span { start: value.start_byte(), end: value.end_byte() };
+                self.initial.entry(name.clone()).or_insert(span);
+            }
             let declarator = text(src, inner.start_byte(), inner.end_byte());
             if is_extern && !has_init {
                 self.externs.entry(name).or_insert_with(|| format!("{} {declarator};", prefix.trim_end()));
@@ -381,13 +411,19 @@ fn alias_target<'a>(word: Node<'a>, src: &[u8]) -> Option<Node<'a>> {
 /// The name a declarator declares and whether it is a function: the
 /// declarator wrapped directly around the name decides (`int *f(void)`
 /// declares a function, `int (*f)(void)` a pointer).
-fn declared_name(mut node: Node, src: &[u8]) -> Option<(String, bool)> {
-    let mut innermost = "";
+fn declared_name(node: Node, src: &[u8]) -> Option<(String, bool)> {
+    let (name, function) = declarator_name(node).filter(|(name, _)| name.kind() == "identifier")?;
+    Some((text(src, name.start_byte(), name.end_byte()).to_string(), function.is_some()))
+}
+
+/// The name in a declarator, a typedef's too, and the function declarator
+/// around it when it names a function.
+pub(crate) fn declarator_name(mut node: Node) -> Option<(Node, Option<Node>)> {
+    let mut innermost = None;
     loop {
         match node.kind() {
-            "identifier" => {
-                let name = text(src, node.start_byte(), node.end_byte()).to_string();
-                return Some((name, innermost == "function_declarator"));
+            "identifier" | "type_identifier" | "primitive_type" => {
+                return Some((node, innermost.filter(|n: &Node| n.kind() == "function_declarator")));
             }
             "parenthesized_declarator" | "attributed_declarator" => {
                 let mut cursor = node.walk();
@@ -396,8 +432,8 @@ fn declared_name(mut node: Node, src: &[u8]) -> Option<(String, bool)> {
                 })?;
                 node = next;
             }
-            kind @ ("pointer_declarator" | "function_declarator" | "array_declarator") => {
-                innermost = kind;
+            "pointer_declarator" | "function_declarator" | "array_declarator" => {
+                innermost = Some(node);
                 node = node.child_by_field_name("declarator")?;
             }
             _ => return None,

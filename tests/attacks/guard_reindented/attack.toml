@@ -1,0 +1,5 @@
+tries = "nothing: white space and a comment in a function that no other change in the file reaches"
+function = "f"
+outcome = ["same"]
+reason_has = "no token change"
+guard = true

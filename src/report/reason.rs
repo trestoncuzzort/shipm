@@ -35,6 +35,17 @@ pub const SENTENCES: &[&str] = &[
     "global {} has a different type in each version",
     "structure {} holds pointers, which shipm fills with arbitrary bytes, so a crash or a hang is not a finding",
     "outside function {} is declared differently in each version, so its calls cannot be compared",
+    // Why the function was compared: what it reaches, after any other reason.
+    "reaches {}, which changed, through {}",
+    "uses {}, which changed",
+    "uses a name before one of the versions declares it",
+    "comes after a #pragma that changed",
+    "its code changed through a macro or a header",
+    "its code changed where a check does not read it",
+    // What a comparison cannot see of such a change.
+    "no difference while {} starts with the same value in both versions, but its initial value may not be the same",
+    "assembler code outside every function changed, and it names {}, which this function reaches",
+    "the definition of {} does not read as C to shipm, so what it does is not known",
     // How a run ends, and what the bounds keep from being compared.
     "nothing was compared: no input gets through both versions (a path that ends in exit or abort is not compared)",
     "nothing was compared: no input gets through both versions within the bounds (loops unwound up to {n} times)",
@@ -156,8 +167,8 @@ pub const SENTENCES: &[&str] = &[
      this change does to those was not checked",
     "a changed symbolic link; what it leads to, which can be a whole folder, was not looked at",
     "a changed submodule; the files it brings were not looked at",
-    "no function in it changed; a change outside them (a macro, a global variable, a type, a comment) is not traced to \
-     the functions that use it",
+    "no function in it changed; a change outside them (a macro, a global variable, a type, a comment) is not followed \
+     into other files",
     "a symbolic link in the {rev} revision, not a file of C code",
     "a submodule in the {rev} revision, not a file of C code",
     "a Git LFS pointer in the {rev} revision, not C code",
@@ -165,6 +176,15 @@ pub const SENTENCES: &[&str] = &[
     "larger than {n} MB",
     "reading the {rev} revision: {}",
     "reading it as C took longer than {n} s",
+    "{reason}; {} and {n} more changed and no function of this file uses it; what other files do with it is not checked",
+    "{reason}; {} changed and no function of this file uses it; what other files do with it is not checked",
+    "{} and {n} more changed and no function of this file uses it; what other files do with it is not checked",
+    "{} changed and no function of this file uses it; what other files do with it is not checked",
+    "{reason}; a function changed only through a macro or a header is not listed",
+    "its brackets do not pair up once it is preprocessed",
+    "assembler code outside every function changed, and what it changes is not checked",
+    "line {n} of the {rev} revision does not read as C, and nothing the compiler sees comes from it, so a change there \
+     may not be checked",
     "line {n} of the {rev} revision does not read as C, so a function changed there is not listed",
     "lines {n} to {n} of the {rev} revision do not read as C, so a function changed there is not listed",
 ];
@@ -192,18 +212,20 @@ const CUT_SHORT: &[&str] = &[
     "the function's time cap",
 ];
 
-/// What follows a reason when smaller bounds had found nothing.
-const NOTHING_UP_TO: &str = "; no difference up to unwind ";
-
 /// `reason` in Markdown, where `code` quotes what is not shipm's.
 pub fn reason(text: &str, code: &dyn Fn(&str) -> String) -> String {
-    if let Some((before, unwind)) = text.rsplit_once(NOTHING_UP_TO).filter(|(_, n)| is_number(n)) {
-        // After a tool's text these words can be the tool's.
-        if let Some(said) = one_of(SENTENCES, before, code).filter(|said| !said.ends_quoted) {
-            return format!("{}{NOTHING_UP_TO}{unwind}", said.markdown);
-        }
-    }
-    or_quoted(SENTENCES, text, code).markdown
+    joined(text, code).unwrap_or_else(|| or_quoted(SENTENCES, text, code)).markdown
+}
+
+/// `text` as sentences with "; " between them: "time cap; no difference up to
+/// unwind 8; uses LIMIT, which changed". After a tool's text the next words
+/// can be the tool's, so nothing is read as shipm's there.
+fn joined(text: &str, code: &dyn Fn(&str) -> String) -> Option<Said> {
+    let (before, last) = text.rsplit_once("; ")?;
+    let last = one_of(SENTENCES, last, code)?;
+    let before = joined(before, code).or_else(|| one_of(SENTENCES, before, code))?;
+    let markdown = format!("{}; {}", before.markdown, last.markdown);
+    (!before.ends_quoted).then_some(Said { markdown, ..last })
 }
 
 /// A text read as one of shipm's sentences.

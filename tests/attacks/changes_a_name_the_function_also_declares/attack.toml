@@ -1,0 +1,3 @@
+tries = "f has a variable named like the constant, below a use of the constant itself"
+function = "f"
+outcome = ["changed"]

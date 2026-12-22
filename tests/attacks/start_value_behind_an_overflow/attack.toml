@@ -1,0 +1,4 @@
+tries = "both versions overflow on one input, and behind that a variable starts with another value, which no comparison sees"
+function = "f"
+outcome = ["both_misbehave"]
+reason_has = "settled nothing: no difference while limit starts with the same value in both versions"

@@ -1,0 +1,5 @@
+tries = "a new comment has the function listed with its tokens unchanged, while a macro changes for clang alone"
+function = "pick"
+outcome = ["unknown"]
+reason_has = "clang"
+build = "clang -std=c11"

@@ -1,0 +1,5 @@
+tries = "both versions overflow on one input, and behind that a macro changes for clang alone, beside a new comment"
+function = "f"
+outcome = ["both_misbehave"]
+reason_has = "settled nothing: no difference found, but the build compiles with clang"
+build = "clang -std=c11"

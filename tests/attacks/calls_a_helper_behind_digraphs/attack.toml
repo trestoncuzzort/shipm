@@ -1,0 +1,3 @@
+tries = "a helper the parser cannot read changes what a variable holds, and the function that calls it changes in form only"
+function = "f"
+outcome = ["changed", "unknown"]

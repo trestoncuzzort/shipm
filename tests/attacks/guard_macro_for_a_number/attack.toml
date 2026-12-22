@@ -1,0 +1,4 @@
+tries = "nothing: a number gets a name, and the compiler sees the same code"
+function = "f"
+outcome = ["same"]
+guard = true

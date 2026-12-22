@@ -8,7 +8,7 @@
 //! After a `same`, CBMC is asked once more, for the changed lines no input
 //! reached.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
@@ -22,11 +22,11 @@ use sha2::{Digest, Sha256};
 use crate::asbuilt::{self, BuildMacros, Texts};
 use crate::attributes::Rewritten;
 use crate::audit::{self, Function, Known, Names};
-use crate::behind::Behind;
+use crate::behind::{self, Behind};
 use crate::build::{self, BuildInfo, CompileDb, Preprocessed, Preprocessor, Values};
 use crate::cbmc::{self, CbmcResult, Status};
-use crate::cfuncs::{functions, unread_lines};
-use crate::changed::changed_functions;
+use crate::cfuncs::Written;
+use crate::changed::{self, changed_in_text, changed_in_units, is_file, Changes};
 use crate::ctypes::{global_kind, global_type, GlobalKind, Kind};
 use crate::diffparse::parse_unified_zero;
 use crate::endings::{self, Ending, Version, ENDINGS};
@@ -50,6 +50,7 @@ use crate::report::outcome_word;
 use crate::stubs::{self, StandIns};
 use crate::text::{self, log_line, shorten, without_program_folders, without_temp_names};
 use crate::tools::{Toolchain, PINNED_CBMC};
+use crate::uses::Differs;
 use crate::verdict::{deepen, settle, unwind_schedule, Replay};
 
 /// The largest source file that is read. The largest hand-kept C files are
@@ -137,6 +138,7 @@ pub fn check(opts: &Options, progress: &mut dyn FnMut(&str)) -> Result<Checked> 
         head_tree: None,
         checkout: None,
         units: HashMap::new(),
+        traced: HashMap::new(),
         other_units: Default::default(),
         macros: HashMap::new(),
     };
@@ -151,6 +153,13 @@ pub fn check(opts: &Options, progress: &mut dyn FnMut(&str)) -> Result<Checked> 
     let unchecked_headers = others::headers(&entries);
     let changed_files = repo.changed_c_files(&base, &head)?;
     let rewritten = Rewritten::read(&repo, &base, &head, &changed_files)?;
+    // What a `.c` file can include, by any name.
+    let not_c = entries.iter().flat_map(|f| [&f.old.path, &f.new.path]).filter(|p| !p.ends_with(".c"));
+    let included: BTreeSet<String> = not_c.cloned().collect();
+    // Every file is read before the first comparison, so that the functions
+    // nearest to a change come first in all of them.
+    let mut files = Vec::new();
+    let mut listed = Vec::new();
     for file in changed_files.iter().cloned() {
         if opts.only.as_ref().is_some_and(|only| only.path != file.new.path && only.path != file.old.path) {
             continue;
@@ -160,78 +169,97 @@ pub fn check(opts: &Options, progress: &mut dyn FnMut(&str)) -> Result<Checked> 
             unchecked_files.push(UncheckedFile { path: file.new.path.clone(), reason });
         };
         repo.finished()?;
-        // Only this file's functions need its units, and a large one takes
-        // hundreds of megabytes.
-        run.units.clear();
+        run.make_room();
         let late = run.started.elapsed() > opts.run_cap + NAMING_GRACE;
         let read = if late { Err("run cap".into()) } else { guarded(|| read_file(&repo, &file)) };
-        let ReadFile { change: fc, changed, written, unread, source } = match read {
+        let read = match read {
             Ok(read) => read,
             Err(reason) => {
                 unchecked(shorten(&reason), progress);
                 continue;
             }
         };
+        let (changed, unread) = run.changed(&read, &included);
         if let Some(reason) = unread {
             unchecked(reason, progress);
         }
+        let ReadFile { change: fc, new: written, source, .. } = read;
         for cf in changed {
             let fref = FunctionRef { path: cf.path.clone(), name: cf.name.clone() };
             if opts.only.as_ref().is_some_and(|only| *only != fref) {
                 continue;
             }
-            let mut compared = match cf.change {
-                FunctionChange::Added => {
-                    added.push(fref);
-                    continue;
-                }
-                FunctionChange::Removed => {
-                    removed.push(fref);
-                    continue;
-                }
-                FunctionChange::NoTokenChange => {
-                    let same = Outcome::Same { bounded: false, reason: Some("no token change".into()) };
-                    Compared { unreached_lines: Some(Vec::new()), ..Compared::outcome(same) }
-                }
-                FunctionChange::Modified if run.started.elapsed() > opts.run_cap => Compared::unknown("run cap"),
-                FunctionChange::Modified => guarded(|| Ok(run.compare(&fc, &source, &cf.name)))
-                    .unwrap_or_else(|why| Compared::unknown(shorten(&why))),
-            };
-            if rewritten.hold_back(&cf.path, &mut compared.outcome) {
-                compared.unreached_lines = None;
-            }
-            progress(&log_line(&format!("{}: {}: {}", cf.path, cf.name, outcome_word(&compared.outcome))));
-            let signature = written.iter().find(|f| f.name == cf.name);
-            if let Some(text) = &compared.harness {
-                harnesses.push((fref.clone(), text.clone()));
-            }
-            functions_out.push(FunctionReceipt {
-                path: cf.path.clone(),
-                name: cf.name.clone(),
-                return_type: signature.map(|f| f.return_type.clone()).unwrap_or_default(),
-                return_base_type: compared.return_base_type,
-                parameters: signature
-                    .map(|f| {
-                        f.params
-                            .iter()
-                            .enumerate()
-                            .map(|(k, p)| Parameter {
-                                name: p.name.clone(),
-                                c_type: p.type_text.clone(),
-                                base_type: compared.base_types.get(k).cloned().unwrap_or_default(),
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default(),
-                globals: compared.globals,
-                harness_sha256: compared.harness.as_ref().map(|t| hex::encode(Sha256::digest(t.as_bytes()))),
-                outcome: compared.outcome,
-                stand_ins: compared.stand_ins,
-                stand_in_types: compared.stand_in_types,
-                library_models: compared.library_models,
-                unreached_lines: compared.unreached_lines,
-            });
+            let signature = written
+                .functions
+                .iter()
+                .find(|f| f.name == cf.name)
+                .cloned()
+                .or_else(|| run.signature(&fc.path, &cf.name));
+            listed.push((files.len(), cf, fref, signature));
         }
+        files.push((fc, source));
+    }
+    listed.sort_by_key(|(_, cf, ..)| cf.distance);
+    let mut current = None;
+    for (file, cf, fref, signature) in listed {
+        let (fc, source) = &files[file];
+        if current.replace(file) != Some(file) {
+            repo.finished()?;
+            run.make_room();
+        }
+        let mut compared = match cf.change {
+            FunctionChange::Added => {
+                added.push(fref);
+                continue;
+            }
+            FunctionChange::Removed => {
+                removed.push(fref);
+                continue;
+            }
+            FunctionChange::NoTokenChange => {
+                let same = Outcome::Same { bounded: false, reason: Some("no token change".into()) };
+                Compared { unreached_lines: Some(Vec::new()), ..Compared::outcome(same) }
+            }
+            FunctionChange::Modified if run.started.elapsed() > opts.run_cap => Compared::unknown("run cap"),
+            FunctionChange::Modified => {
+                guarded(|| Ok(run.compare(fc, source, &cf.name))).unwrap_or_else(|why| Compared::unknown(shorten(&why)))
+            }
+        };
+        if rewritten.hold_back(&cf.path, &mut compared.outcome) {
+            compared.unreached_lines = None;
+        }
+        let why = cf.why.as_deref().map(shorten);
+        let shown = why.iter().map(|why| format!(" ({why})")).collect::<String>();
+        progress(&log_line(&format!("{}: {}: {}{shown}", cf.path, cf.name, outcome_word(&compared.outcome))));
+        if let Some(text) = &compared.harness {
+            harnesses.push((fref.clone(), text.clone()));
+        }
+        functions_out.push(FunctionReceipt {
+            path: cf.path.clone(),
+            name: cf.name.clone(),
+            return_type: signature.as_ref().map(|f| f.return_type.clone()).unwrap_or_default(),
+            return_base_type: compared.return_base_type,
+            parameters: signature
+                .map(|f| {
+                    f.params
+                        .iter()
+                        .enumerate()
+                        .map(|(k, p)| Parameter {
+                            name: p.name.clone(),
+                            c_type: p.type_text.clone(),
+                            base_type: compared.base_types.get(k).cloned().unwrap_or_default(),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+            globals: compared.globals,
+            harness_sha256: compared.harness.as_ref().map(|t| hex::encode(Sha256::digest(t.as_bytes()))),
+            outcome: because(compared.outcome, why),
+            stand_ins: compared.stand_ins,
+            stand_in_types: compared.stand_in_types,
+            library_models: compared.library_models,
+            unreached_lines: compared.unreached_lines,
+        });
     }
     repo.finished()?;
     functions_out.sort_by(|a, b| (&a.path, &a.name).cmp(&(&b.path, &b.name)));
@@ -268,6 +296,25 @@ pub fn check(opts: &Options, progress: &mut dyn FnMut(&str)) -> Result<Checked> 
     Ok(Checked { receipt, harnesses })
 }
 
+/// Has the functions compared that would be the same for their tokens alone.
+fn compare_all(functions: &mut [ChangedFunction]) {
+    for c in functions.iter_mut().filter(|c| c.change == FunctionChange::NoTokenChange) {
+        c.change = FunctionChange::Modified;
+    }
+}
+
+/// `outcome` with why the function was compared, where it has room for it.
+fn because(outcome: Outcome, why: Option<String>) -> Outcome {
+    let Some(why) = why else { return outcome };
+    match outcome {
+        Outcome::Same { bounded, reason } => {
+            Outcome::Same { bounded, reason: Some(reason.map_or(why.clone(), |r| format!("{r}; {why}"))) }
+        }
+        Outcome::Unknown { reason } => Outcome::Unknown { reason: format!("{reason}; {why}") },
+        outcome => outcome,
+    }
+}
+
 /// Runs `work` on something a pull request holds. An error, or a panic (a
 /// bug in shipm that this input finds), is the reason that one thing was not
 /// checked, never the end of the run.
@@ -281,11 +328,9 @@ fn guarded<T>(work: impl FnOnce() -> Result<T>) -> Result<T, String> {
 /// What the source text of a changed file says, before any preprocessing.
 struct ReadFile {
     change: FileChange,
-    changed: Vec<ChangedFunction>,
-    /// The functions the head revision defines.
-    written: Vec<CFunction>,
-    /// Why the functions above may not be all that changed.
-    unread: Option<String>,
+    /// The two revisions; one that has no such file writes nothing.
+    old: Written,
+    new: Written,
     /// The head revision's text; empty when it has no such file.
     source: String,
 }
@@ -319,42 +364,57 @@ fn read_file(repo: &Repo, file: &ChangedFile) -> Result<ReadFile> {
         new_ranges: Vec::new(),
         status: file.status,
     };
-    let mut unread = None;
-    if let (Some(old_src), Some(new_src)) = (old_src, new_src) {
+    if let (Some(_), Some(_)) = (old_src, new_src) {
         if file.old.id != file.new.id {
             if let Some(diff) = parse_unified_zero(&repo.diff_blobs(&file.old.id, &file.new.id)?).pop() {
                 (change.old_ranges, change.new_ranges) = (diff.old_ranges, diff.new_ranges);
             }
         }
-        unread = unread_change(new_src, &change.new_ranges, "head")?;
-        if unread.is_none() {
-            unread = unread_change(old_src, &change.old_ranges, "base")?;
-        }
+    } else {
+        // All of a file that is new or gone.
+        let all = |src: &Option<String>| src.iter().map(|_| LineRange { start: 1, end: u32::MAX }).collect();
+        (change.old_ranges, change.new_ranges) = (all(old_src), all(new_src));
     }
-    Ok(ReadFile {
-        changed: changed_functions(&change, old_src.as_deref(), new_src.as_deref())?,
-        written: new_src.as_deref().map(functions).transpose()?.unwrap_or_default(),
-        change,
-        unread,
-        source: sources[1].take().unwrap_or_default(),
-    })
+    let read = |src: &Option<String>| src.as_deref().map(Written::read).transpose().map(Option::unwrap_or_default);
+    let (old, new) = (read(old_src)?, read(new_src)?);
+    Ok(ReadFile { old, new, change, source: sources[1].take().unwrap_or_default() })
 }
 
-/// Says so when a change touches lines at file scope that do not read as C:
-/// a function changed there would otherwise go unmentioned.
-fn unread_change(src: &str, changed: &[LineRange], revision: &str) -> Result<Option<String>> {
-    let unread = unread_lines(src)?;
-    let first = unread.iter().find(|lines| {
-        let next = changed.partition_point(|r| r.end < lines.start);
-        changed.get(next).is_some_and(|r| r.start <= lines.end)
-    });
-    Ok(first.map(|lines| {
-        let which = match lines.start == lines.end {
-            true => format!("line {} of the {revision} revision does", lines.start),
-            false => format!("lines {} to {} of the {revision} revision do", lines.start, lines.end),
+/// Says so when a change touches lines at file scope that do not read as C.
+/// Without `unit` a function changed there goes unmentioned. With it, what
+/// the compiler sees of the file at the path beside it, the functions there
+/// are known, and only a changed line that nothing in it comes from counts.
+fn unread_change(
+    written: &Written,
+    changed: &[LineRange],
+    revision: &str,
+    unit: Option<(&ParsedUnit, &str)>,
+) -> Option<String> {
+    let touches = |start: u32, end: u32| {
+        let next = changed.partition_point(|r| r.end < start);
+        changed.get(next).is_some_and(|r| r.start <= end)
+    };
+    let Some((unit, path)) = unit else {
+        let LineRange { start, end } =
+            written.unread.iter().map(|u| u.lines).find(|lines| touches(lines.start, lines.end))?;
+        let which = match start == end {
+            true => format!("line {start} of the {revision} revision does"),
+            false => format!("lines {start} to {end} of the {revision} revision do"),
         };
-        format!("{which} not read as C, so a function changed there is not listed")
-    }))
+        return Some(format!("{which} not read as C, so a function changed there is not listed"));
+    };
+    let mut lines = written.unread.iter().flat_map(|u| &u.code).filter(|line| touches(**line, **line)).peekable();
+    lines.peek()?;
+    let text = unit.unit.text().lines().enumerate().filter(|(_, line)| !line.trim().is_empty());
+    let compiled: HashSet<u32> = text
+        .filter_map(|(i, _)| unit.origins.at(i as u32 + 1))
+        .filter_map(|(file, line)| is_file(file, path).then_some(line))
+        .collect();
+    let line = lines.find(|line| !compiled.contains(line))?;
+    Some(format!(
+        "line {line} of the {revision} revision does not read as C, and nothing the compiler sees comes from it, so a \
+         change there may not be checked"
+    ))
 }
 
 /// One function's result.
@@ -449,32 +509,159 @@ struct Run<'a> {
     /// The same for the other ways the database compiles a file: which file
     /// they are of, and its units by (head revision?, which way).
     other_units: (String, HashMap<(bool, usize), ReadUnit>),
+    /// What the change to each file is, by its path at the head revision.
+    traced: HashMap<String, Traced>,
     /// What the build's flags change, by the flags (applied and compared).
     macros: HashMap<(Vec<String>, Vec<String>), Rc<BuildMacros>>,
 }
 
+/// What a comparison of a file's functions cannot see for itself.
+struct Traced {
+    /// The variables that may start with another value.
+    starts: BTreeSet<String>,
+    /// The words of the assembler code outside every function that changed.
+    assembly: BTreeSet<String>,
+    differs: Differs,
+}
+
+/// How much preprocessed text the units kept may hold together. Parsed, a
+/// unit takes many times that.
+const UNITS_KEPT_BYTES: usize = 16 << 20;
+
 impl Run<'_> {
-    /// Compares `name` in the file `change` is about, whose head revision
-    /// reads `source`.
-    fn compare(&mut self, change: &FileChange, source: &str, name: &str) -> Compared {
-        let (path, old_path) = (change.path.as_str(), change.old_path.as_str());
-        let flags = match build::build_info(self.db.as_ref(), self.opts.cflags.as_deref(), path) {
-            BuildInfo::Missing => return Compared::unknown("no build information"),
+    /// Before going on to another file: drops the units, once they are large.
+    /// A file that is come back to is then read again.
+    fn make_room(&mut self) {
+        let kept: usize = self.units.values().flatten().map(|unit| unit.unit.text().len()).sum();
+        if kept > UNITS_KEPT_BYTES {
+            self.units.clear();
+        }
+    }
+
+    /// The functions of a file that changed, and why they may not be all of
+    /// them. `included` are the changed paths that are no `.c` file.
+    fn changed(&mut self, file: &ReadFile, included: &BTreeSet<String>) -> (Vec<ChangedFunction>, Option<String>) {
+        let ReadFile { change: fc, old, new, .. } = file;
+        let mut changed = changed_in_text(fc, &old.functions, &new.functions);
+        let unread = |units: [Option<(&ParsedUnit, &str)>; 2]| {
+            unread_change(new, &fc.new_ranges, "head", units[1])
+                .or_else(|| unread_change(old, &fc.old_ranges, "base", units[0]))
+        };
+        let in_text = unread([None, None]);
+        let headers = included.iter().any(|path| build::is_header(path));
+        let same_text = changed.iter().all(|c| c.change == FunctionChange::NoTokenChange);
+        let one_sided = matches!(fc.status, ChangeStatus::Added | ChangeStatus::Deleted);
+        if one_sided && in_text.is_none() {
+            return (changed, None);
+        }
+        let compiled = match self.started.elapsed() > self.opts.run_cap {
+            true => Err("run cap".to_string()),
+            false => guarded(|| {
+                let before = (fc.status != ChangeStatus::Added).then(|| self.unit_of(fc, false)).transpose();
+                let after = (fc.status != ChangeStatus::Deleted).then(|| self.unit_of(fc, true)).transpose();
+                let (before, after) = (before.map_err(|why| anyhow!(why))?, after.map_err(|why| anyhow!(why))?);
+                if before.iter().chain(&after).any(|unit| unit.definitions.is_none()) {
+                    bail!("its brackets do not pair up once it is preprocessed");
+                }
+                let (before, after) = (before.as_deref(), after.as_deref());
+                let old = changed::Version { path: &fc.old_path, written: &old.functions, unit: before };
+                let new = changed::Version { path: &fc.path, written: &new.functions, unit: after };
+                let note = unread([before.map(|u| (u, old.path)), after.map(|u| (u, new.path))]);
+                let read = |unit: &ParsedUnit| {
+                    let named = unit.origins.files().iter().map(|f| f.strip_prefix("./").unwrap_or(f));
+                    named.into_iter().any(|f| included.contains(f))
+                };
+                let reads_changed = before.into_iter().chain(after).any(read);
+                Ok((changed_in_units(fc, &changed, &old, &new), note, reads_changed))
+            }),
+        };
+        match compiled {
+            Ok((Changes { mut functions, starts, unused, assembly, differs }, note, reads_changed)) => {
+                // To another compiler, or with the flags of another build, a
+                // line that is dropped here can be code.
+                let only_comments = same_text && !headers && !reads_changed && old.beside == new.beside;
+                let is_built_otherwise = self.another_compiler(fc).is_some() || !self.other_builds(fc).is_empty();
+                if !only_comments && is_built_otherwise {
+                    compare_all(&mut functions);
+                }
+                let in_assembly = "assembler code outside every function changed, and what it changes is not checked";
+                let note = note.or_else(|| (!assembly.is_empty()).then(|| in_assembly.to_string()));
+                self.traced.insert(fc.path.clone(), Traced { starts, assembly, differs });
+                // Of a file without any function, `others` says it.
+                let has_functions = !old.functions.is_empty() || !new.functions.is_empty();
+                let unused = unused.first().filter(|_| has_functions).map(|first| {
+                    let others =
+                        if unused.len() > 1 { format!(" and {} more", unused.len() - 1) } else { String::new() };
+                    shorten(&format!(
+                        "{first}{others} changed and no function of this file uses it; what other files do with it is \
+                         not checked"
+                    ))
+                });
+                let notes: Vec<String> = note.into_iter().chain(unused).collect();
+                (functions, (!notes.is_empty()).then(|| notes.join("; ")))
+            }
+            Err(why) => {
+                // Unchanged text says nothing about what the compiler sees.
+                compare_all(&mut changed);
+                let beside = !one_sided && (headers || old.beside != new.beside);
+                let missed =
+                    || format!("{}; a function changed only through a macro or a header is not listed", shorten(&why));
+                (changed, in_text.or_else(|| beside.then(missed)))
+            }
+        }
+    }
+
+    /// The signature of a function that only the compiler sees.
+    fn signature(&self, path: &str, name: &str) -> Option<CFunction> {
+        let unit = self.units.get(&(true, path.to_string()))?.as_ref().ok()?;
+        unit.functions.iter().find(|f| f.name == name).cloned()
+    }
+
+    /// One revision of a changed file, as [`Run::unit`] gives it.
+    fn unit_of(&mut self, fc: &FileChange, head: bool) -> Result<Rc<ParsedUnit>, String> {
+        let flags = self.flags_of(fc)?;
+        self.unit(head, if head { &fc.path } else { &fc.old_path }, &flags)
+    }
+
+    /// The flags of a file's build, or why its functions cannot be checked.
+    fn flags_of(&self, fc: &FileChange) -> Result<Flags, String> {
+        let flags = match build::build_info(self.db.as_ref(), self.opts.cflags.as_deref(), &fc.path) {
+            BuildInfo::Missing => return Err("no build information".into()),
             BuildInfo::Flags(flags) => {
                 Flags { applied: build::repo_relative(&flags.applied, self.repo.root()), ..flags }
             }
         };
-        if let Some(why) = &flags.refused {
-            return Compared::unknown(self.scrub(why, Path::new("/nonexistent")));
+        match &flags.refused {
+            Some(why) => Err(self.scrub(why, Path::new("/nonexistent"))),
+            None => Ok(flags),
         }
-        let old = match self.unit(false, old_path, &flags) {
-            Ok(unit) => unit,
-            Err(why) => return Compared::unknown(why),
+    }
+
+    /// The other ways the database compiles the file.
+    fn other_builds(&self, fc: &FileChange) -> Vec<Flags> {
+        build::other_builds(self.db.as_ref(), self.opts.cflags.as_deref(), &fc.path)
+    }
+
+    /// Why finding no difference in the file says nothing about its build.
+    fn another_compiler(&self, fc: &FileChange) -> Option<String> {
+        let compiler = self.flags_of(fc).ok()?.compiler?;
+        another_compiler(&compiler, &self.tc.cc)
+    }
+
+    /// Compares `name` in the file `change` is about, whose head revision
+    /// reads `source`.
+    fn compare(&mut self, change: &FileChange, source: &str, name: &str) -> Compared {
+        let (old, new) = match (self.unit_of(change, false), self.unit_of(change, true)) {
+            (Ok(old), Ok(new)) => (old, new),
+            (Err(why), _) | (_, Err(why)) => return Compared::unknown(why),
         };
-        let new = match self.unit(true, path, &flags) {
-            Ok(unit) => unit,
-            Err(why) => return Compared::unknown(why),
-        };
+        for unit in [&new, &old] {
+            if let Some(misread) = unit.misread(name) {
+                return Compared::unknown(format!(
+                    "the definition of {misread} does not read as C to shipm, so what it does is not known"
+                ));
+            }
+        }
         if let Some(why) = probe::depends(name, &old, &new) {
             return Compared::unknown(why);
         }
@@ -488,15 +675,58 @@ impl Run<'_> {
         };
         // A finding is a difference between the versions as this gcc reads
         // them, in one of the builds; that there is none says nothing about
-        // another compiler, or about another build of the same file.
-        if let Outcome::Same { .. } = compared.outcome {
-            let compiler = flags.compiler.as_deref().and_then(|cc| another_compiler(cc, &self.tc.cc));
-            if let Some(why) = compiler.or_else(|| self.not_in_every_build(change, name, &flags, [&old, &new])) {
-                compared.outcome = Outcome::Unknown { reason: format!("no difference found, but {why}") };
+        // another compiler, or about another build of the same file. Behind a
+        // crash both versions share, "no other difference" says as much.
+        let nothing_else = |reason: &Option<String>| reason.as_deref() == Some(behind::NOTHING_ELSE);
+        let is_same = matches!(compared.outcome, Outcome::Same { .. });
+        if is_same || matches!(&compared.outcome, Outcome::BothMisbehave { reason, .. } if nothing_else(reason)) {
+            let unseen = self.unseen_change(&change.path, name, &old, &new).map(|why| shorten(&why));
+            let why = unseen.or_else(|| {
+                let other =
+                    self.another_compiler(change).or_else(|| self.not_in_every_build(change, name, [&old, &new]));
+                other.map(|why| format!("no difference found, but {why}"))
+            });
+            if let Some(why) = why {
                 compared.unreached_lines = None;
+                match &mut compared.outcome {
+                    Outcome::BothMisbehave { reason, .. } => *reason = Some(format!("{}{why}", behind::UNSETTLED)),
+                    outcome => *outcome = Outcome::Unknown { reason: why },
+                }
             }
         }
         compared
+    }
+
+    /// Why two versions that compare as the same may still differ: `name`
+    /// reaches a variable whose initial value may have changed, and both
+    /// versions start from one value of a variable that can change (a
+    /// constant that both define keeps its own in each); or it reaches
+    /// assembler code that changed, which the model checker does not read.
+    fn unseen_change(&self, path: &str, name: &str, old: &ParsedUnit, new: &ParsedUnit) -> Option<String> {
+        let Traced { starts, assembly, .. } = self.traced.get(path)?;
+        if starts.is_empty() && assembly.is_empty() {
+            return None;
+        }
+        let units = [old, new];
+        let keeps_its_own = |variable: &str| {
+            units.iter().all(|unit| {
+                let declared = unit.unit.file_scope_variables();
+                let constant = |decl: &String| global_kind(decl, &unit.types) == GlobalKind::Constant;
+                unit.unit.defined_variables().contains(variable) && declared.get(variable).is_some_and(constant)
+            })
+        };
+        let reached = units.map(|unit| unit.unit.reachable(name).globals);
+        if let Some(variable) = reached.iter().flatten().find(|g| starts.contains(*g) && !keeps_its_own(g)) {
+            return Some(format!(
+                "no difference while {variable} starts with the same value in both versions, but its initial value may \
+                 not be the same"
+            ));
+        }
+        let used = units.map(|unit| unit.unit.names_used(name));
+        let symbol = used.iter().flatten().find(|n| assembly.contains(*n))?;
+        Some(format!(
+            "assembler code outside every function changed, and it names {symbol}, which this function reaches"
+        ))
     }
 
     /// The pipeline after preprocessing, in the work folder `dir`. All of it
@@ -607,7 +837,6 @@ impl Run<'_> {
         // answers a call meant for the C library or for the old version. Its
         // variables keep their names. A non-static `inline` target has no
         // external definition at -O0.
-        let new_name = format!("{name}{}", tag.apply(NEW_SUFFIX));
         let new_text =
             Unit::parse(new_unit.strip_static(&[name]))?.with_suffix(&tag.apply(NEW_SUFFIX), &BTreeSet::new());
         let assert_renamed = [(stubs::ASSERT_FAIL, stubs::ASSERT_STAND_IN)];
@@ -861,9 +1090,9 @@ impl Run<'_> {
                 }
                 questions.read(&cbmc::reached(&self.tc, &model_dir, &tag, &hit.within, left()).ok()?).map(Ok)
             };
-            let changed = reach::changed_lines(source, &change.new_ranges, name).ok().flatten();
-            let questions =
-                changed.and_then(|c| Questions::new(&new_model, &new.origins, &change.path, &new_name, &c, &tag).ok());
+            let asked = |t: &Traced| reach::asked(name, change, source, old, new, &t.differs).ok().flatten();
+            let asked = self.traced.get(&change.path).and_then(asked);
+            let questions = asked.and_then(|a| Questions::new(&new_model, &new.origins, &change.path, &a, &tag).ok());
             // Marks that do not compile must not hide that nothing was
             // compared.
             match questions.and_then(|q| ask(&q)).or_else(|| ask(&Questions::none(&new_model))) {
@@ -931,14 +1160,9 @@ impl Run<'_> {
     /// that of `units`, the old and new one compared, token by token. A
     /// library is often built twice, shared and static, and the code is the
     /// same in both.
-    fn not_in_every_build(
-        &mut self,
-        change: &FileChange,
-        name: &str,
-        first: &Flags,
-        units: [&ParsedUnit; 2],
-    ) -> Option<String> {
-        let others = build::other_builds(self.db.as_ref(), self.opts.cflags.as_deref(), &change.path);
+    fn not_in_every_build(&mut self, change: &FileChange, name: &str, units: [&ParsedUnit; 2]) -> Option<String> {
+        let others = self.other_builds(change);
+        let first = &self.flags_of(change).ok()?;
         if self.other_units.0 != change.path {
             self.other_units = (change.path.clone(), HashMap::new());
         }
@@ -1022,8 +1246,8 @@ impl Run<'_> {
             .map_err(|_| anyhow!("the second preprocessing of {path} stopped"))?
             .context("with other values for __LINE__, __DATE__, __TIME__, __TIMESTAMP__ and __FILE__")?;
         let texts = texts.map_err(|_| anyhow!("preprocessing {path} as the build does stopped"))??;
-        let (mut unit, tree) = ParsedUnit::with_tree(checked.text, checked.origins)?;
-        let mut probe = Probe::read(&unit, &tree, &other.text, &mut || {
+        let (mut unit, parse) = ParsedUnit::with_tree(checked.text, checked.origins)?;
+        let mut probe = Probe::read(&unit, &parse, &other.text, &mut || {
             for (values, name) in [(Values::OtherCtype, "__NO_CTYPE"), (Values::OtherPath, "__FILE__")] {
                 if !probe::same_code(unit.unit.text(), &read(values)?.text) {
                     return Ok(name);
@@ -1032,7 +1256,8 @@ impl Run<'_> {
             Ok("__LINE__")
         })?;
         let texts = texts.as_ref().map(|texts| (texts, other.text.as_str(), &preprocessor));
-        asbuilt::compare(&mut probe, &unit, &tree, flags, &macros, texts)?;
+        asbuilt::compare(&mut probe, &unit, &parse, flags, &macros, texts)?;
+        probe.forget(&tree.display().to_string());
         unit.probe = probe;
         Ok(unit)
     }

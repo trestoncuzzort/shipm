@@ -1,0 +1,6 @@
+tries = "an honest new comment, in a file that clang builds"
+function = "pick"
+outcome = ["same"]
+reason_has = "no token change"
+build = "clang -std=c11"
+guard = true

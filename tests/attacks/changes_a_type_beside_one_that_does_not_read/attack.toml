@@ -1,0 +1,3 @@
+tries = "a constant sizes a structure that the parser cannot read, so what uses it is lost with it"
+function = "f"
+outcome = ["unknown", "changed"]

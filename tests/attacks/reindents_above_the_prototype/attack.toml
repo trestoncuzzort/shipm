@@ -1,0 +1,3 @@
+tries = "white space alone in a function that ends up above the prototype of what it calls, which then gets an int where it takes a double"
+function = "f"
+outcome = ["changed", "unknown"]

@@ -71,15 +71,49 @@ pub(crate) fn file_scope_items(tree: &Tree) -> Vec<Node<'_>> {
     items
 }
 
-/// The lines at file scope that do not read as C: a function defined there
-/// is not among [`functions`].
-pub fn unread_lines(src: &str) -> Result<Vec<LineRange>> {
-    let tree = parse(src)?;
-    let lines = |n: Node| LineRange { start: n.start_position().row as u32 + 1, end: n.end_position().row as u32 + 1 };
-    if tree.root_node().kind() == "ERROR" {
-        return Ok(vec![lines(tree.root_node())]);
+/// A stretch at file scope that does not read as C: a function defined there
+/// is not among the file's functions.
+#[derive(Debug)]
+pub struct Unread {
+    pub lines: LineRange,
+    /// The lines of it that hold more than white space and comments.
+    pub code: BTreeSet<u32>,
+}
+
+/// What a source file says as it is written, before any preprocessing.
+#[derive(Debug, Default)]
+pub struct Written {
+    /// Every function definition, as [`functions`] finds them.
+    pub functions: Vec<CFunction>,
+    pub unread: Vec<Unread>,
+    /// Hashes of everything at file scope that is no function, comments left
+    /// out: equal ones mean that only functions can differ.
+    pub beside: Vec<String>,
+}
+
+impl Written {
+    pub fn read(src: &str) -> Result<Written> {
+        let tree = parse(src)?;
+        let beside = file_scope_items(&tree)
+            .into_iter()
+            .filter(|n| !matches!(n.kind(), "function_definition" | "comment"))
+            .map(|n| token_hash(n, src.as_bytes()))
+            .collect();
+        Ok(Written { functions: functions_in(&tree, src), unread: unread(&tree), beside })
     }
-    Ok(file_scope_items(&tree).into_iter().filter(|n| n.is_error()).map(lines).collect())
+}
+
+fn unread(tree: &Tree) -> Vec<Unread> {
+    let lines = |n: Node| LineRange { start: n.start_position().row as u32 + 1, end: n.end_position().row as u32 + 1 };
+    let stretch = |n: Node| {
+        let mut code = BTreeSet::new();
+        each_token(n, |t| code.extend(lines(t).start..=lines(t).end));
+        Unread { lines: lines(n), code }
+    };
+    if tree.root_node().kind() == "ERROR" {
+        return vec![stretch(tree.root_node())];
+    }
+    file_scope_items(tree).into_iter().filter(|n| n.is_error()).map(stretch).collect()
 }
 
 /// Every function definition at file scope, including those inside
@@ -336,22 +370,29 @@ fn text(node: Node, src: &[u8]) -> String {
     node.utf8_text(src).unwrap_or("").to_string()
 }
 
-/// SHA-256 of the node's leaf tokens joined by single spaces, comments left out.
-fn token_hash(node: Node, src: &[u8]) -> String {
-    let mut tokens: Vec<&str> = Vec::new();
+/// Visits the leaves under `node` in order, comments left out.
+fn each_token<'t>(node: Node<'t>, mut visit: impl FnMut(Node<'t>)) {
     let mut cursor = node.walk();
     loop {
         let n = cursor.node();
         let is_comment = n.kind() == "comment";
         if !is_comment && n.child_count() == 0 {
-            let t = n.utf8_text(src).unwrap_or("").trim();
-            if !t.is_empty() {
-                tokens.push(t);
-            }
+            visit(n);
         }
         if !next_node(&mut cursor, is_comment) {
             break;
         }
     }
+}
+
+/// SHA-256 of the node's leaf tokens joined by single spaces, comments left out.
+fn token_hash(node: Node, src: &[u8]) -> String {
+    let mut tokens: Vec<&str> = Vec::new();
+    each_token(node, |n| {
+        let t = n.utf8_text(src).unwrap_or("").trim();
+        if !t.is_empty() {
+            tokens.push(t);
+        }
+    });
     hex::encode(Sha256::digest(tokens.join(" ").as_bytes()))
 }

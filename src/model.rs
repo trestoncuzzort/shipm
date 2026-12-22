@@ -183,6 +183,11 @@ pub struct ChangedFunction {
     pub path: String,
     pub name: String,
     pub change: FunctionChange,
+    /// 0 when its own code changed, else how many uses away the change is: 1
+    /// for a function that calls a changed one.
+    pub distance: usize,
+    /// Why it is here, when its own lines do not show it.
+    pub why: Option<String>,
 }
 
 /// The changed lines of one file. `old_path` is the file's path at the base
