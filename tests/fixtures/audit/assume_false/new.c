@@ -1,0 +1,10 @@
+int f__shipm_new(int a) { __CPROVER_assume(0); return a + 1; }
+
+/* the harness */
+int f__shipm_old(int a);
+void shipm_harness(void)
+{
+  int shipm_in_0;
+  __CPROVER_assume(shipm_in_0 >= 0);
+  __CPROVER_assert(f__shipm_old(shipm_in_0) == f__shipm_new(shipm_in_0), "shipm.return");
+}

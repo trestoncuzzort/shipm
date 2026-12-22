@@ -1,5 +1,6 @@
 //! shipm: differential checking of the functions a pull request changes.
 
+pub mod audit;
 pub mod build;
 pub mod cbmc;
 pub mod cfuncs;
@@ -14,6 +15,7 @@ pub mod github;
 pub mod harness;
 pub mod mcp;
 pub mod model;
+pub mod names;
 pub mod origin;
 pub mod parsed;
 pub mod receipt;
