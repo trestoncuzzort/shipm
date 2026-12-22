@@ -244,8 +244,8 @@ fn both_misbehave_reads_as_kept_not_as_wrong() {
     let text = markdown(&receipt(vec![function("at", outcome)]));
     assert!(
         text.contains(&format!(
-            "- `at` in `src/a.c`: both versions fail `{sanitizer}` for `i = 9`; not a difference, and it matters \
-             only if a caller can pass this input."
+            "- `at` in `src/a.c`: both versions fail `{sanitizer}` for `i = 9`; what they do after it is not compared, \
+             and it matters only if a caller can pass this input."
         )),
         "{text}"
     );
@@ -261,8 +261,8 @@ fn both_misbehave_reads_as_kept_not_as_wrong() {
     let text = markdown(&receipt(vec![function("at", outcome)]));
     assert!(
         text.contains(&format!(
-            "- `at` in `src/a.c`: both versions fail `{sanitizer}` with the stand-ins' answers; not a difference, and \
-             it matters only if a caller can pass this input and the outside code can answer so."
+            "- `at` in `src/a.c`: both versions fail `{sanitizer}` with the stand-ins' answers; what they do after it \
+             is not compared, and it matters only if a caller can pass this input and the outside code can answer so."
         )),
         "{text}"
     );
@@ -701,7 +701,7 @@ fn two_versions_that_go_wrong_in_different_ways_are_told_apart() {
     // The same failure on another line is one failure: every edit moves the lines.
     let moved = OVERFLOW.replace("a.c:7", "a.c:8");
     let line = failing(OVERFLOW, &moved);
-    assert!(line.contains(&format!("both versions fail `{moved}`; not a difference")), "{line}");
+    assert!(line.contains(&format!("both versions fail `{moved}`; what they do after it is not compared")), "{line}");
 }
 
 #[test]

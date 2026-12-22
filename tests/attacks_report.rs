@@ -81,7 +81,7 @@ fn text_errno_and_a_hang_read_as_what_they_are() {
             "guard_adds_one_to_an_answer",
             vec![
                 ": both versions fail `UndefinedBehaviorSanitizer: signed integer overflow",
-                " with the stand-ins' answers; not a difference",
+                " with the stand-ins' answers; what they do after it is not compared",
             ],
         ),
     ];

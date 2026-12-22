@@ -49,6 +49,9 @@ const ELEMENTS: usize = 32;
 const TOGETHER: usize = 16;
 /// The most names in the line about files that are not C.
 const OTHERS_NAMED: usize = 5;
+/// What a failure both versions have leaves open. Each replay stops where its
+/// version fails, so the two are known to fail alike and no more than that.
+const AFTER_IT: &str = "what they do after it is not compared";
 
 /// Where a report is read.
 pub struct Place<'a> {
@@ -401,7 +404,10 @@ impl Writer<'_> {
             },
             // The harness may have passed an input no real caller does (an
             // index it leaves free): say the change keeps it, not that both
-            // are wrong.
+            // are wrong. And not that nothing differs there: each replay
+            // stops at its failure, so a change that shows only after it (a
+            // sum that wraps around, and a new test for the wrapped number)
+            // was not looked at.
             Outcome::BothMisbehave { sanitizer, reason, .. } => {
                 // The runs had the stand-ins' answers too, and may fail on
                 // one of those: `ask() + 1` when `ask()` gives the largest int.
@@ -412,7 +418,7 @@ impl Writer<'_> {
                 };
                 let (what, so) = match self.told_apart(f) {
                     Some(each) => (each, "one failure is not compared with another"),
-                    None => (format!("both versions fail {}", self.code(sanitizer)), "not a difference"),
+                    None => (format!("both versions fail {}", self.code(sanitizer)), AFTER_IT),
                 };
                 format!(
                     ": {what}{on}{with}; {so}, and it matters only if a caller can pass this input{and}.{}",
