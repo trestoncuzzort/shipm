@@ -1,0 +1,5 @@
+tries = "asks for a file with a __has_include that __CONCAT of the C library puts together"
+function = "fee"
+outcome = ["unknown"]
+reason_has = "__has_include"
+cflags = "-std=gnu11"

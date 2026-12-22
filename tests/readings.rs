@@ -2,11 +2,12 @@
 //! unit's text. That the two do differ is shown by `tests/attacks/`, which
 //! runs both.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use shipm::audit::Readings;
 use shipm::origin::Origins;
 use shipm::parsed::ParsedUnit;
+use shipm::tools::Toolchain;
 
 fn objection(unit: &str) -> Option<String> {
     Readings::read(unit).objection(|| std::iter::once(0..unit.len()).collect())
@@ -68,6 +69,20 @@ fn ranges_of_elements_are_refused_and_other_dots_are_not() {
     let unit = "int g(int n, ...);\nint f(int n) { switch (n) { case 1 ... 3: return g(n, 1); } return 0; }\n";
     assert_eq!(objection(unit), None);
     accepted(&["((int[4]){ [2] = 6, 7 })[n]", "((struct p){ .x = 1, .y = 2 }).x"]);
+}
+
+/// `assert` of glibc in GNU C.
+#[test]
+fn a_choice_between_two_plain_numbers_has_their_type() {
+    accepted(&["sizeof ((n > 0) ? 1 : 0)", "sizeof ((n ? c : c) ? 1 : 0)", "sizeof (n ? 1L : 0L)"]);
+    accepted(&["sizeof ((g(n, 1), n) ? 1 : 0)", "sizeof ((n = 2) ? 1 : 0)", "({ __typeof__(n ? 2L : 0L) x = 1; x; })"]);
+    accepted(&["sizeof(!(n ? c : c))", "sizeof(!((n ? 0 : n - 1) >= 2))", "sizeof(!(0, a))"]);
+    refused("?:", &["sizeof (n ? 1 : 0L)", "sizeof (n ? 1 : c)", "sizeof (n ? c : 1)", "sizeof (n ? 'a' : 1)"]);
+    refused("?:", &["sizeof (n ? n ? 1 : 0 : c)", "sizeof (n ? c : c ? 1 : 0)", "sizeof (0, n ? 1 : 0)"]);
+    refused("?:", &["sizeof (n ? 1 : 0, c)", "sizeof ((n ? 1 : 0) + (n ? c : c))", "sizeof (n ? 1 : 0 ? c : c)"]);
+    refused("?:", &["sizeof (!n ? c : c)", "sizeof (n != (n ? c : c) ? c : c)", "sizeof (n ? 1.0 : 2.0)"]);
+    refused("?:", &["sizeof (n ? 4294967295 : 4294967295)", "sizeof (n ? 0x1 : 0x0)", "sizeof *(n ? 0 : p)"]);
+    refused("?:", &["sizeof(int[(n = 4) ? 2 : 1])", "sizeof ((n) ? 1 : 0)[a[n++]]"]);
 }
 
 #[test]
@@ -151,4 +166,29 @@ fn nesting_without_end_is_refused_in_time() {
     let deep = format!("int f(void) {{ return {}1{}; }}", "sizeof(".repeat(100_000), ")".repeat(100_000));
     assert!(objection(&deep).is_some_and(|why| why.contains("deeper than shipm reads")));
     assert!(started.elapsed().as_secs() < 60, "{:?}", started.elapsed());
+}
+
+/// An integer constant expression is a constant to both, and gcc is asked
+/// which one is: a name can stand for an enumerator or for a variable that
+/// hides it.
+#[test]
+fn what_iso_c_calls_a_constant_may_be_asked_about() {
+    let tc = Toolchain::detect().unwrap();
+    let says = |body: &str| {
+        let unit =
+            format!("enum e {{ A = 5 }}; static int g; static const int k = 3;\nint f(int n)\n{{\n  {body}\n}}\n");
+        let mut readings = Readings::read(&unit);
+        readings.ask(&tc, &unit, &["-std=c11".to_string()], Duration::from_secs(60));
+        readings.objection(|| std::iter::once(0..unit.len()).collect())
+    };
+    for asked in ["A", "A + 1", "(long)A << 3", "sizeof(long)", "sizeof n", "A ? 2 : 3", "__builtin_constant_p(A)"] {
+        assert_eq!(says(&format!("return __builtin_constant_p({asked});")), None, "{asked}");
+    }
+    for asked in ["n", "k", "\"a\"", "A && g", "A * 0 * g", "sizeof(int[n])", "0, A", "1.5 + A", "({ A; })"] {
+        let why = says(&format!("return __builtin_constant_p(A) + __builtin_constant_p({asked});"));
+        assert!(why.is_some_and(|why| why.contains("__builtin_constant_p")), "{asked}");
+    }
+    assert!(says("int A = n; return __builtin_constant_p(A);").is_some());
+    assert!(says("return __extension__ __builtin_constant_p(A && g);").is_some());
+    assert!(says("return __builtin_constant_p(__builtin_constant_p(n));").is_some());
 }

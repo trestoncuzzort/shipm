@@ -1,0 +1,5 @@
+tries = "nothing: assert as a build without a dialect flag has it"
+function = "half"
+outcome = ["same"]
+cflags = "-O2"
+guard = true

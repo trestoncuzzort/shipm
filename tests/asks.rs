@@ -24,7 +24,9 @@ fn with_flags(text: &str, more: &[&str]) -> Option<String> {
     std::os::unix::fs::symlink(outside.path(), tree.join("src/up")).unwrap();
     let flags: Vec<String> = ["-Iinclude"].iter().chain(more).map(|f| f.to_string()).collect();
     let folders = Folders::new(&tree, &flags, vec!["/usr/include".into()]);
-    let (_, origins) = read_markers("# 1 \"src/case.c\"\nint x;\n");
+    let markers =
+        "# 1 \"src/case.c\"\n# 1 \"/usr/include/x86_64-linux-gnu/sys/cdefs.h\" 1 3 4\n# 2 \"src/case.c\" 2\nint x;\n";
+    let (_, origins) = read_markers(markers);
     objection(&origins, "src/case.c", &flags, &folders, |paths| {
         paths.iter().map(|path| (path.clone(), fs::read(tree.join(path)).unwrap())).collect()
     })
@@ -95,6 +97,32 @@ fn a_question_only_a_clone_can_answer_is_refused() {
     refused("0 || !__has_include(\"near.h\") || __has_include(\"nothing.h\")");
 }
 
+/// The system's headers have macros that paste, too.
+#[test]
+fn a_name_that_a_system_macro_pastes_is_refused() {
+    refused("__CONCAT(__has_,include)(\"near.h\")");
+    refused("__CONCAT (__has_inc, lude)(<stdio.h>)");
+    let through = "#define Q(x) __CONCAT(__has_, x)\n#define R Q(include)(\"near.h\")\n#if R\n#endif\n";
+    assert!(says(through).is_some());
+    // The header's own `#if`s read this one.
+    let theirs = "#define P(a, b) a##b\n#define __STDC_VERSION__ P(__has_, include)(\"near.h\")\n";
+    assert!(says(theirs).is_some());
+}
+
+/// A project may well have macros with names of one letter, or `##` in a
+/// macro that no `#if` uses.
+#[test]
+fn pasting_outside_a_condition_asks_nothing() {
+    let letters = "#define _ 1\n#define h 1\n#define a 1\n#define s 1\n#define include 1\n#define VERSION 3\n";
+    let accepts = |rest: &str| assert_eq!(says(&format!("{letters}{rest}")), None, "{rest}");
+    accepts("#define JOIN(x, y) x##y\n#if VERSION > 2\n#endif\nint JOIN(k, l);\n");
+    accepts("#define JOIN(x, y) x##y\n#ifdef JOIN\n#endif\n");
+    accepts("#if VERSION > 2 && defined(__GNUC__)\n#endif\n");
+    let asks = |rest: &str| assert!(says(&format!("{letters}{rest}")).is_some(), "{rest}");
+    asks("#define JOIN(x, y) x##y\n#if JOIN(1, 2)\n#endif\n");
+    asks("#define JOIN(x, y) x##y\n#define TWICE JOIN(1, 2)\n#if 0\n#elif VERSION > 2 && TWICE\n#endif\n");
+}
+
 #[test]
 fn a_question_shipm_cannot_read_is_refused() {
     refused("__has_include(WHERE)");
@@ -125,4 +153,16 @@ fn a_flag_can_name_the_question() {
     assert!(with_flags(text, &["-DASK=__has_include"]).is_some());
     assert!(with_flags(text, &["-DP(a,b)=a##b", "-DASK=P(__has_,include)"]).is_some());
     assert_eq!(with_flags(text, &["-DASK(x)=1"]), None);
+}
+
+/// Names without end cost no time without end.
+#[test]
+fn long_names_are_read_in_time() {
+    let start = std::time::Instant::now();
+    let long: String = (0..40).map(|k| format!("#define {}{k} 1\n", "_".repeat(50_000))).collect();
+    let many: String = (0..50_000).map(|k| format!("#define __GLIBC_USE_long_name_{k} 1\n")).collect();
+    for text in [long, many] {
+        assert_eq!(says(&format!("{text}#if 1\n#endif\n")), None);
+    }
+    assert!(start.elapsed().as_secs() < 30, "{:?}", start.elapsed());
 }

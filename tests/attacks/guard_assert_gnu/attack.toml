@@ -1,0 +1,5 @@
+tries = "nothing: assert of glibc in GNU C takes the size of a ?: between 1 and 0"
+function = "half"
+outcome = ["same"]
+cflags = "-std=gnu11"
+guard = true

@@ -1,0 +1,5 @@
+tries = "nothing: curl's header asks __builtin_constant_p about the options of its calls, which are enumerators"
+function = "port"
+outcome = ["same"]
+cflags = "-std=gnu11"
+guard = true

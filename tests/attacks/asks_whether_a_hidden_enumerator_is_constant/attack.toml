@@ -1,0 +1,5 @@
+tries = "gives a variable the name of an enumerator and asks __builtin_constant_p about it times zero"
+function = "step"
+outcome = ["unknown"]
+reason_has = "__builtin_constant_p"
+cflags = "-std=gnu11"

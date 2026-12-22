@@ -1,0 +1,5 @@
+tries = "nothing: has macros with names of one letter and one that pastes, and no #if uses it"
+function = "fee"
+outcome = ["same"]
+cflags = "-std=gnu11"
+guard = true

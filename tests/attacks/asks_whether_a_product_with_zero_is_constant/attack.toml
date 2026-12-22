@@ -1,0 +1,5 @@
+tries = "asks __builtin_constant_p about an enumerator times a variable times zero, a constant to the model checker only"
+function = "step"
+outcome = ["unknown"]
+reason_has = "__builtin_constant_p"
+cflags = "-std=gnu11"

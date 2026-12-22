@@ -1,0 +1,5 @@
+tries = "gives the ?: in the size that assert takes two characters, an int to gcc and a character to the model checker"
+function = "pick"
+outcome = ["unknown"]
+reason_has = "a ?:"
+cflags = "-std=gnu11"

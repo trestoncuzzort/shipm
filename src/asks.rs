@@ -11,7 +11,10 @@
 //! none is opened by its name: their contents come from git's objects.
 //!
 //! A name can be put together (`P(__has_, include)`) or stand behind a macro.
-//! Where that is possible the answer is a refusal, not a guess.
+//! Where that is possible the answer is a refusal, not a guess. It takes an
+//! `#if` that uses, itself or through other macros, one that pastes. That one
+//! may be the system's (`__CONCAT`), so the headers that lie in the system's
+//! folders are read as well, for their macros only.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -24,6 +27,10 @@ const QUESTIONS: &[&str] = &["__has_include", "__has_include_next", "__has_embed
 const HIDDEN: &str =
     "the code asks with __has_include for a file by a name shipm cannot read, so a real build may find \
                       what the check does not";
+
+/// How many parts of macro names are looked up before the rest is taken for
+/// names that can be put together.
+const LOOKS: usize = 20_000_000;
 
 /// Where a question is looked up.
 pub struct Folders<'a> {
@@ -48,6 +55,15 @@ impl<'a> Folders<'a> {
         }
         Folders { tree, flags: folders, system }
     }
+
+    /// The text of `name` if it lies in one of the system's folders. A line
+    /// marker can name any file, and there is nothing secret in those.
+    fn system_header(&self, name: &str) -> Option<String> {
+        let path = Path::new(name).canonicalize().ok()?;
+        let is_there = |folder: &String| Path::new(folder).canonicalize().is_ok_and(|folder| path.starts_with(folder));
+        let found = path.is_file() && self.system.iter().any(is_there);
+        found.then(|| std::fs::read(&path).ok()).flatten().map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+    }
 }
 
 /// Why the preprocessed code may not be the code of a real build, or `None`.
@@ -65,12 +81,12 @@ pub fn objection(
         origins.files().iter().map(String::as_str).filter(|f| !f.starts_with('<')).collect();
     names.insert(main);
     let mut words: BTreeSet<String> = BTreeSet::new();
-    let mut pastes = false;
+    let (mut ours, mut systems) = (Macros::default(), Macros::default());
     for flag in flags.iter().filter(|f| f.starts_with("-D")) {
         if QUESTIONS.iter().any(|q| flag.contains(q)) {
             return Some(HIDDEN.into());
         }
-        pastes |= flag.contains("##");
+        ours.define(&flag[2..]);
         words.extend(tokens(flag).into_iter().filter(|t| is_word(t)).map(String::from));
     }
     // Outside the tree are the system's headers. A name that a `#line` made
@@ -78,7 +94,12 @@ pub fn objection(
     // name at their end.
     let mut files: Vec<(&str, String)> = Vec::new();
     for name in names {
-        let Some(path) = tracked(folders.tree, name) else { continue };
+        let Some(path) = tracked(folders.tree, name) else {
+            if let Some(text) = folders.system_header(name) {
+                directives(&text).iter().for_each(|line| systems.read(line));
+            }
+            continue;
+        };
         let Some(path) = path.to_str() else { return Some(HIDDEN.into()) };
         files.push((name, path.to_string()));
     }
@@ -88,7 +109,7 @@ pub fn objection(
         let text = String::from_utf8_lossy(bytes);
         for line in directives(&text) {
             let tokens = tokens(&line);
-            pastes |= line.contains("##") || line.contains("%:%:");
+            ours.read(&line);
             words.extend(tokens.iter().skip(1).filter(|t| is_word(t)).map(|t| t.to_string()));
             for at in (0..tokens.len()).filter(|at| QUESTIONS.contains(&tokens[*at])) {
                 if let Some(why) = question(&tokens, at, name, folders) {
@@ -97,8 +118,77 @@ pub fn objection(
             }
         }
     }
-    let made = |name: &&&str| pastes && in_parts(name, &words);
-    QUESTIONS.iter().find(made).map(|_| HIDDEN.into())
+    let used = used_by_conditions(&ours, &systems);
+    let asks = |name: &&str| systems.bodies.get(*name).is_some_and(|b| QUESTIONS.iter().any(|q| b.contains(*q)));
+    let pastes = |name: &&str| ours.pasting.contains(*name) || systems.pasting.contains(*name);
+    if used.iter().any(asks) {
+        return Some(HIDDEN.into());
+    }
+    if !used.iter().any(pastes) {
+        return None;
+    }
+    words.extend(used.iter().map(|word| word.to_string()));
+    QUESTIONS.iter().find(|name| in_parts(name, &words)).map(|_| HIDDEN.into())
+}
+
+/// The macros of some files, and what their `#if`s use.
+#[derive(Default)]
+struct Macros {
+    /// The words of every definition, by the macro's name.
+    bodies: BTreeMap<String, BTreeSet<String>>,
+    /// The macros that paste.
+    pasting: BTreeSet<String>,
+    asked: BTreeSet<String>,
+}
+
+impl Macros {
+    /// Takes in a directive, given without its `#`.
+    fn read(&mut self, line: &str) {
+        let line = line.trim_start();
+        if let Some(definition) = line.strip_prefix("define").filter(|rest| !rest.starts_with(is_word_char)) {
+            self.define(definition);
+        } else if ["if", "elif"].contains(&tokens(line).first().copied().unwrap_or_default()) {
+            self.asked.extend(tokens(line).into_iter().skip(1).filter(|t| is_word(t)).map(String::from));
+        }
+    }
+
+    /// `definition` begins with the name.
+    fn define(&mut self, definition: &str) {
+        let tokens = tokens(definition);
+        let Some((name, body)) = tokens.split_first() else { return };
+        if definition.contains("##") || definition.contains("%:%:") {
+            self.pasting.insert(name.to_string());
+        }
+        let words = body.iter().filter(|t| is_word(t)).map(|t| t.to_string());
+        self.bodies.entry(name.to_string()).or_default().extend(words);
+    }
+}
+
+/// The words that the project's `#if`s use, themselves or through macros, and those
+/// that the system's use through a macro the project defines.
+fn used_by_conditions<'a>(ours: &'a Macros, systems: &'a Macros) -> BTreeSet<&'a str> {
+    let by_system = reached(systems.asked.iter().map(String::as_str), [ours, systems]);
+    // `__GLIBC_USE (X)` pastes a name that the project can define.
+    let words: BTreeSet<String> = systems.bodies.values().flatten().chain(&systems.asked).cloned().collect();
+    // One that would take too long to look at counts as used.
+    let mut looks = LOOKS;
+    let mut may_be_pasted = |name: &str| {
+        looks = looks.saturating_sub(name.len().saturating_mul(name.len()));
+        looks == 0 || in_parts(name, &words)
+    };
+    let theirs = ours.bodies.keys().filter(|name| by_system.contains(name.as_str()) || may_be_pasted(name));
+    reached(ours.asked.iter().chain(theirs).map(String::as_str), [ours, systems])
+}
+
+/// `from`, and every word of the macros among them, and so on.
+fn reached<'a>(from: impl Iterator<Item = &'a str>, macros: [&'a Macros; 2]) -> BTreeSet<&'a str> {
+    let mut reached: BTreeSet<&str> = from.collect();
+    let mut open: Vec<&str> = reached.iter().copied().collect();
+    while let Some(name) = open.pop() {
+        let bodies = macros.iter().filter_map(|m| m.bodies.get(name)).flatten();
+        open.extend(bodies.map(String::as_str).filter(|word| reached.insert(word)));
+    }
+    reached
 }
 
 /// What is wrong with the question at `at` in a directive.

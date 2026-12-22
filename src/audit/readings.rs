@@ -12,6 +12,7 @@
 //! header may hold any of this in a macro or a function nobody calls.
 
 use std::cell::Cell;
+use std::collections::BTreeSet;
 use std::ops::Range;
 use std::time::Duration;
 
@@ -19,7 +20,7 @@ use anyhow::{bail, Result};
 
 use super::source::{Token, Tokens};
 use crate::sandbox::{self, Folder, Job, TOOL_MEMORY_CAP_BYTES};
-use crate::tools::Toolchain;
+use crate::tools::{Finished, Toolchain};
 
 const RANGE: &str = "the code sets a range of elements at once ([0 ... 3] = 6), and the model checker sets the first \
                      one only";
@@ -55,15 +56,20 @@ pub struct Readings {
     refused: Option<String>,
     /// The places, in order.
     places: Vec<(usize, &'static str)>,
+    /// The uses of `__builtin_constant_p` among them, each as far as its
+    /// parenthesis goes. gcc can take one off the list.
+    constants: Vec<Range<usize>>,
 }
 
 impl Readings {
     pub fn read(unit: &str) -> Readings {
         let pieces = pieces(unit);
-        let mut scan =
-            Scan { unit, pieces: &pieces, closings: closings(&pieces), found: Vec::new(), looks: Cell::new(LOOKS) };
+        let closings = closings(&pieces);
+        let (found, constants, looks) = (Vec::new(), Vec::new(), Cell::new(LOOKS));
+        let mut scan = Scan { unit, pieces: &pieces, closings, found, constants, looks };
         scan.all();
-        Readings { refused: (scan.looks.get() == 0).then(|| NESTED.to_string()), places: scan.found }
+        let refused = (scan.looks.get() == 0).then(|| NESTED.to_string());
+        Readings { refused, places: scan.found, constants: scan.constants }
     }
 
     /// Holds `why` against every function, unless something did before.
@@ -96,20 +102,28 @@ impl Readings {
     }
 
     /// Adds what only gcc can tell: where `unit` takes the size or the
-    /// alignment of a function. `flags` are the build's.
+    /// alignment of a function. Takes off the list what it knows better: an
+    /// integer constant expression, as ISO C defines it, is a constant to both
+    /// (`__builtin_constant_p(CURLOPT_URL)`). `flags` are the build's.
     pub fn ask(&mut self, tc: &Toolchain, unit: &str, flags: &[String], timeout: Duration) {
         match functions_measured(tc, unit, flags, timeout) {
             Ok(places) => self.places.extend(places.into_iter().map(|at| (at, FUNCTION))),
             Err(why) => self.refuse(format!("{why:#}")),
         }
+        if self.refused.is_none() && !self.constants.is_empty() {
+            // Without an answer they stay on it.
+            let plain = integer_constants(tc, unit, flags, timeout, &self.constants).unwrap_or_default();
+            self.places.retain(|(at, why)| *why != CONSTANT || !plain.contains(at));
+        }
         self.places.sort_unstable();
     }
 }
 
-/// Where `unit` takes the size or the alignment of a function, as gcc warns.
-fn functions_measured(tc: &Toolchain, unit: &str, flags: &[String], timeout: Duration) -> Result<Vec<usize>> {
+/// What gcc says about `unit`, warnings for GNU C and for the arithmetic of
+/// functions among it.
+fn remarks(tc: &Toolchain, unit: &str, flags: &[String], timeout: Duration) -> Result<Finished> {
     let folder = tempfile::Builder::new().prefix("shipm-ask-").tempdir()?;
-    std::fs::write(folder.path().join("unit.i"), without_silencers(unit))?;
+    std::fs::write(folder.path().join("unit.i"), unit)?;
     let mut argv = vec![tc.cc.to_string_lossy().into_owned()];
     argv.extend(
         [
@@ -142,6 +156,12 @@ fn functions_measured(tc: &Toolchain, unit: &str, flags: &[String], timeout: Dur
     if done.timed_out {
         bail!("the compiler took longer than {} s to read the code", timeout.as_secs());
     }
+    Ok(done)
+}
+
+/// Where `unit` takes the size or the alignment of a function, as gcc warns.
+fn functions_measured(tc: &Toolchain, unit: &str, flags: &[String], timeout: Duration) -> Result<Vec<usize>> {
+    let done = remarks(tc, &without_silencers(unit), flags, timeout)?;
     let said = String::from_utf8_lossy(&done.output.stderr);
     if !done.output.status.success() {
         let error = said.lines().find_map(|l| l.split_once("error: ")).map_or("it gave no reason", |(_, why)| why);
@@ -161,6 +181,58 @@ fn functions_measured(tc: &Toolchain, unit: &str, flags: &[String], timeout: Dur
         places.push(start.map_or(0, |start| start + column.saturating_sub(1)));
     }
     Ok(places)
+}
+
+/// The starts of those of `asked`, uses of `__builtin_constant_p`, whose
+/// argument is an integer constant expression. Each is made the width of a
+/// bit-field, and gcc names every bit-field whose width is none.
+fn integer_constants(
+    tc: &Toolchain,
+    unit: &str,
+    flags: &[String],
+    timeout: Duration,
+    asked: &[Range<usize>],
+) -> Result<BTreeSet<usize>> {
+    const FIELD: &str = "shipm_width_";
+    let unit = without_silencers(unit);
+    let mut edits: Vec<(Range<usize>, String)> = Vec::new();
+    for (k, asked) in asked.iter().enumerate() {
+        let word = asked.start..asked.start + "__builtin_constant_p".len();
+        edits.push((word, format!("sizeof(struct {{ int {FIELD}{k}_:")));
+        edits.push((asked.end..asked.end, " ? 1 : 1; })".to_string()));
+    }
+    edits.sort_by_key(|(at, _)| at.start);
+    let (mut text, mut from) = (String::with_capacity(unit.len() + 64 * edits.len()), 0);
+    for (at, new) in edits {
+        text.push_str(&unit[from..at.start]);
+        text.push_str(&new);
+        from = at.end;
+    }
+    text.push_str(&unit[from..]);
+    let done = remarks(tc, &text, flags, timeout)?;
+    if done.truncated {
+        bail!("the compiler has more to say about the code than shipm reads");
+    }
+    let said = String::from_utf8_lossy(&done.output.stderr);
+    let mut plain: BTreeSet<usize> = (0..asked.len()).collect();
+    let mut errors = 0;
+    for line in said.lines() {
+        let named = line.split_once(FIELD).filter(|_| line.contains("width not an integer constant"));
+        let named = named.and_then(|(_, rest)| rest.split_once('_')).and_then(|(k, _)| k.parse().ok());
+        match named {
+            Some(k) => {
+                plain.remove(&k);
+                errors += usize::from(line.contains(" error: "));
+            }
+            // After another error gcc may leave out what it has to say.
+            None if line.contains("error: ") => bail!("the compiler does not accept the question"),
+            None => {}
+        }
+    }
+    if errors == 0 && !done.output.status.success() {
+        bail!("the compiler gave no answer");
+    }
+    Ok(plain.into_iter().map(|k| asked[k].start).collect())
 }
 
 /// `unit` without what keeps gcc from warning: `__extension__`, a pragma
@@ -361,6 +433,8 @@ struct Scan<'a> {
     pieces: &'a [Piece],
     closings: Vec<u32>,
     found: Vec<(usize, &'static str)>,
+    /// The uses of `__builtin_constant_p` among them.
+    constants: Vec<Range<usize>>,
     /// What is left of [`LOOKS`].
     looks: Cell<usize>,
 }
@@ -453,6 +527,10 @@ impl<'a> Scan<'a> {
         let word = self.word(i);
         if SIZE_OF.contains(&word) {
             let operand = i + 1..self.operand_end(i + 1);
+            // Nothing in it is evaluated either.
+            if self.closing(i + 1) == operand.end && self.chooses_a_number(i + 1) {
+                return;
+            }
             if self.changes_type(operand.clone()) || self.has_side_effect(operand) {
                 self.add(i, TYPE_OF);
             }
@@ -482,8 +560,11 @@ impl<'a> Scan<'a> {
                 "__builtin_constant_p" => {
                     let plain = |p: &Piece| !matches!(p.kind, Kind::Word | Kind::Text);
                     let asked = i + 1..self.closing(i + 1);
-                    if !self.may_look(&asked) || !self.pieces[asked].iter().all(plain) {
+                    if !self.may_look(&asked) || !self.pieces[asked.clone()].iter().all(plain) {
                         self.add(i, CONSTANT);
+                        if self.is(i + 1, b'(') {
+                            self.constants.push(self.pieces[i].start..self.pieces[asked.end - 1].end);
+                        }
                     }
                 }
                 _ => {}
@@ -563,26 +644,60 @@ impl<'a> Scan<'a> {
         if !self.may_look(&range) {
             return true;
         }
-        let keeps_type = |holds: &Holds| matches!(holds, Holds::Arguments | Holds::Index);
         let mut open = Vec::new();
         // How many of the open brackets hold what has no say in the type.
         let mut apart = 0usize;
         for i in range {
             match self.pieces[i].kind {
                 Kind::Mark(b'?') if apart == 0 => return true,
-                Kind::Mark(b',') if apart == 0 && open.last() == Some(&Holds::Group) => return true,
+                Kind::Mark(b',') if apart == 0 && matches!(open.last(), Some((Holds::Group, _))) => return true,
                 Kind::Mark(b'(' | b'[' | b'{') => {
                     let holds = self.holds(i);
-                    apart += usize::from(keeps_type(&holds));
-                    open.push(holds);
+                    // `!` gives an int, whatever stands behind it.
+                    let is_apart = matches!(holds, Holds::Arguments | Holds::Index)
+                        || holds == Holds::Group && (self.is(i - 1, b'!') || self.chooses_a_number(i));
+                    apart += usize::from(is_apart);
+                    open.push((holds, is_apart));
                 }
                 Kind::Mark(b')' | b']' | b'}') => {
-                    apart -= usize::from(open.pop().as_ref().is_some_and(keeps_type));
+                    apart -= usize::from(open.pop().is_some_and(|(_, is_apart)| is_apart));
                 }
                 _ => {}
             }
         }
         false
+    }
+
+    /// Whether the bracket at `i` holds a `?:` between two whole numbers that
+    /// are written with the same suffix, and nothing else: `(n > 0 ? 1 : 0)`,
+    /// as `assert` has it. Both tools give it the type of the two, whatever
+    /// the condition is.
+    fn chooses_a_number(&self, i: usize) -> bool {
+        let end = self.closing(i);
+        if !self.is(i, b'(') || end < i + 7 || !self.is(end - 1, b')') || !self.is(end - 3, b':') {
+            return false;
+        }
+        let suffix = |k: usize| {
+            let digits = self.pieces.get(k).filter(|p| p.kind == Kind::Number).map(|p| &self.unit[p.start..p.end])?;
+            let suffix = digits.trim_start_matches(|c: char| c.is_ascii_digit());
+            // One that fits an int, and is decimal.
+            let small =
+                digits.len() - suffix.len() < 10 && (!digits.starts_with('0') || digits.len() == suffix.len() + 1);
+            (small && ["", "u", "U", "l", "L", "ul", "UL"].contains(&suffix)).then_some(suffix)
+        };
+        let question = end - 5;
+        let same = suffix(end - 4).is_some_and(|yes| suffix(end - 2) == Some(yes));
+        if !same || !self.is(question, b'?') || !self.may_look(&(i..end)) {
+            return false;
+        }
+        let mut k = i + 1;
+        while k < question {
+            if b",?:;".iter().any(|mark| self.is(k, *mark)) {
+                return false;
+            }
+            k = self.closing(k);
+        }
+        k == question
     }
 
     /// Whether what stands in `range` may change something: gcc evaluates
