@@ -2,36 +2,43 @@
 # fetch.sh DIR: fetches the two commits a pull request's check compares into
 # DIR/repo, and checks out the older one.
 #
-# The older one is the merge base: the last commit the pull request shares
-# with the branch it targets, so already the project's own code. The pull
-# request's commit is fetched as data and never checked out here.
+# They are what merging changes. GitHub starts the check from a commit that
+# merges the pull request into its target branch. The new version is that
+# commit, and the old one its first parent: the target branch as it is, so
+# the project's own code. The pull request's own commit would not do: it can
+# start from an old state of the target, where its code means something else.
+# The merge holds the pull request's code, so it is fetched as data and never
+# checked out here.
 #
-# Reads the event from GITHUB_EVENT_PATH, and SHIPM_TOKEN, which may be empty
-# for a public repository. Writes merge-base and head to GITHUB_OUTPUT.
+# Reads GITHUB_SHA, the event from GITHUB_EVENT_PATH, and SHIPM_TOKEN, which
+# may be empty for a public repository. Writes target, merge and receipt (the
+# name the receipt is uploaded under) to GITHUB_OUTPUT.
 set -euo pipefail
 
 dir="$1"
 url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
 
-commit_of() {
-  local sha
-  sha="$(jq -r ".pull_request.$1.sha" "$GITHUB_EVENT_PATH")"
-  if ! [[ "$sha" =~ ^[0-9a-f]{40}$ ]]; then
-    echo "::error::the event names no $1 commit" >&2
-    return 1
-  fi
-  echo "$sha"
+stop() {
+  echo "::error::$1"
+  exit 1
 }
-target="$(commit_of base)"
-head="$(commit_of head)"
+of_event() { jq -r ".pull_request.$1" "$GITHUB_EVENT_PATH"; }
+
+merge="$GITHUB_SHA"
+head="$(of_event head.sha)"
+number="$(of_event number)"
+branch="$(of_event base.ref)"
+for sha in "$merge" "$head"; do
+  [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || stop "the event does not name the commits of a pull request"
+done
+[[ "$number" =~ ^[0-9]+$ ]] || stop "the event does not name a pull request"
 
 # The token goes to git through its environment, for the fetches alone: it is
 # in no file and on no command line.
 fetch() {
-  local repo="$1" basic
-  shift
+  local basic
   if [ -z "${SHIPM_TOKEN:-}" ]; then
-    git -C "$repo" fetch --quiet --no-tags "$@"
+    git -C "$dir/repo" fetch --quiet --no-tags --depth=1 origin "$1"
     return
   fi
   basic="$(printf 'x-access-token:%s' "$SHIPM_TOKEN" | base64 -w0)"
@@ -39,34 +46,32 @@ fetch() {
   GIT_CONFIG_COUNT=1 \
     GIT_CONFIG_KEY_0="http.$GITHUB_SERVER_URL/.extraheader" \
     GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $basic" \
-    git -C "$repo" fetch --quiet --no-tags "$@"
+    git -C "$dir/repo" fetch --quiet --no-tags --depth=1 origin "$1"
 }
-
-# The whole history, without files, only to find the merge base: in a history
-# cut short, git can name a commit that is too old.
-git init --quiet --bare --template= "$dir/history.git"
-git -C "$dir/history.git" remote add origin "$url"
-fetch "$dir/history.git" --filter=tree:0 origin "$target" "$head"
-if ! merge_base="$(git -C "$dir/history.git" merge-base --all "$target" "$head")"; then
-  echo "::error::the pull request shares no commit with the branch it targets"
-  exit 1
-fi
-# With several, no single range holds all that merging changes: a merge in the
-# pull request can take back what the target has since the one git would pick.
-if [ "$(wc -l <<<"$merge_base")" -ne 1 ]; then
-  echo "::error::the pull request and the branch it targets have more than one merge base, so no one range shows what merging changes: rebase the pull request"
-  exit 1
-fi
 
 # Both commits with all their files, so nothing is fetched later.
 git init --quiet --template= "$dir/repo"
 git -C "$dir/repo" remote add origin "$url"
 cp "$dir/repo/.git/config" "$dir/git-config" # check.sh puts it back
-fetch "$dir/repo" --depth=1 origin "$merge_base" "$head"
-git -C "$dir/repo" checkout --quiet --detach "$merge_base"
+fetch "$merge"
+# As the commit itself names them: git hides the parents of a history cut short.
+commit="$(git -C "$dir/repo" cat-file commit "$merge")"
+mapfile -t parents < <(sed -n '/^$/q; s/^parent //p' <<<"$commit")
+if [ "${#parents[@]}" -ne 2 ] || [ "${parents[1]}" != "$head" ]; then
+  stop "the commit this run started from does not merge the pull request's commit into its target branch: push to the pull request again"
+fi
+target="${parents[0]}"
+fetch "$target"
+git -C "$dir/repo" checkout --quiet --detach "$target"
 
-echo "comparing $merge_base (merge base) with $head (pull request)"
+# A receipt does not say which pull request it is for, and one commit can have
+# several, to different branches. So the name does, and the comment asks for
+# exactly this one. A branch's name can hold what a file's cannot.
+branch="$(printf '%s' "$branch" | sha256sum)"
+
+echo "comparing $target (the target branch) with $merge (the pull request merged into it)"
 {
-  echo "merge-base=$merge_base"
-  echo "head=$head"
+  echo "target=$target"
+  echo "merge=$merge"
+  echo "receipt=shipm-receipt-$number-${branch:0:16}.json"
 } >>"$GITHUB_OUTPUT"

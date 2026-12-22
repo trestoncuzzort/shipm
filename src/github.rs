@@ -147,14 +147,6 @@ impl GitHub {
     /// the base's commit it was made on. GitHub makes it to test the merge,
     /// and starts the pull request's workflows from its files.
     pub fn merge(&self, number: u64, head: &str) -> Result<(String, String)> {
-        #[derive(Deserialize)]
-        struct Answer {
-            parents: Vec<Parent>,
-        }
-        #[derive(Deserialize)]
-        struct Parent {
-            sha: String,
-        }
         for n in 0..MERGE_TRIES {
             if n > 0 {
                 thread::sleep(Duration::from_secs(1 << (n - 1)));
@@ -164,15 +156,28 @@ impl GitHub {
                 bail!("it cannot be merged as it is, so the workflow its check ran from is not known");
             }
             let (Some(true), Some(merge)) = (pull.mergeable, pull.merge_commit_sha) else { continue };
-            let answer: Answer = self.json(&[&self.at(&format!("git/commits/{merge}"))])?;
             // One of an earlier push can still be named.
-            if let [base, merged] = &answer.parents[..] {
-                if merged.sha == head {
-                    return Ok((merge, base.sha.clone()));
+            if let [base, merged] = &self.parents(&merge)?[..] {
+                if merged == head {
+                    return Ok((merge, base.clone()));
                 }
             }
         }
         bail!("GitHub did not say what merging it gives, so the workflow its check ran from is not known")
+    }
+
+    /// The commits a commit was made on, in order.
+    pub fn parents(&self, commit: &str) -> Result<Vec<String>> {
+        #[derive(Deserialize)]
+        struct Answer {
+            parents: Vec<Parent>,
+        }
+        #[derive(Deserialize)]
+        struct Parent {
+            sha: String,
+        }
+        let answer: Answer = self.json(&[&self.at(&format!("git/commits/{commit}"))])?;
+        Ok(answer.parents.into_iter().map(|p| p.sha).collect())
     }
 
     /// A run of a workflow; None when there is none with this id.
@@ -221,10 +226,10 @@ impl GitHub {
         Ok((!answer.truncated).then(|| answer.tree.into_iter().map(|e| (e.path, (e.kind, e.sha))).collect()))
     }
 
-    /// The newest artifact `name` of a run: one file, uploaded as it is, so
-    /// that no program has to unpack a stranger's archive beside the token.
-    /// The address ends in `zip` for such a file too.
-    pub fn artifact(&self, run: u64, name: &str) -> Result<Vec<u8>> {
+    /// The newest artifact `name` of a run, if it has one: one file, uploaded
+    /// as it is, so that no program has to unpack a stranger's archive beside
+    /// the token. The address ends in `zip` for such a file too.
+    pub fn artifact(&self, run: u64, name: &str) -> Result<Option<Vec<u8>>> {
         #[derive(Deserialize)]
         struct Answer {
             artifacts: Vec<Artifact>,
@@ -240,11 +245,11 @@ impl GitHub {
         let answer: Answer = self.json(&[&list])?;
         // A run started again keeps the artifacts of its earlier attempts.
         let newest = answer.artifacts.into_iter().filter(|a| a.name == name && !a.expired).max_by_key(|a| a.id);
-        let Some(artifact) = newest else { bail!("run {run} has no artifact {name}") };
+        let Some(artifact) = newest else { return Ok(None) };
         if artifact.size_in_bytes > MAX_UNTRUSTED as u64 {
             bail!("the artifact {name} is {} bytes, more than {MAX_UNTRUSTED}", artifact.size_in_bytes);
         }
-        self.call(&[&self.at(&format!("actions/artifacts/{}/zip", artifact.id))], MAX_UNTRUSTED)
+        self.call(&[&self.at(&format!("actions/artifacts/{}/zip", artifact.id))], MAX_UNTRUSTED).map(Some)
     }
 
     /// Every comment on a pull request, oldest first.

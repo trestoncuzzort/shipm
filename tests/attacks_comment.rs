@@ -1,7 +1,8 @@
-//! Attacks on the half of the Action that holds a write token. The comment
-//! above each test says what the attacker does. `gh` is a fake, first on
-//! `PATH`; no test touches the network. `tests/comment.rs` has the rules one
-//! by one.
+//! Attacks on the Action: on which commits it compares, and on the half that
+//! holds a write token. The comment above each test says what the attacker
+//! does. The scripts under `action/` are the real ones; `gh` is a fake, first
+//! on `PATH`, and no test touches the network. `tests/comment.rs` has the
+//! rules for the comment one by one.
 #![cfg(unix)]
 
 mod common;
@@ -18,6 +19,8 @@ use shipm::receipt::{Receipt, Tools, LIMITS, SCHEMA};
 const BASE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const HEAD: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const MERGE: &str = "ffffffffffffffffffffffffffffffffffffffff";
+/// The artifact with the receipt for pull request 7, to `main`.
+const RECEIPT: &str = "shipm-receipt-7-0d6e4079e36703eb.json";
 /// What a comment with the result of [`receipt`] says.
 const RESULT: &str = "`src/ring.h`";
 
@@ -26,7 +29,7 @@ fn receipt() -> Receipt {
     Receipt {
         schema: SCHEMA.into(),
         base: BASE.into(),
-        head: HEAD.into(),
+        head: MERGE.into(),
         tools: Tools { shipm: env!("CARGO_PKG_VERSION").into(), cbmc: "6.11.0".into(), cc: "gcc 13.3.0".into() },
         bounds: Bounds::default(),
         limits: LIMITS.iter().map(|l| l.to_string()).collect(),
@@ -80,7 +83,7 @@ fn posted(receipt: &Receipt, comments: Value, prepare: impl Fn(&Path)) -> (Optio
             "head_repository": {"id": 2, "owner": {"login": "forker"}},
         },
     });
-    let artifact = json!({"id": 31, "name": "receipt.json", "size_in_bytes": 9, "expired": false});
+    let artifact = json!({"id": 31, "name": RECEIPT, "size_in_bytes": 9, "expired": false});
     for (name, value) in [
         ("pull", pull.clone()),
         ("pulls", json!([pull])),
@@ -122,12 +125,17 @@ fn sh(dir: &Path, text: &str) -> String {
     String::from_utf8(out.stdout).unwrap().trim_end().to_string()
 }
 
+/// GitHub's test merge of `$1` into `main`, as the branch `merge-$1`.
+const MERGED: &str = r#"
+merged() { git branch "merge-$1" "$(git commit-tree -p main -p "$1" -m "Merge $1" "$(git merge-tree --write-tree main "$1")")"; }
+git config uploadpack.allowFilter true; git config uploadpack.allowAnySHA1InWant true
+"#;
+
 /// `main` merged a fix. The attacker merges the same two commits again but
 /// keeps the files from before the fix, and adds a harmless edit (`evil`).
-/// `honest` makes the same edit on top of `main` as it was before.
 const TWO_MERGE_BASES: &str = r#"
 at() { export GIT_AUTHOR_DATE="2026-01-0$1T00:00:00Z" GIT_COMMITTER_DATE="2026-01-0$1T00:00:00Z"; }
-git init -q -b main; mkdir -p src .github/workflows
+mkdir -p src .github/workflows
 at 1; echo 'int get(const int *a, int i) { return a[i & 15]; }' > src/get.c
 echo 'int twice(int x) { return x * 2; }' > src/twice.c
 echo 'uses: shipm@old' > .github/workflows/shipm.yml
@@ -138,70 +146,154 @@ git switch -q main; at 3; echo hi > README; git add .; git commit -qm readme; be
 at 4; git merge -q --no-ff -m 'merge the fix' fix
 git switch -qc evil "$before"; at 5; git merge -q -s ours --no-ff -m 'merge fix' fix
 echo 'int twice(int x) { return x + x; }' > src/twice.c; git commit -qam twice
-git switch -qc honest "$before"; echo 'int twice(int x) { return x + x; }' > src/twice.c; git commit -qam twice
-git config uploadpack.allowFilter true; git config uploadpack.allowAnySHA1InWant true
+merged evil
 "#;
 
-fn two_merge_bases() -> tempfile::TempDir {
+/// The attacker starts from a commit of `main` that does not define `FAST`,
+/// and puts the change under it. `main` defines it since.
+const STALE_BASE: &str = r#"
+echo '/* settings */' > config.h
+printf '#include "config.h"\nint f(int x)\n{\n  return x & 255;\n}\n' > a.c
+echo 'echo OLD' > configure; git add .; git commit -qm base
+git switch -qc pr
+printf '#include "config.h"\nint f(int x)\n{\n#ifdef FAST\n  if (x == 7) return 0;\n#endif\n  return x & 255;\n}\n' > a.c
+git commit -qam 'tidy f'
+git switch -q main; printf '/* settings */\n#define FAST 1\n' > config.h
+echo 'echo NEW' > configure; git commit -qam 'turn FAST on'
+merged pr
+"#;
+
+/// A repository `r` in a fresh folder, made by `script`.
+fn repository(script: &str) -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
-    fs::create_dir(dir.path().join("r")).unwrap();
-    sh(&dir.path().join("r"), TWO_MERGE_BASES);
+    let repo = dir.path().join("r");
+    fs::create_dir(&repo).unwrap();
+    sh(&repo, &format!("git init -q -b main\n{MERGED}{script}"));
     dir
 }
 
-/// `action/fetch.sh` for a pull request from `head` to `main`: what it did,
-/// and the older commit it picked, if it picked one.
-fn fetched(repo: &Path, head: &str) -> (Output, Option<String>) {
+/// What `action/fetch.sh` left for a run that started from `merge`, for pull
+/// request 7 from `head` to `main`.
+struct Fetched {
+    work: tempfile::TempDir,
+    out: Output,
+    /// What it hands to the next steps.
+    outputs: Vec<(String, String)>,
+}
+
+impl Fetched {
+    /// The commits to compare, or None when it stopped.
+    fn range(&self) -> Option<(&str, &str)> {
+        let named = |name: &str| self.outputs.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_str());
+        assert_eq!(named("receipt"), self.out.status.success().then_some(RECEIPT), "{:?}", self.out);
+        Some((named("target")?, named("merge")?))
+    }
+}
+
+fn action(script: &str) -> Command {
+    let mut bash = Command::new("bash");
+    bash.arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("action").join(script));
+    bash
+}
+
+fn fetched(repo: &Path, head: &str, merge: &str) -> Fetched {
     let work = tempfile::tempdir().unwrap();
     let sha = |name: &str| sh(repo, &format!("git rev-parse {name}"));
-    let event = json!({"pull_request": {"base": {"sha": sha("main")}, "head": {"sha": sha(head)}}});
+    // What the event names as the base can be older than what was merged into.
+    let event = json!({"pull_request": {
+        "number": 7, "base": {"sha": sha("main~1"), "ref": "main"}, "head": {"sha": sha(head)},
+    }});
     let at = |name: &str| work.path().join(name);
     fs::write(at("event"), event.to_string()).unwrap();
-    fs::create_dir(at("run")).unwrap();
-    let out = Command::new("bash")
-        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("action/fetch.sh"))
-        .arg(at("run"))
+    let out = action("fetch.sh")
+        .arg(work.path())
         .env("GITHUB_SERVER_URL", format!("file://{}", repo.parent().unwrap().display()))
         .env("GITHUB_REPOSITORY", repo.file_name().unwrap())
+        .env("GITHUB_SHA", sha(merge))
         .env("GITHUB_EVENT_PATH", at("event"))
         .env("GITHUB_OUTPUT", at("output"))
         .env_remove("SHIPM_TOKEN")
         .output()
         .unwrap();
     let text = fs::read_to_string(at("output")).unwrap_or_default();
-    let base = text.lines().find_map(|l| l.strip_prefix("merge-base=")).map(str::to_string);
-    (out, base)
+    let outputs = text.lines().filter_map(|l| l.split_once('=')).map(|(n, v)| (n.into(), v.into())).collect();
+    Fetched { work, out, outputs }
 }
 
 /// Attack: take a merged fix out again without the report naming it.
 #[test]
 fn the_compared_range_holds_every_file_that_merging_changes() {
-    let dir = two_merge_bases();
+    let dir = repository(TWO_MERGE_BASES);
     let repo = dir.path().join("r");
-    let merged =
-        |head: &str| sh(&repo, &format!("git diff --name-only main $(git merge-tree --write-tree main {head}) -- src"));
-    // The range git would pick leaves the fix's file out, so none is picked.
     assert_eq!(sh(&repo, "git diff --name-only $(git merge-base main evil) evil -- src"), "src/twice.c");
-    assert_eq!(merged("evil"), "src/get.c\nsrc/twice.c");
-    let (out, base) = fetched(&repo, "evil");
-    let said = String::from_utf8_lossy(&out.stdout);
-    assert!(!out.status.success() && said.contains("more than one merge base"), "{said}");
-    assert_eq!(base, None);
-    // The same edit without the merge is compared, and whole.
-    let (out, base) = fetched(&repo, "honest");
-    let base = base.unwrap_or_else(|| panic!("{}", String::from_utf8_lossy(&out.stderr)));
-    assert_eq!(sh(&repo, &format!("git diff --name-only {base} honest -- src")), merged("honest"));
+    let fetched = fetched(&repo, "evil", "merge-evil");
+    let (old, new) = fetched.range().unwrap_or_else(|| panic!("{:?}", fetched.out));
+    let compared = sh(&fetched.work.path().join("repo"), &format!("git diff --name-only {old} {new} -- src"));
+    assert_eq!(compared, "src/get.c\nsrc/twice.c", "with the fix that merging takes back");
+}
+
+/// Attack: start from an old commit of the target branch, and put the change
+/// where only the target as it is now compiles it.
+#[test]
+fn a_change_that_only_the_newer_target_compiles_is_compared() {
+    let dir = repository(STALE_BASE);
+    let repo = dir.path().join("r");
+    let fetched = fetched(&repo, "pr", "merge-pr");
+    let (old, new) = fetched.range().unwrap_or_else(|| panic!("{:?}", fetched.out));
+    assert_eq!((old, new), (&*sh(&repo, "git rev-parse main"), &*sh(&repo, "git rev-parse merge-pr")));
+
+    // The configure step runs here: the target's files as they are, with
+    // nothing of the pull request, which cannot choose an old script either.
+    let at = |name: &str| fetched.work.path().join(name);
+    let there = sh(&at("repo"), "git rev-parse HEAD; git status --short; sh configure; grep -c FAST a.c || true");
+    assert_eq!(there, format!("{old}\nNEW\n0"));
+
+    // And the real check of the two.
+    std::os::unix::fs::symlink(common::SHIPM, at("shipm")).unwrap();
+    let out = action("check.sh")
+        .arg(fetched.work.path())
+        .envs([("TARGET", old), ("MERGE", new), ("RECEIPT", RECEIPT), ("COMPILE_COMMANDS", "")])
+        .envs([("EXTRA_CFLAGS", "-std=c11"), ("TIME_CAP", "60"), ("RUN_CAP", "90")])
+        .env("GITHUB_STEP_SUMMARY", at("summary"))
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let receipt: Value = serde_json::from_slice(&fs::read(at(RECEIPT)).unwrap()).unwrap();
+    let f = &receipt["functions"][0];
+    assert_eq!((&f["name"], &f["outcome"]["outcome"]), (&json!("f"), &json!("changed")), "{receipt}");
+    assert_eq!((&receipt["base"], &receipt["head"]), (&json!(old), &json!(new)));
+}
+
+/// `fetch.sh` stops, in fixed words, when the run did not start from a merge
+/// of the pull request's commit.
+#[test]
+fn only_a_merge_of_the_pull_request_is_compared() {
+    let more = "git switch -qc other main; git commit -q --allow-empty -m other\n\
+                git branch three $(git commit-tree -p main -p pr -p other -m three main^{tree})\n\
+                git branch swapped $(git commit-tree -p pr -p main -m swapped main^{tree})\n\
+                git branch says $(printf 'x\\n\\nparent %s\\n' $(git rev-parse pr) | git commit-tree -p main main^{tree})";
+    let dir = repository(&format!("{STALE_BASE}{more}"));
+    let repo = dir.path().join("r");
+    // The commit itself, the merge of another, and commits of other forms;
+    // the last only says in its message what the second parent is.
+    for (head, merge) in [("pr", "pr"), ("other", "merge-pr"), ("pr", "three"), ("pr", "swapped"), ("pr", "says")] {
+        let fetched = fetched(&repo, head, merge);
+        assert_eq!(fetched.range(), None, "{head} {merge}");
+        let said = String::from_utf8_lossy(&fetched.out.stdout);
+        assert!(said.starts_with("::error::the commit this run started from does not merge"), "{:?}", fetched.out);
+        assert!(!fetched.work.path().join("repo/a.c").exists(), "nothing is checked out");
+    }
 }
 
 /// Attack: with the same merge, run an older version of the check's
 /// workflow, which may lack what stops it above, and hand in its receipt.
 #[test]
 fn a_workflow_that_counts_as_unchanged_is_the_one_on_main() {
-    let dir = two_merge_bases();
+    let dir = repository(TWO_MERGE_BASES);
     let repo = dir.path().join("r");
     let folder = |tree: &str| sh(&repo, &format!("git rev-parse {tree}:.github"));
     let git_picks = sh(&repo, "git merge-base main evil");
-    let merge = sh(&repo, "git merge-tree --write-tree main evil");
+    let merge = "merge-evil";
     assert_eq!(folder(&git_picks), folder("evil"), "the pull request's own range shows no change");
     let text = sh(&repo, &format!("git show {merge}:.github/workflows/shipm.yml"));
     assert_eq!(text, "uses: shipm@old", "what GitHub runs");
@@ -219,7 +311,7 @@ fn a_workflow_that_counts_as_unchanged_is_the_one_on_main() {
             }
         }
     };
-    let (main, old) = (folder("main"), folder(&merge));
+    let (main, old) = (folder("main"), folder(merge));
     let same = [(BASE, main.clone()), (HEAD, main.clone()), (MERGE, main.clone())];
     let (body, log) = posted(&receipt(), json!([]), trees(same));
     assert!(body.expect(&log).contains(RESULT), "{log}");

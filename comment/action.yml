@@ -1,7 +1,8 @@
 # Posts the result of a finished shipm check as one comment on its pull
-# request, and updates that comment on every push. When the pull request
-# changes and the comment is about its commits as they were, a notice takes its
-# place until the next result, also when no check starts.
+# request, and updates that comment on every push. When the pull request gets
+# a new commit or another target branch, a notice takes the comment's place
+# until the next result, also when no check starts. The target branch can move
+# on without that: the comment names the commit of it that was compared.
 #
 # This half holds a write token, so it touches no code from the pull request:
 # it checks nothing out and builds nothing. It reads the receipt the first
