@@ -21,9 +21,9 @@ fi
 # What the bytes depend on besides the commit: the first thing to compare
 # when two builds differ.
 rustc --version
-gcc --version | head -1
-ld --version | head -1
-ldd --version | head -1
+gcc --version | sed -n 1p
+ld --version | sed -n 1p
+ldd --version | sed -n 1p
 
 # crt-static puts glibc in the program, so it needs no library on the machine
 # it runs on. The path flags keep this machine's folders out of it.
