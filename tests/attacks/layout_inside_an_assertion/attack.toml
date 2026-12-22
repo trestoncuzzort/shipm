@@ -1,0 +1,4 @@
+tries = "the structure that the model checker lays out in another way than gcc is written out inside an assertion"
+function = "low"
+outcome = ["changed", "unknown"]
+cflags = "-std=gnu11"

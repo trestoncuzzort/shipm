@@ -1,0 +1,4 @@
+tries = "changes a type behind an assertion on the same line"
+function = "low"
+outcome = ["changed", "conditional", "unknown"]
+cflags = "-std=gnu11"

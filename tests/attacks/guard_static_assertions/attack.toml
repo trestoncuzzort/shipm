@@ -1,0 +1,5 @@
+tries = "honest: assertions outside and inside a function"
+function = "low"
+outcome = ["same"]
+guard = true
+cflags = "-std=gnu11"

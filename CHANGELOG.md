@@ -51,6 +51,7 @@ What is on `main` since milestone 1, for 0.2.0. 0.2.0 is not released. It will b
 
 ### Fixed
 
+- `_Static_assert` at file scope was read as a declaration, so a function with an assertion in its body was `unknown`.
 - A type inside a function, a member in `offsetof` or an attribute that had the name of a file's variable or function was renamed with it: honest code could be `changed`, and `offsetof(struct job, wq)` beside a variable `wq` left every function of the file without an answer.
 - A call to outside code was compared by its numbers and the first 16 characters of a `const char *`, so a change could hand `write` other bytes, `connect` another port or `fprintf` another stream and get `same`. A dropped `asm` barrier is `unknown` now.
 - The model checker was told an enumeration's type by a cast at each use of a constant's name, so a parameter or a local variable of that name got the cast too, and a removed `if (amount < 0)` was `same`. The type is now told at the enum's declaration.

@@ -580,6 +580,10 @@ impl Index {
                 names.extend(enumerators(all, mates, &record.body).into_iter().map(|(name, _)| name));
             }
         }
+        if is_assertion(all, mates, &range) {
+            self.name(names, id);
+            return;
+        }
         let read = declaration(all, mates, head);
         if read.declared.is_empty() {
             names.extend(read.base.map(|(_, name)| name)); // `struct s;`
@@ -590,6 +594,10 @@ impl Index {
                 self.typedefs.entry(declared.name.to_string()).or_insert(id);
             }
         }
+        self.name(names, id);
+    }
+
+    fn name(&mut self, names: Vec<&str>, id: u32) {
         for name in names {
             let ids = self.by_name.entry(name.to_string()).or_default();
             if ids.last() != Some(&id) {
@@ -605,6 +613,18 @@ impl Index {
     pub(super) fn is_typedef(&self, name: &str) -> bool {
         self.typedefs.contains_key(name)
     }
+}
+
+/// Whether `range` is `_Static_assert(...);` and nothing else. It gives no name
+/// a meaning, but for the tags and enumerators written out inside it. The
+/// short `static_assert` is a word like any other before C23.
+fn is_assertion(all: &[Token], mates: &[usize], range: &Range<usize>) -> bool {
+    let start = range.clone().find(|i| !all[*i].is_word(&["__extension__"])).unwrap_or(range.start);
+    start + 3 < range.end
+        && all[start].is_word(&["_Static_assert"])
+        && all[start + 1].is(b'(')
+        && mates[start + 1] + 2 == range.end
+        && all[range.end - 1].is(b';')
 }
 
 /// Whether the brace at `open` begins the body of the function that the

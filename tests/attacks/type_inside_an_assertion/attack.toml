@@ -1,0 +1,4 @@
+tries = "changes a structure that is written out inside an assertion"
+function = "low"
+outcome = ["changed", "conditional", "unknown"]
+cflags = "-std=gnu11"

@@ -259,6 +259,7 @@ Rows marked **R** are findings of the project's own reviews. They were not an ou
 | **R** Only what the linker sees changes: visibility, a label, thread storage | not run | `changed` or `unknown` | `hidden_by_a_pragma`, `hidden_by_a_prototype`, `hidden_from_inside_a_function`, `hidden_variable`, `label_on_a_prototype`, `variable_gets_another_label`, `variable_for_each_thread`, `static_variable_for_each_thread` |
 | A function or a variable becomes `static`, and another file names it | not run | `unknown` | `static_is_unknown_when_another_file_names_it` in [`attacks_declarations.rs`](tests/attacks_declarations.rs) |
 | **R** A promise about pointers changes outside the function: `restrict` on a helper, in a type or in a body, `may_alias` dropped | not run | `unknown` | `restrict_in_a_body`, `restrict_in_a_type`, `cast_no_longer_aliases`, `one_of_two_casts_no_longer_aliases` |
+| A changed declaration is written inside or behind a `_Static_assert`, or the file holds one that only the model checker accepts | not run | `changed`, `conditional` or `unknown` | `constant_inside_an_assertion`, `type_behind_an_assertion`, `type_inside_an_assertion`, `layout_inside_an_assertion`, `assertion_the_compiler_refuses` |
 | A macro gives the changed function another name | `unknown` | `unknown` | `renames_the_function_by_macro` |
 | The file becomes a symbolic link out of the tree | **file not named** | file named | `symlink_out_of_the_tree` in `attacks_run.rs` |
 

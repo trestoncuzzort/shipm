@@ -332,3 +332,34 @@ fn a_stand_in_is_known_for_what_it_stands_for() {
         assert!(why.contains("the model checker is given other code"), "{why}");
     }
 }
+
+/// `_Static_assert` declares nothing by itself. A type written out inside one
+/// is a declaration, and what cannot be read of it is said.
+#[test]
+fn an_assertion_declares_only_what_is_written_out_in_it() {
+    let tc = Toolchain::detect().unwrap();
+    let odd = "{ char a; int : 0; char b; }";
+    let f = "int f(int v) { _Static_assert(1, \"x\"); return v";
+    let fine = [
+        format!("_Static_assert(sizeof(int) == 4, \"a;b\"); _Static_assert(4 == sizeof(long[2]) / 4); {f}; }}"),
+        format!("struct s {{ int a; }}; __extension__ _Static_assert(sizeof(struct s) == 4, \"x\"); {f}; }}"),
+        // What `f` does not use is not asked for.
+        format!("_Static_assert(sizeof(struct s {odd}) > 0, \"x\"); {f}; }}"),
+    ];
+    for unit in fine {
+        assert_eq!(measured(&tc, &unit), None, "{unit}");
+    }
+    let said = [
+        (format!("_Static_assert(sizeof(struct s {odd}) > 0, \"x\"); {f} + sizeof(struct s); }}"), "could not be read"),
+        (format!("_Static_assert(sizeof(struct s {odd})); {f} + sizeof(struct s); }}"), "struct s"),
+        (format!("_Static_assert(1, \"x\"); struct s {odd}; {f} + sizeof(struct s); }}"), "struct s"),
+        (format!("struct s {odd}; _Static_assert(1, \"x\"); {f} + sizeof(struct s); }}"), "struct s"),
+        (format!("_Static_assert(sizeof(enum {{ A = 1ul << 40 }}) > 0, \"x\"); {f} + A; }}"), "could not be read"),
+        // Before C23 this is a function without a type.
+        (format!("static_assert(1, \"x\"); {}; }}", f.replace("_Static", "static")), "could not be read"),
+    ];
+    for (unit, expected) in said {
+        let found = measured(&tc, &unit);
+        assert!(found.as_ref().is_some_and(|why| why.contains(expected)), "{unit}: {found:?}");
+    }
+}

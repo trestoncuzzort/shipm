@@ -1,0 +1,5 @@
+tries = "an assertion that holds for the model checker and not for gcc, so the file does not build"
+function = "low"
+outcome = ["unknown"]
+reason_has = "static assertion failed"
+cflags = "-std=gnu11"
