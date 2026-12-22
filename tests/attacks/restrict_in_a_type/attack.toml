@@ -1,0 +1,5 @@
+tries = "promises with restrict in a typedef that two pointers lead apart"
+function = "set_both"
+outcome = ["unknown"]
+reason_has = "restrict"
+cflags = "-std=gnu11"

@@ -1,0 +1,5 @@
+tries = "a helper that no other file names becomes static"
+function = "twice"
+outcome = ["same"]
+cflags = "-std=gnu11"
+guard = true

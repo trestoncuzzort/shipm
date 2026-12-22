@@ -1,0 +1,5 @@
+tries = "drops may_alias from a cast in a body"
+function = "clear"
+outcome = ["unknown"]
+reason_has = "may_alias"
+cflags = "-std=gnu11"

@@ -1,0 +1,5 @@
+tries = "hides a function from other libraries by a declaration in the body of another one"
+function = "allowed"
+outcome = ["unknown"]
+reason_has = "visibility"
+cflags = "-std=gnu11"

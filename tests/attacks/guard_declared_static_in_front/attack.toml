@@ -1,0 +1,5 @@
+tries = "a static function gets a prototype without a body in front, and loses the word at its definition"
+function = "half"
+outcome = ["same"]
+cflags = "-std=gnu11"
+guard = true

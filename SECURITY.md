@@ -142,6 +142,8 @@ Rows marked **R** are findings of the project's own reviews. They were not an ou
 | The same in a prototype, or in the brackets of C23 | **`same`** | `changed` or `unknown` | `mode_in_a_prototype`, `mode_in_brackets` |
 | `aligned` without a number, two structures away | **not listed** | `changed` or `unknown` | `aligned_to_the_most` |
 | **R** It counts on an enumeration being signed, or on the size of its constants, which gcc and CBMC see differently | **`same`** | `changed` or `unknown` | `enum_is_never_negative`, `size_of_an_enumerator`, `generic_on_an_enum`, `enum_through_a_pointer`, `enum_with_one_large_constant` |
+| **R** A parameter or a local has the name of a constant of an enum, or an inner scope gives that name another value, or the enum is used too often to be told | not run | `changed`, `conditional` or `unknown` | `check_on_a_name_an_enum_has_too`, `fraction_on_a_name_an_enum_has_too`, `check_on_a_local_an_enum_has_too`, `cast_among_parameters`, `cast_among_inner_constants`, `variable_among_inner_constants`, `constant_of_an_inner_enum`, `enum_written_too_often_to_be_told` |
+| The old version takes the size of a type that has the name of a variable outside | not run | `changed`, `conditional` or `unknown` | `size_of_a_type_named_like_a_variable` |
 | **R** It computes with a bit-field that the two size or place differently | **`same`** | `changed` or `unknown` | `zero_width_bitfield`, `bitfield_in_the_next_word`, `wide_bitfield_loses_its_top` |
 | The same in a nameless structure, in a type of the function's own, in an expression, behind an array without a length | **`same`** | `changed` or `unknown` | `bitfield_in_a_nameless_member`, `bitfields_of_a_small_type`, `nameless_structure_in_a_body`, `structure_inside_an_expression`, `open_array_hides_a_bitfield`, `steps_over_a_zero_width_bitfield` |
 | It uses a vector, a `va_list` or a complex number, whose size or arithmetic differs | **`same`** | `changed` or `unknown` | `vector_in_a_structure`, `vector_cast_keeps_the_bits`, `list_of_arguments_has_a_size`, `complex_product` |
@@ -249,6 +251,10 @@ Rows marked **R** are findings of the project's own reviews. They were not an ou
 | **R** It calls another entry of a constant table | **`same`** | `changed` or `unknown` | `other_entry_of_a_table` |
 | **R** The function stands between the braces of `extern "C"` | **not listed** | `changed` | `inside_extern_c` |
 | The same with a variable's first value, or assembly it calls | **not listed** | `changed`, `conditional` or `unknown` | `changes_only_a_start_value`, `writes_extern_after_the_type`, `changes_assembler_code` |
+| **R** No body changes, but a type does that callers or callees are compiled with: its sign, its range, its members' names | not run | `changed`, `conditional` or `unknown` | `type_loses_its_sign`, `elements_lose_their_sign`, `enum_gains_a_negative_constant`, `flag_holds_more_than_a_bit`, `members_change_names`, `float_without_a_prototype`, `hands_over_without_a_prototype`, `hands_over_a_smaller_type` |
+| **R** Only what the linker sees changes: visibility, a label, thread storage | not run | `changed` or `unknown` | `hidden_by_a_pragma`, `hidden_by_a_prototype`, `hidden_from_inside_a_function`, `hidden_variable`, `label_on_a_prototype`, `variable_gets_another_label`, `variable_for_each_thread`, `static_variable_for_each_thread` |
+| A function or a variable becomes `static`, and another file names it | not run | `unknown` | `static_is_unknown_when_another_file_names_it` in [`attacks_declarations.rs`](tests/attacks_declarations.rs) |
+| **R** A promise about pointers changes outside the function: `restrict` on a helper, in a type or in a body, `may_alias` dropped | not run | `unknown` | `restrict_in_a_body`, `restrict_in_a_type`, `cast_no_longer_aliases`, `one_of_two_casts_no_longer_aliases` |
 | A macro gives the changed function another name | `unknown` | `unknown` | `renames_the_function_by_macro` |
 | The file becomes a symbolic link out of the tree | **file not named** | file named | `symlink_out_of_the_tree` in `attacks_run.rs` |
 
@@ -369,7 +375,6 @@ The first list is the one in the README's [Limits](README.md#limits). These are 
 - what a function does with a null pointer or a negative length, when both versions test for one: `return -1` that becomes `return 0` there. The report names the line;
 - two pointers to the same place;
 - a part of a line that no tried input reaches, such as one side of an `||`, or a check that was removed. At best the report names a line;
-- a declaration that changes while no function does: a function or a variable becomes `static`, a `typedef` loses its sign;
 - what only the optimizer acts on, such as an `int` written through a `float *`, or whether two arrays lie side by side, when it shows on none of the inputs that the real programs run on, or only with another of the flag sets a file is built with;
 - a tracked file that the build changes where the check does not see it. A `.c` file that the pull request changes is read as committed. So is a header that the build removes after git was told not to look at it (`--assume-unchanged`, `--skip-worktree`). And a header that the build makes from a file the pull request changes, one not named like a build file or a template of that header (`tools/gen.sh`), is read as your checkout has it;
 - two committed headers that hold the same, of which `#import` skips one;

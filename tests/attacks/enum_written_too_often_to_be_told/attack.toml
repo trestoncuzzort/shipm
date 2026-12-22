@@ -1,0 +1,4 @@
+tries = "uses an enum so often elsewhere in the file that the model is not told its type"
+function = "drop"
+outcome = ["changed", "conditional", "unknown"]
+cflags = "-std=gnu11"

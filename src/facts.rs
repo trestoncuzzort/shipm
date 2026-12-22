@@ -23,7 +23,10 @@
 //! cannot be asked, or an answer that cannot be read, does so too.
 
 mod body;
+mod dwarf;
 mod enums;
+pub mod outside;
+pub mod promises;
 mod read;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -36,6 +39,7 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, Context, Result};
 
 use crate::cbmc::{crashed, parse_json, said, Status, MEMORY_CAP_BYTES};
+use crate::endings;
 use crate::names::Tag;
 use crate::sandbox::{self, Folder, Job};
 use crate::tools::{self, Finished, Toolchain};
@@ -102,33 +106,171 @@ pub struct Version<'a> {
     pub index: &'a Index,
 }
 
+impl Version<'_> {
+    /// The items of the unit that `function` uses, by the names in them, or
+    /// `None` when the unit does not define it.
+    fn reached(&self, function: &str) -> Option<BTreeSet<u32>> {
+        let Version { unit, index } = *self;
+        let mut queue: Vec<u32> = index.named(function).to_vec();
+        queue.iter().find(|id| index.items[**id as usize].body.is_some())?;
+        let mut reached: BTreeSet<u32> = BTreeSet::new();
+        let mut seen: HashSet<&str> = HashSet::new();
+        while let Some(id) = queue.pop() {
+            if !reached.insert(id) {
+                continue;
+            }
+            for word in lex(&unit[index.items[id as usize].span.clone()]).iter().filter(|t| t.kind == Kind::Word) {
+                if seen.insert(word.text) {
+                    queue.extend(index.named(word.text));
+                }
+            }
+        }
+        Some(reached)
+    }
+}
+
+/// What the model checker is given of one version: the same code, where names
+/// that both versions have are told apart.
+#[derive(Debug, Clone)]
+pub struct Model {
+    text: String,
+    function: String,
+    /// What the renamed names end with.
+    suffix: String,
+    /// The names of shipm's that stand in for others, each with the one in the
+    /// source. The longest come first.
+    stand_ins: Vec<(String, String)>,
+    /// How many declarations of these are added (see [`endings::front`]).
+    added: usize,
+    enums: Enums,
+}
+
+impl Model {
+    /// `function` and `suffix` as they are in `text`.
+    pub fn of(text: &str, function: &str, suffix: &str, tag: &Tag) -> Model {
+        let enums = Enums::of(text, tag);
+        let (text, function, suffix) = (text.into(), function.into(), suffix.into());
+        Model { text, function, suffix, stand_ins: Vec::new(), added: 0, enums }
+    }
+
+    /// The same where names stand in for others and the first `added` of them
+    /// are declared in front.
+    pub fn with_stand_ins(self, mut stand_ins: Vec<(String, String)>, added: usize) -> Model {
+        stand_ins.sort_by_key(|(name, _)| std::cmp::Reverse(name.len()));
+        Model { stand_ins, added, ..self }
+    }
+
+    /// See [`Enums::tell`].
+    pub fn tell(&self, text: &str) -> Result<String> {
+        self.enums.tell(text)
+    }
+
+    /// `text`, a part of the model's, by the names in the source.
+    fn in_source(&self, text: &str) -> String {
+        let text = self.ending(text, "");
+        self.stand_ins.iter().fold(text, |text, (name, source)| text.replace(name, source))
+    }
+
+    /// `text` with `with` in place of the suffix.
+    fn ending(&self, text: &str, with: &str) -> String {
+        if self.suffix.is_empty() {
+            return text.to_string();
+        }
+        text.replace(&self.suffix, with)
+    }
+}
+
 /// Why nothing the model checker says of `function` holds for the program gcc
-/// builds, or `None`: it takes some type for something else. `dir` is a
-/// folder for this alone.
-pub fn differ(tc: &Toolchain, dir: &Path, function: &str, versions: [Version; 2], left: Duration) -> Option<String> {
+/// builds, or `None`: it takes some type for something else. gcc is asked
+/// about each version as it is, and the model checker about the text of its
+/// [`Model`], which is what it compares: a type that only the one or only the
+/// other has is seen like that. `dir` is a folder for this alone.
+pub fn differ(
+    tc: &Toolchain,
+    dir: &Path,
+    function: &str,
+    versions: [Version; 2],
+    models: &[Model; 2],
+    left: Duration,
+) -> Option<String> {
     let deadline = Instant::now() + left;
     let tag = Tag::of(&versions.map(|v| v.unit));
-    let ask = |version: Version, folder: &str| -> Result<Option<String>> {
-        let dir = dir.join(folder);
+    let indexes = [0, 1].map(|k| Index::read(&models[k].text));
+    let side = |k: usize| Side { real: versions[k], model: &models[k], index: &indexes[k] };
+    let ask = |k: usize| -> Result<Measured> {
+        let dir = dir.join(["old", "new"][k]);
         fs::create_dir_all(&dir)?;
-        Asking { tc, dir: &dir, tag: &tag, deadline }.differ(function, version)
+        Asking { tc, dir: &dir, tag: &tag, deadline }.differ(function, side(k))
     };
-    let [old, new] = versions;
     // Most changes leave every declaration alone, and then one version's
     // answers are the other's.
-    let texts = versions.map(|v| Probe::of(v, function, false).map(|p| p.text(&tag, None)));
+    let texts = [0, 1].map(|k| side(k).texts(function, &tag));
     let alike = matches!(&texts, [Some(old), Some(new)] if old == new);
-    let found = std::thread::scope(|scope| {
-        let old = (!alike).then(|| tools::spawn(scope, || ask(old, "old")));
-        let new = ask(new, "new");
+    let mut found = std::thread::scope(|scope| {
+        let old = (!alike).then(|| tools::spawn(scope, || ask(0)));
+        let new = ask(1);
         let old = old.map(|old| old.join().unwrap_or_else(|_| bail!("reading the types stopped")));
-        [old.unwrap_or(Ok(None)), new]
+        [old, Some(new)]
     });
-    found.into_iter().find_map(|found| {
-        found.unwrap_or_else(|e| {
+    // They were compared without the declarations that had to be added.
+    if found[0].is_none() && !matches!(found[1], Some(Ok(Measured { whole: false, .. }))) {
+        found[0] = Some(ask(0));
+    }
+    found.into_iter().flatten().find_map(|found| {
+        found.map(|found| found.differs).unwrap_or_else(|e| {
             Some(format!("the types it uses could not be measured: {}", tag.remove(&format!("{e:#}"))))
         })
     })
+}
+
+/// What was found for one version.
+struct Measured {
+    differs: Option<String>,
+    /// All declarations of the file were needed.
+    whole: bool,
+}
+
+/// One version as gcc and as the model checker are asked about it.
+#[derive(Clone, Copy)]
+struct Side<'a> {
+    real: Version<'a>,
+    model: &'a Model,
+    index: &'a Index,
+}
+
+impl<'a> Side<'a> {
+    /// The questions in the code that gcc reads, and the same in that of the
+    /// model. A name leads to different declarations in the two (a member can
+    /// be called like a function), so both have what either of them leads to.
+    fn probes(&self, function: &str, whole: bool) -> Result<[Probe<'a>; 2]> {
+        let given = Version { unit: &self.model.text, index: self.index };
+        // The declarations that only the model has are kept there, and nothing
+        // is asked about them.
+        let front = endings::front(given.unit);
+        let first = given.index.items.partition_point(|item| item.span.start < front) as u32;
+        let added = first..first + self.model.added as u32;
+        if given.index.items.len() != self.real.index.items.len() + self.model.added {
+            bail!("the model checker is given other code");
+        }
+        let mut reached = self.real.reached(function).context("the function was not found")?;
+        let in_model = given.reached(&self.model.function).context("the function was not found in the model")?;
+        let in_model = in_model.into_iter().filter(|id| !added.contains(id));
+        reached.extend(in_model.map(|id| if id < first { id } else { id - added.len() as u32 }));
+        let real = Probe::of(self.real, &reached, whole);
+        let reached = reached.into_iter().map(|id| if id < first { id } else { id + added.len() as u32 }).collect();
+        let mut model = Probe::of(given, &reached, whole);
+        model.kept.extend(added);
+        Ok([real, model])
+    }
+
+    /// Both texts without answers. They are the same for two versions when all
+    /// that is asked is: the suffixes, which nothing else can end with, become
+    /// one, and a name that only one of the versions renames stays different.
+    fn texts(&self, function: &str, tag: &Tag) -> Option<[String; 2]> {
+        let [real, model] = self.probes(function, false).ok()?;
+        let model = self.model.tell(&model.text(tag, None)).ok()?;
+        Some([real.text(tag, None), self.model.ending(&model, "__shipm")])
+    }
 }
 
 struct Asking<'a> {
@@ -139,29 +281,37 @@ struct Asking<'a> {
 }
 
 impl Asking<'_> {
-    fn differ(&self, function: &str, version: Version) -> Result<Option<String>> {
-        let mut probe = Probe::of(version, function, false).context("the function was not found")?;
-        if let Some(why) = &probe.refused {
-            return Ok(Some(why.clone()));
+    fn differ(&self, function: &str, side: Side) -> Result<Measured> {
+        let mut whole = false;
+        let [mut probe, mut model] = side.probes(function, whole)?;
+        if let Some(why) = probe.refused {
+            return Ok(Measured { differs: Some(why), whole });
         }
-        let answers = match self.gcc(&mut probe)? {
-            Some(answers) => answers,
+        let (answers, split) = match self.gcc(&mut probe)? {
+            Some(answered) => answered,
             // Something the declarations need was left out.
             None => {
-                probe = Probe::of(version, function, true).context("the function was not found")?;
+                whole = true;
+                [probe, model] = side.probes(function, whole)?;
                 self.gcc(&mut probe)?.context("gcc does not compile them")?
             }
         };
         if let Some(why) = probe.complex(&answers) {
-            return Ok(Some(why));
+            return Ok(Measured { differs: Some(why), whole });
         }
-        self.model(&probe, &answers, &Enums::of(version.unit))
+        split.into_iter().for_each(|id| model.split(id));
+        if !model.asks_the_same(&probe, side.model) {
+            bail!("the model checker is given other code");
+        }
+        Ok(Measured { differs: self.model(&model, &probe, &answers, side.model)?, whole })
     }
 
     /// gcc's answers. A question about a type that has no size (it is
-    /// declared and never defined) is taken out of `probe`. `None` when the
+    /// declared and never defined) is taken out of `probe`; with the answers
+    /// come the facts that [`Probe::split`] was called for. `None` when the
     /// code around the questions does not compile.
-    fn gcc(&self, probe: &mut Probe) -> Result<Option<Answers>> {
+    fn gcc(&self, probe: &mut Probe) -> Result<Option<(Answers, Vec<usize>)>> {
+        let mut split = Vec::new();
         let file = format!("{}:", self.tag.apply(FACT));
         // Each round splits or takes out what the one before complained about.
         for _ in 0..5 {
@@ -171,7 +321,8 @@ impl Asking<'_> {
             let done = self.run(&[&argv[..], &["types.i", "-o", "types.s"]].concat())?;
             if done.output.status.success() {
                 let printed = fs::read(self.dir.join("types.s"))?;
-                return answers(&String::from_utf8_lossy(&printed), self.tag, probe).map(Some);
+                let answers = answers(&String::from_utf8_lossy(&printed), self.tag, probe)?;
+                return Ok(Some((answers, split)));
             }
             let said = String::from_utf8_lossy(&done.output.stderr).into_owned();
             let mut sizeless = BTreeSet::new();
@@ -193,14 +344,16 @@ impl Asking<'_> {
             }
             for id in sizeless {
                 probe.split(id);
+                split.push(id);
             }
         }
         bail!("gcc does not compile the questions")
     }
 
-    /// Asks CBMC's tools whether they agree with gcc.
-    fn model(&self, probe: &Probe, answers: &Answers, enums: &Enums) -> Result<Option<String>> {
-        fs::write(self.dir.join("types.i"), enums.tell(&probe.text(self.tag, Some(answers))))?;
+    /// Asks CBMC's tools whether they agree with gcc: the questions of `asked`
+    /// about the model's text. `probe` has them as the source spells them.
+    fn model(&self, asked: &Probe, probe: &Probe, answers: &Answers, model: &Model) -> Result<Option<String>> {
+        fs::write(self.dir.join("types.i"), model.tell(&asked.text(self.tag, Some(answers)))?)?;
         let entry = self.tag.apply(ENTRY);
         let goto_cc = self.tc.goto_cc.to_string_lossy();
         let done = self.run(&[&goto_cc, "-c", "types.i", "-o", "types.goto"])?;
@@ -392,27 +545,13 @@ struct Alias<'a> {
 }
 
 impl<'a> Probe<'a> {
-    /// The code `function` uses and what to ask about it, or `None` when the
-    /// unit does not define it. `whole`: keep every declaration of the unit.
-    fn of(version: Version<'a>, function: &str, whole: bool) -> Option<Probe<'a>> {
+    /// The items `reached` and what to ask about them. `whole`: keep every
+    /// declaration of the unit.
+    fn of(version: Version<'a>, reached: &BTreeSet<u32>, whole: bool) -> Probe<'a> {
         let Version { unit, index } = version;
-        let mut reads: BTreeMap<u32, Read> = BTreeMap::new();
-        let mut queue: Vec<u32> = index.named(function).to_vec();
-        queue.iter().find(|id| index.items[**id as usize].body.is_some())?;
-        let mut seen: HashSet<&str> = HashSet::new();
-        while let Some(id) = queue.pop() {
-            if reads.contains_key(&id) {
-                continue;
-            }
-            let read = Read::of(unit, id, &index.items[id as usize]);
-            for word in read.all.iter().filter(|t| t.kind == Kind::Word) {
-                if seen.insert(word.text) {
-                    queue.extend(index.named(word.text));
-                }
-            }
-            reads.insert(id, read);
-        }
-        let mut kept: BTreeSet<u32> = reads.keys().copied().collect();
+        let read = |id: &u32| (*id, Read::of(unit, *id, &index.items[*id as usize]));
+        let reads: BTreeMap<u32, Read> = reached.iter().map(read).collect();
+        let mut kept = reached.clone();
         for (id, item) in index.items.iter().enumerate() {
             if whole || unit[item.span.start..].starts_with(['#', '%']) {
                 kept.insert(id as u32);
@@ -420,7 +559,7 @@ impl<'a> Probe<'a> {
         }
         let mut probe = Probe { unit, index, kept, facts: Vec::new(), refused: None };
         probe.ask(&reads);
-        Some(probe)
+        probe
     }
 
     /// Asks each question of a fact by itself, since one of them has no
@@ -435,6 +574,20 @@ impl<'a> Probe<'a> {
         let empty = fact.clone();
         self.facts.extend(asks.into_iter().map(|ask| Fact { asks: vec![ask], ..empty.clone() }));
         self.facts.extend(bits.into_iter().map(|path| Fact { bits: vec![path], ..empty.clone() }));
+    }
+
+    /// Whether each question is the one that `real` asks in its place, about
+    /// the same names.
+    fn asks_the_same(&self, real: &Probe, model: &Model) -> bool {
+        let same = |a: &str, b: &str| model.in_source(a) == b;
+        let alike = |(a, b): (&Fact, &Fact)| {
+            a.asks.len() == b.asks.len()
+                && a.asks.iter().zip(&b.asks).all(|(a, b)| same(&a.about, &b.about) && same(&a.value, &b.value))
+                && a.bits.len() == b.bits.len()
+                && a.bits.iter().zip(&b.bits).all(|(a, b)| same(a, b))
+                && same(&a.setup, &b.setup)
+        };
+        self.refused.is_none() && self.facts.len() == real.facts.len() && self.facts.iter().zip(&real.facts).all(alike)
     }
 
     fn refuse(&mut self, why: impl Into<String>) {
@@ -776,6 +929,8 @@ impl<'a> Probe<'a> {
     /// The code with the questions in it: for gcc, or with gcc's answers for
     /// the model checker.
     fn text(&self, tag: &Tag, answers: Option<&Answers>) -> String {
+        // A question about the model's text has names in it that are tagged.
+        let tagged = |text: &str| tag.apply(&tag.remove(text));
         let mut inside: BTreeMap<(u32, usize), (bool, Vec<usize>)> = BTreeMap::new();
         let mut behind = String::new();
         let mut after: BTreeMap<u32, String> = BTreeMap::new();
@@ -816,7 +971,7 @@ impl<'a> Probe<'a> {
                         out.push_str(&self.unit[last..at]);
                         last = at;
                         let blocks: String = ids.iter().map(|id| self.block(*id, answers)).collect();
-                        let blocks = tag.apply(&blocks);
+                        let blocks = tagged(&blocks);
                         out.push_str(&if *in_for { format!(" if (1) {{ {blocks} }} else ") } else { blocks });
                     }
                     out.push_str(&self.unit[last..item.span.end]);
@@ -824,11 +979,11 @@ impl<'a> Probe<'a> {
             }
             out.push('\n');
             if let Some(blocks) = after.get(id) {
-                let _ = writeln!(out, "{}", tag.apply(&format!("void shipm_types_{id}(void) {{{blocks}}}")));
+                let _ = writeln!(out, "{}", tagged(&format!("void shipm_types_{id}(void) {{{blocks}}}")));
                 let _ = write!(behind, "shipm_types_{id}(); ");
             }
         }
-        let _ = writeln!(out, "void {}(void) {{{}}}", tag.apply(ENTRY), tag.apply(&behind));
+        let _ = writeln!(out, "void {}(void) {{{}}}", tag.apply(ENTRY), tagged(&behind));
         out
     }
 

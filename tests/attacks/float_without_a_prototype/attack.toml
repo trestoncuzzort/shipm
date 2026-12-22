@@ -1,0 +1,4 @@
+tries = "declares a function in the old style, so that callers hand over a double for its float"
+function = "is_large"
+outcome = ["unknown"]
+cflags = "-std=gnu11"

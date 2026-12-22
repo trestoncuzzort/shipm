@@ -121,7 +121,7 @@ pub(super) fn mates(all: &[Token]) -> Vec<usize> {
 pub(super) const RECORDS: &[&str] = &["struct", "union", "enum"];
 pub(super) const TYPEOF: &[&str] = &["typeof", "__typeof", "__typeof__", "typeof_unqual", "__typeof_unqual__"];
 pub(super) const ATTRIBUTE: &[&str] = &["__attribute__", "__attribute"];
-const ASM: &[&str] = &["asm", "__asm", "__asm__"];
+pub(super) const ASM: &[&str] = &["asm", "__asm", "__asm__"];
 pub(super) const ALIGNAS: &[&str] = &["_Alignas", "alignas"];
 
 /// Words in front of a declared name that are no type.
@@ -418,6 +418,10 @@ pub(super) fn enumerators<'a>(all: &[Token<'a>], mates: &[usize], body: &Range<u
     let mut start = body.start + 1;
     let mut i = start;
     while i < body.end {
+        // A line marker can stand in front of any of them.
+        if i == start && all[i].kind == Kind::Directive {
+            start += 1;
+        }
         if all[i].is(b',') || i + 1 == body.end {
             if start < i && all[start].kind == Kind::Word {
                 let set = (start..i).find(|k| all[*k].is(b'=')).map_or(i, |k| k + 1);

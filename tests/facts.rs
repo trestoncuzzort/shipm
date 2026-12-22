@@ -7,7 +7,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use shipm::facts::{differ, Enums, Index, Version};
+use shipm::facts::{differ, Enums, Index, Model, Version};
+use shipm::names::Tag;
 use shipm::tools::Toolchain;
 
 const CAP: Duration = Duration::from_secs(120);
@@ -17,7 +18,22 @@ fn measured(tc: &Toolchain, unit: &str) -> Option<String> {
     let dir = tempfile::tempdir().unwrap();
     let index = Index::read(unit);
     let version = Version { unit, index: &index };
-    differ(tc, dir.path(), "f", [version, version], CAP)
+    differ(tc, dir.path(), "f", [version, version], &[model(unit), model(unit)], CAP)
+}
+
+/// The model of `unit` where nothing is renamed.
+fn model(unit: &str) -> Model {
+    Model::of(unit, "f", "", &tag())
+}
+
+fn tag() -> Tag {
+    Tag::of(&["a unit"])
+}
+
+/// `unit` as the model checker is told it, with shipm's names as they are
+/// before the tag goes in.
+fn told(unit: &str) -> String {
+    tag().remove(&Enums::of(unit, &tag()).tell(unit).unwrap())
 }
 
 /// Runs every unit of `cases`, some at a time, and returns what is wrong.
@@ -127,6 +143,7 @@ const PLAIN: &[(&str, &str)] = &[
     ("enum a { NEAR, FAR = 1ul << 40 }; enum b { LOW = -1, HIGH = 0x80000000 }; enum c { TOP = 0xffffffff }; long f(enum a v, enum b w, enum c x) { return v + w + x; }", ""),
     ("static inline int g(int) __attribute__((always_inline)); static inline int g(int v) { return v; } int f(int v) { struct { int a; } s = {v}; return g(v) + sizeof s; }", ""),
     ("enum e { LOW = 1, HIGH = 1u << 31 }; struct s { int LOW; }; int f(int v, struct s *p) { return v > LOW ? HIGH : p->LOW; }", ""),
+    ("int f(int v) { enum e { A = 0u, B } x = v; enum e y = x; { enum e z = y; v += sizeof(z) == 4; } return y == B; }", ""),
     ("int f(void) { enum { BIG = 0x100000000, LOW = 1 }; return sizeof(LOW) + _Generic(LOW, unsigned long: 1, default: 2); }", ""),
     ("enum late; int f(enum late *p); enum late { A, B }; int f(enum late *p) { return *p == B; }", ""),
     ("struct s { unsigned a : 3, : 2, b : 9; int c : 7; _Bool d : 1; } ; int f(struct s *p) { return p->a + p->b * p->c - p->d; }", ""),
@@ -153,24 +170,33 @@ fn ordinary_types_are_read_alike() {
 
 #[test]
 fn an_enum_is_told_as_the_number_gcc_takes_it_for() {
-    let told = |unit: &str| Enums::of(unit).tell(unit);
     assert_eq!(told("enum e { A, B = 4, C }; enum e x;"), "enum e { A, B = 4, C }; unsigned int x;");
-    // One that may be negative is left to the model checker to work out.
-    let asked = told("enum e { A = -1, B }; enum e x;");
-    assert!(
-        asked.starts_with("enum e { A = -1, B }; __typeof__(__builtin_choose_expr((A) < 0 || (B) < 0, "),
-        "{asked}"
-    );
+    // One that may be negative is left to the model checker to work out, once
+    // and where the constants mean what they do in the enum.
+    let asked = told("enum e { A = -1, B }; enum e x; void g(int A) { enum e y; }");
+    let named = "enum e { A = -1, B }; typedef __typeof__(__builtin_choose_expr((A) < 0 || (B) < 0, ";
+    assert!(asked.starts_with(named), "{asked}");
+    assert!(asked.ends_with(" shipm_enum_e; shipm_enum_e x; void g(int A) { shipm_enum_e y; }"), "{asked}");
     let declared = "typedef __typeof__((enum { A, B })0, (unsigned int)0) e;";
     assert_eq!(told("typedef enum { A, B } e;"), declared);
     // Constants of another enum, and what is not surely small.
     assert!(told("enum a { N = 9 }; enum b { M = (N * 100) + 1 }; enum b x;").ends_with("unsigned int x;"));
-    assert!(told("enum a { N = 9 }; enum b { M = 1 << N + 22 }; enum b x;").ends_with("0ul, 0u))) x;"));
-    assert!(told("enum b { M = 1 << 31 }; enum b x;").ends_with("0ul, 0u))) x;"));
-    // A constant beside one that is no `int` is none either.
-    let cast = told("enum e { A, B = 1u << 31 }; long f(struct s *p) { return p->A + A; }");
-    assert!(cast.contains("return p->A + ((__typeof__(") && cast.ends_with(")A); }"), "{cast}");
-    assert_eq!(told("enum e { A = -2, B }; int f(void) { return A; }").matches("typeof").count(), 0);
+    for wide in ["enum a { N = 9 }; enum b { M = 1 << N + 22 }; enum b x;", "enum b { M = 1 << 31 }; enum b x;"] {
+        assert!(told(wide).ends_with("0ul, 0u))) shipm_enum_b; shipm_enum_b x;"), "{}", told(wide));
+    }
+    // A constant beside one that is no `int` is none either. That is told in
+    // the enum, and no use of the name is touched: it may be another's.
+    let uses = "long f(struct s *p, int A) { goto B; B: return p->A + A; }";
+    let cast = told(&format!("enum e {{ A, B = 1u << 31 }}; {uses}"));
+    assert!(cast.starts_with("enum e { shipm_least_A = ") && cast.contains(", A = 0, B = 1u << 31 };"), "{cast}");
+    assert!(cast.ends_with(uses), "{cast}");
+    assert_eq!(told("enum e { A = -2, B }; int f(void) { return A; }").matches("shipm_least").count(), 0);
+    // No name can stand behind these: not in the same scope, or not yet.
+    for left in ["void g(enum e { A = -1 } x, enum e y);", "enum e { A = -1 } g(enum e x) { return x; }"] {
+        assert!(!told(left).contains("shipm_enum") && told(left).contains("enum e "), "{}", told(left));
+    }
+    let member = told("struct s { struct { enum e { A = -1 } x; } in; } v; enum e y;");
+    assert!(member.contains(" in; } v; typedef ") && member.ends_with("shipm_enum_e y;"), "{member}");
     // An attribute may make it smaller, and a tag may have two meanings.
     let small = "enum e { A } __attribute__((packed)); enum e x;";
     assert_eq!(told(small), small);
@@ -179,6 +205,77 @@ fn an_enum_is_told_as_the_number_gcc_takes_it_for() {
     let mode = "int mode(int QI) { return mode(QI); } typedef int t __attribute__((unused, mode (QI)));";
     assert_eq!(told(mode), mode.replace("mode (QI)", "mode (__QI__)"));
     assert_eq!(told("enum e;\nenum e\n{ A };\n").lines().count(), 3);
+    let marked = "enum e {\n# 9 \"a.h\"\n A = 1u << 31,\n B };\nenum e x;\n";
+    assert_eq!(told(marked).lines().count(), marked.lines().count());
+}
+
+/// What is measured is a part of what is compared. It is told alike only if
+/// a declaration is told by its own text and what the whole file's enums are.
+#[test]
+fn a_part_of_a_file_is_told_as_in_the_whole() {
+    let parts = [
+        "enum a { A = -1, B, C = 1ul << 40 };",
+        "typedef enum b { D, E = 0x80000000, F } b_t;",
+        "enum late *p;",
+        "enum late { G = -5, H };",
+        "struct s { enum c { I = -1 } x; enum late y; int A : 3; } v[H + 6];",
+        "enum d { J = B } g(int A, enum a D) { enum { A1 = 1, J = 7 }; enum a x = A; return x; }",
+        "void h(enum a A) { enum e { K = -1, B = 3u } x; { enum e y = K; } for (enum a D = A; ; ) ; }",
+        "typedef int q __attribute__((mode(QI)));",
+        "extern enum c w; enum b z[sizeof(enum late)];",
+    ];
+    let enums = Enums::of(&parts.join("\n"), &tag());
+    let alone: Vec<String> = parts.iter().map(|part| enums.tell(part).unwrap()).collect();
+    let whole = enums.tell(&parts.join("\n")).unwrap();
+    // A name that is declared in another part is not there for this one, and
+    // then it does not compile or stays as it is; it is never told otherwise.
+    for (k, (part, line)) in alone.iter().zip(whole.lines()).enumerate() {
+        let known = ["enum a", "enum b", "enum late", "enum c", "enum e"];
+        let plain = |text: &str| {
+            known
+                .iter()
+                .fold(tag().remove(text), |text, tag| text.replace(&format!("shipm_{}", tag.replace(' ', "_")), tag))
+        };
+        assert_eq!(plain(part), plain(line), "part {k}");
+    }
+}
+
+/// The text is never left as it is because it is too long.
+#[test]
+fn a_file_too_long_to_tell_is_an_error() {
+    let many = |uses: usize| format!("enum e {{ A = -1 }}; void f({}enum e x);", "enum e, ".repeat(uses));
+    assert!(told(&many(50_000)).matches("shipm_enum_e").count() == 50_002);
+    // Used often beside constants with long names, it stays short.
+    let long: String = (0..38).map(|k| format!(", {}{k} = {k}u", "a".repeat(200))).collect();
+    let uses = format!("enum level {{ LOW = 0u{long} }}; void f({}int x);", "enum level, ".repeat(1400));
+    assert!(told(&uses).len() < 300_000, "{}", told(&uses).len());
+    let error = Enums::of(&many(1_500_000), &tag()).tell(&many(1_500_000)).unwrap_err();
+    assert!(error.to_string().contains("too many to write out"), "{error}");
+}
+
+/// The text that is compared has other names, and one of them can change what
+/// a type is: `n` in it is the variable once and the type once.
+#[test]
+fn what_only_the_compared_text_says_is_measured() {
+    let tc = Toolchain::detect().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let real = "int n; int f(int a) { typedef char n[3]; return a + sizeof(n); }";
+    let tag = Tag::of(&[real, real]);
+    let suffix = tag.apply("__shipm_old");
+    let renamed = |uses: &str| {
+        real.replace("int n;", &format!("int n{suffix};")).replace(" f(", &format!(" f{suffix}(")).replace("(n)", uses)
+    };
+    let index = Index::read(real);
+    let version = Version { unit: real, index: &index };
+    let asked = |text: &str| {
+        let models = [text, text].map(|text| Model::of(text, &format!("f{suffix}"), &suffix, &tag));
+        differ(&tc, dir.path(), "f", [version, version], &models, CAP)
+    };
+    assert_eq!(asked(&renamed("(n)")), None);
+    let why = asked(&renamed(&format!("(n{suffix})"))).unwrap();
+    assert!(why.contains("differently: it is 3 to the compiler"), "{why}");
+    let why = asked(&renamed("(a)")).unwrap();
+    assert!(why.contains("the model checker is given other code"), "{why}");
 }
 
 /// A pull request can nest anything as deep as it likes.
@@ -197,12 +294,41 @@ fn deep_nesting_neither_ends_nor_stalls_the_reading() {
     ] {
         let start = Instant::now();
         let index = Index::read(&unit);
-        let told = Enums::of(&unit).tell(&unit);
-        assert!(told.len() >= unit.len());
+        // Enums inside the values of others would be copied again and again.
+        let long = Enums::of(&unit, &tag()).tell(&unit);
+        assert_eq!(long.is_err(), unit.contains("enum"), "{}", &unit[..60]);
         let dir = tempfile::tempdir().unwrap();
         let version = Version { unit: &unit, index: &index };
-        let why = differ(&tc, dir.path(), "f", [version, version], Duration::from_secs(20));
+        let why =
+            differ(&tc, dir.path(), "f", [version, version], &[model(&unit), model(&unit)], Duration::from_secs(20));
         println!("{:?} {:?}", start.elapsed(), why.map(|w| w.chars().take(120).collect::<String>()));
         assert!(start.elapsed() < Duration::from_secs(90), "{}", &unit[..60]);
+    }
+}
+
+/// `exit` and the like have stand-ins in the compared text, declared in front.
+#[test]
+fn a_stand_in_is_known_for_what_it_stands_for() {
+    let tc = Toolchain::detect().unwrap();
+    let real = "#pragma GCC diagnostic push\nvoid exit(int); int f(int a) { if (a) exit(sizeof(a)); return sizeof(exit(a), a); }";
+    let tag = Tag::of(&[real, real]);
+    let bye = tag.apply("shipm_bye");
+    let front = |added: &str, size: &str| {
+        let text = real.replace("exit(", &format!("{bye}(")).replace("sizeof(a)", size);
+        text.replacen("\nvoid", &format!("\n{added}void"), 1)
+    };
+    let index = Index::read(real);
+    let version = Version { unit: real, index: &index };
+    let asked = |text: &str, added: usize| {
+        let dir = tempfile::tempdir().unwrap();
+        let model = || Model::of(text, "f", "", &tag).with_stand_ins(vec![(bye.clone(), "exit".into())], added);
+        differ(&tc, dir.path(), "f", [version, version], &[model(), model()], CAP)
+    };
+    let declared = format!("void {bye}(int shipm_status) __attribute__((__noreturn__)); ");
+    assert_eq!(asked(&front("", "sizeof(a)"), 0), None);
+    assert_eq!(asked(&front(&declared, "sizeof(a)"), 1), None);
+    for (text, added) in [(front(&declared, "sizeof(a)"), 0), (front(&declared, "sizeof(a + 1L)"), 1)] {
+        let why = asked(&text, added).unwrap();
+        assert!(why.contains("the model checker is given other code"), "{why}");
     }
 }

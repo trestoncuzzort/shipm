@@ -1,0 +1,5 @@
+tries = "a parameter gets another name, in a prototype too, beside visibility and restrict"
+function = "sum"
+outcome = ["same"]
+cflags = "-std=gnu11"
+guard = true

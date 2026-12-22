@@ -1,0 +1,5 @@
+tries = "promises with restrict on a variable in a body that two pointers lead apart"
+function = "set_both"
+outcome = ["unknown"]
+reason_has = "restrict"
+cflags = "-std=gnu11"

@@ -12,7 +12,7 @@
 //! command also has a time cap, what is left of the run's, and a memory cap.
 
 use std::cell::OnceCell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::io::{Seek as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -159,6 +159,12 @@ impl Git {
 
     /// Runs git, with `index` in place of the repository's own index.
     fn run(&self, args: &[&str], index: Option<&Path>, stdin: Stdio) -> Result<Vec<u8>> {
+        Ok(self.unless_silent(args, index, stdin)?.unwrap_or_default())
+    }
+
+    /// The same, or `None` when git ends with status 1 and says nothing:
+    /// `git grep` found nothing.
+    fn unless_silent(&self, args: &[&str], index: Option<&Path>, stdin: Stdio) -> Result<Option<Vec<u8>>> {
         let mut cmd = capped_git(index.map(|_| INDEX_BYTES));
         cmd.arg("-C")
             .arg(&self.dir)
@@ -182,6 +188,9 @@ impl Git {
             let _ = self.clock.stopped.set(why.clone());
             bail!(why);
         }
+        if args.contains(&"grep") && done.output.status.code() == Some(1) && done.output.stderr.is_empty() {
+            return Ok(None);
+        }
         if !done.output.status.success() {
             let said = String::from_utf8_lossy(&done.output.stderr);
             let cap = match said.to_lowercase().contains("out of memory") {
@@ -193,7 +202,7 @@ impl Git {
         if done.truncated {
             bail!("git {what} printed more than {} MB", OUTPUT_BYTES >> 20);
         }
-        Ok(done.output.stdout)
+        Ok(Some(done.output.stdout))
     }
 
     /// For what is still done when the run cap has passed.
@@ -471,6 +480,32 @@ impl Repo {
         let mut paths: Vec<String> = out.split('\0').filter(|p| !p.is_empty()).map(str::to_string).collect();
         paths.sort();
         Ok(paths)
+    }
+
+    /// Which of `names` a file of the revision holds as a whole word, each
+    /// with the first such file. The file at `except` does not count.
+    pub fn naming(&self, rev: &str, names: &BTreeSet<&str>, except: &str) -> Result<BTreeMap<String, String>> {
+        let mut found = BTreeMap::new();
+        if names.is_empty() {
+            return Ok(found);
+        }
+        // Only what matches is printed, of a file that is not text as well.
+        let mut args = vec!["grep", "--no-color", "--no-line-number", "--no-column", "--full-name", "--no-textconv"];
+        args.extend(["-o", "-a", "-w", "-F", "-z"]);
+        args.extend(names.iter().flat_map(|name| ["-e", name]));
+        args.extend([rev, "--"]);
+        let out = self.git.bytes(&args)?;
+        // "<rev>:<path>\0<name>\n"
+        for line in out.split(|b| *b == b'\n') {
+            let Some(at) = line.iter().position(|b| *b == 0) else { continue };
+            let path = String::from_utf8_lossy(&line[..at]).into_owned();
+            let path = path.strip_prefix(rev).and_then(|p| p.strip_prefix(':')).unwrap_or(&path);
+            if path != except {
+                let name = String::from_utf8_lossy(&line[at + 1..]).into_owned();
+                found.entry(name).or_insert_with(|| path.to_string());
+            }
+        }
+        Ok(found)
     }
 
     /// Every path in a revision, in git's order.

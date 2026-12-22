@@ -1,0 +1,4 @@
+tries = "makes a type that holds 0 or 1 one that holds any number"
+function = "is_set"
+outcome = ["unknown"]
+cflags = "-std=gnu11"

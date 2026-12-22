@@ -39,7 +39,8 @@ use crate::ctypes::{global_kind, global_type, GlobalKind, Kind, Typedefs};
 use crate::diffparse::parse_unified_zero;
 use crate::disk;
 use crate::endings::{self, Ending, Version, ENDINGS};
-use crate::facts::{self, Enums};
+use crate::facts::outside::{self, Difference, Outside};
+use crate::facts::{self, promises, Model};
 use crate::flags::{another_compiler, Flags};
 use crate::git::{ChangedFile, CheckoutFiles, Repo, Sources, TempWorktree};
 use crate::harness::{self, Bounds, Global, Plan};
@@ -462,6 +463,46 @@ fn compare_all(functions: &mut [ChangedFunction]) {
     }
 }
 
+/// Lists the functions of the file that other files see differently though no
+/// token of them changed: a prototype can say it, or a pragma.
+fn list_declared(functions: &mut Vec<ChangedFunction>, outside: &Outside, fc: &FileChange, units: [&ParsedUnit; 2]) {
+    let [old, new] = units;
+    let text = new.unit.text();
+    let mut line = 1;
+    let mut at = 0;
+    for d in new.definitions.iter().flatten() {
+        line += text[at..d.span.start].matches('\n').count() as u32;
+        at = d.span.start;
+        let is_here = new.origins.at(line).is_some_and(|(file, _)| is_file(file, &fc.path));
+        let differs = match outside.unknown() {
+            Some(_) => outside::declared_in_other_words(&d.name, old, new),
+            // A type that changed is followed to whatever uses it.
+            None => outside.of(&d.name).iter().any(|found| !matches!(found, Difference::Type(..))),
+        };
+        if !is_here || !differs || !old.functions.iter().any(|f| f.name == d.name) {
+            continue;
+        }
+        let why = Some("is declared in another way".to_string());
+        match functions.iter_mut().find(|c| c.name == d.name) {
+            Some(known) if known.change == FunctionChange::NoTokenChange => {
+                (known.change, known.why) = (FunctionChange::Modified, why);
+            }
+            Some(_) => {}
+            None => {
+                let change = FunctionChange::Modified;
+                functions.push(ChangedFunction {
+                    path: fc.path.clone(),
+                    name: d.name.clone(),
+                    change,
+                    distance: 1,
+                    why,
+                });
+            }
+        }
+    }
+    functions.sort_by_key(|c| c.distance);
+}
+
 /// `outcome` with why the function was compared, where it has room for it.
 fn because(outcome: Outcome, why: Option<String>) -> Outcome {
     let Some(why) = why else { return outcome };
@@ -592,6 +633,8 @@ struct Compared {
     /// unit names them through a typedef (see `Parameter::base_type`).
     return_base_type: String,
     base_types: Vec<String>,
+    /// The two texts that were compared, once there are any.
+    models: Option<[Model; 2]>,
 }
 
 impl Compared {
@@ -607,6 +650,7 @@ impl Compared {
             real_runs: None,
             return_base_type: String::new(),
             base_types: Vec::new(),
+            models: None,
         }
     }
 
@@ -773,6 +817,11 @@ struct Traced {
     /// The words of the assembler code outside every function that changed.
     assembly: BTreeSet<String>,
     differs: Differs,
+    /// What other files see of the file's names.
+    outside: Outside,
+    /// The names of `outside` that are static in one version only and that
+    /// another file git tracks holds, each with that file.
+    named: BTreeMap<String, String>,
 }
 
 /// How much preprocessed text the units kept may hold together. Parsed, a
@@ -823,11 +872,22 @@ impl Run<'_> {
                     named.into_iter().any(|f| included.contains(f))
                 };
                 let reads_changed = before.into_iter().chain(after).any(read);
-                Ok((changed_in_units(fc, &changed, &old, &new), note, reads_changed))
+                let mut changes = changed_in_units(fc, &changed, &old, &new);
+                let flags = self.flags_of(fc).map_err(|why| anyhow!(why))?;
+                let visibility = flags.compared.iter().rev().find_map(|flag| flag.strip_prefix("-fvisibility="));
+                let outside = match (before, after) {
+                    (Some(before), Some(after)) => {
+                        let outside = Outside::compare(&self.tc, [before, after], visibility, PREPROCESS_CAP);
+                        list_declared(&mut changes.functions, &outside, fc, [before, after]);
+                        outside
+                    }
+                    _ => Outside::default(),
+                };
+                Ok((changes, outside, note, reads_changed))
             }),
         };
         match compiled {
-            Ok((Changes { mut functions, starts, unused, assembly, differs }, note, reads_changed)) => {
+            Ok((Changes { mut functions, starts, unused, assembly, differs }, outside, note, reads_changed)) => {
                 // To another compiler, or with the flags of another build, a
                 // line that is dropped here can be code.
                 let only_comments = same_text && !headers && !reads_changed && old.beside == new.beside;
@@ -837,7 +897,8 @@ impl Run<'_> {
                 }
                 let in_assembly = "assembler code outside every function changed, and what it changes is not checked";
                 let note = note.or_else(|| (!assembly.is_empty()).then(|| in_assembly.to_string()));
-                self.traced.insert(fc.path.clone(), Traced { starts, assembly, differs });
+                let (named, is_static) = self.named_elsewhere(fc, &outside);
+                self.traced.insert(fc.path.clone(), Traced { starts, assembly, differs, outside, named });
                 // Of a file without any function, `others` says it.
                 let has_functions = !old.functions.is_empty() || !new.functions.is_empty();
                 let unused = unused.first().filter(|_| has_functions).map(|first| {
@@ -848,7 +909,7 @@ impl Run<'_> {
                          not checked"
                     ))
                 });
-                let notes: Vec<String> = note.into_iter().chain(unused).collect();
+                let notes: Vec<String> = note.into_iter().chain(unused).chain(is_static).collect();
                 (functions, (!notes.is_empty()).then(|| notes.join("; ")))
             }
             Err(why) => {
@@ -860,6 +921,71 @@ impl Run<'_> {
                 (changed, in_text.or_else(|| beside.then(missed)))
             }
         }
+    }
+
+    /// Of the names in `outside` that are static in one version only, those
+    /// that another file git tracks holds, in either revision, and a line
+    /// about the others. Only another file can get another definition.
+    fn named_elsewhere(&self, fc: &FileChange, outside: &Outside) -> (BTreeMap<String, String>, Option<String>) {
+        let is_static = |found: &[Difference]| found.iter().any(|d| matches!(d, Difference::Static { .. }));
+        let names: BTreeSet<&str> =
+            outside.iter().filter(|(_, found)| is_static(found)).map(|(name, _)| name).collect();
+        let mut named = BTreeMap::new();
+        for (rev, path) in [(&self.head, &fc.path), (&self.base, &fc.old_path)] {
+            match self.repo.naming(rev, &names, path) {
+                Ok(found) => found.into_iter().for_each(|(name, file)| _ = named.entry(name).or_insert(file)),
+                // Then any of them may be named anywhere.
+                Err(_) => names.iter().for_each(|name| _ = named.entry(name.to_string()).or_default()),
+            }
+        }
+        let mut alone = names.iter().filter(|name| !named.contains_key(**name));
+        let line = alone.next().map(|first| {
+            let more = match alone.count() {
+                0 => String::new(),
+                n => format!(" and {n} more"),
+            };
+            shorten(&format!(
+                "{first}{more} became static or stopped being so, and no other file that git tracks names it"
+            ))
+        });
+        (named, line)
+    }
+
+    /// Why a `same` for `name` says too little: other files see it, or a
+    /// variable or an outside function it uses, differently in each version.
+    fn seen_differently(&self, path: &str, name: &str, units: [&ParsedUnit; 2]) -> Option<String> {
+        let Traced { outside, named, .. } = self.traced.get(path)?;
+        if let Some(why) = outside.unknown() {
+            return Some(Difference::Unknown(why.to_string()).sentence(name));
+        }
+        let differs = |name: &str, is_called: bool| {
+            outside.of(name).iter().find_map(|found| match found {
+                Difference::Static { .. } => {
+                    let file = named.get(name).filter(|_| !is_called)?;
+                    let file = if file.is_empty() { "another file" } else { file };
+                    Some(format!("{}, and {file} names it, so it may get another definition", found.sentence(name)))
+                }
+                found => Some(found.sentence(name)),
+            })
+        };
+        if outside.is_empty() {
+            return None;
+        }
+        if let Some(why) = differs(name, false) {
+            return Some(why);
+        }
+        let mut names = BTreeSet::new();
+        for unit in units {
+            // What the syntax tree does not know for a variable of the file
+            // counts by its name alone.
+            let known = unit.unit.file_scope_variables();
+            let functions = unit.unit.defined_functions();
+            let used = unit.unit.names_used(name).into_iter();
+            names.extend(used.filter(|n| !known.contains_key(n) && !functions.contains(n)));
+            names.extend(unit.unit.reachable(name).globals);
+        }
+        let is_called = |name: &str| units.iter().any(|unit| unit.prototypes.iter().any(|p| p.name == name));
+        names.iter().find_map(|used| differs(used, is_called(used)))
     }
 
     /// The signature of a function that only the compiler sees.
@@ -957,8 +1083,15 @@ impl Run<'_> {
                     .map(|why| self.scrub(&why, work.path()))
                     .or_else(|| audit::constructor_with_parameters(&old, &new))
                     .or_else(|| self.another_compiler(change))
+                    .or_else(|| self.seen_differently(&change.path, name, [&old, &new]))
+                    .or_else(|| {
+                        promises::differ(
+                            name,
+                            [&old, &new].map(|v| facts::Version { unit: v.unit.text(), index: &v.declared }),
+                        )
+                    })
                     .or_else(|| self.not_in_every_build(change, name, [&old, &new]))
-                    .or_else(|| self.types_differ(name, [&old, &new], work.path()))
+                    .or_else(|| self.types_differ(name, [&old, &new], compared.models.as_ref(), work.path()))
                     .or_else(|| blind::unseen(name, &old, &new, &self.opts.bounds, hit_bound));
                 other.map(|why| format!("no difference found, but {why}"))
             });
@@ -971,16 +1104,19 @@ impl Run<'_> {
     }
 
     /// The type `name` uses that the model checker takes for something else
-    /// than gcc does, in either version. `work` is the function's work folder.
-    fn types_differ(&self, name: &str, versions: [&ParsedUnit; 2], work: &Path) -> Option<String> {
-        let versions = versions.map(|v| facts::Version { unit: v.unit.text(), index: &v.declared });
-        let why = facts::differ(
-            &self.tc,
-            &work.join("types"),
-            name,
-            versions,
-            self.opts.time_cap.min(TYPES_CAP).min(self.time_left()),
-        )?;
+    /// than gcc does, in either version. `models` is what it was given, and
+    /// `work` the function's work folder.
+    fn types_differ(
+        &self,
+        name: &str,
+        [old, new]: [&ParsedUnit; 2],
+        models: Option<&[Model; 2]>,
+        work: &Path,
+    ) -> Option<String> {
+        let Some(models) = models else { return Some("the types it uses could not be measured".into()) };
+        let versions = [old, new].map(|v| facts::Version { unit: v.unit.text(), index: &v.declared });
+        let cap = self.opts.time_cap.min(TYPES_CAP).min(self.time_left());
+        let why = facts::differ(&self.tc, &work.join("types"), name, versions, models, cap)?;
         Some(self.scrub(&why, work))
     }
 
@@ -1157,8 +1293,16 @@ impl Run<'_> {
         // CBMC takes an enum for a signed number, and gcc for an unsigned one,
         // so it is told in the texts it is given and nowhere else. What is
         // generated for the model names the new version's types.
-        let enums = [&old_model, &new_model].map(|model| Enums::of(model));
-        let tell = |new: &str| enums[1].tell(new);
+        let model = |text: &str, unit: &Unit, suffix: &str| {
+            let suffix = tag.apply(suffix);
+            let endings = endings::anywhere(unit);
+            let stand_ins =
+                endings.iter().map(|e| (e.stand_in, e.name)).chain(renames.iter().map(|(from, to)| (*to, *from)));
+            let stand_ins = stand_ins.map(|(name, source)| (tag.apply(name), source.to_string())).collect();
+            Model::of(text, &format!("{name}{suffix}"), &suffix, &tag).with_stand_ins(stand_ins, endings.len())
+        };
+        let models = [model(&old_model, old_unit, OLD_SUFFIX), model(&new_model, new_unit, NEW_SUFFIX)];
+        let tell = |new: &str| models[1].tell(new);
 
         // CBMC's tools get a folder that no program of either version is
         // given. The names end in .i: the units are preprocessed already, and
@@ -1179,8 +1323,8 @@ impl Run<'_> {
         // Links both versions' texts with this generated text and audits the
         // program that comes out: it, or why there is nothing to check.
         let link = |texts: [&str; 2], generated: &str, known: &Known| -> Result<Result<Vec<Function>, String>> {
-            fs::write(model_dir.join("old.i"), enums[0].tell(texts[0]))?;
-            fs::write(model_dir.join("new.i"), tell(&format!("{}{}", texts[1], tag.apply(generated))))?;
+            fs::write(model_dir.join("old.i"), models[0].tell(texts[0])?)?;
+            fs::write(model_dir.join("new.i"), tell(&format!("{}{}", texts[1], tag.apply(generated)))?)?;
             let program = match cbmc::link(&self.tc, &model_dir, &files, &tag, left()) {
                 Ok(Some(program)) => program,
                 Ok(None) => return Ok(Err("time cap".into())),
@@ -1504,10 +1648,10 @@ impl Run<'_> {
                 tc: &self.tc,
                 dir: &model_dir,
                 known: &known,
-                old_model: &enums[0].tell(&old_model),
-                models: texts.iter().map(|text| model(text)).collect(),
-                ends: ends.as_ref().map(|t| model(&t.generated_behind())),
-                asks: (asking(&questions, &writing), &questions),
+                old_model: &models[0].tell(&old_model)?,
+                models: texts.iter().map(|text| model(text)).collect::<Result<_>>()?,
+                ends: ends.as_ref().map(|t| model(&t.generated_behind())).transpose()?,
+                asks: (asking(&questions, &writing)?, &questions),
                 has_constructors,
                 bounds: hit.within,
                 full_unwind: bounds.unwind,
@@ -1550,8 +1694,8 @@ impl Run<'_> {
             // no check of its own: nothing is compared then, which is the
             // first question.
             let ask_with = |questions: &Questions, stand_ins: &StandIns| -> Option<Result<reach::Answer, String>> {
-                fs::write(model_dir.join("reach.i"), asking(questions, stand_ins)).ok()?;
-                fs::write(model_dir.join("reach-old.i"), enums[0].tell(&questions.old_unit)).ok()?;
+                fs::write(model_dir.join("reach.i"), asking(questions, stand_ins).ok()?).ok()?;
+                fs::write(model_dir.join("reach-old.i"), models[0].tell(&questions.old_unit).ok()?).ok()?;
                 let files = [PathBuf::from("reach.i"), PathBuf::from("reach-old.i")];
                 let program = cbmc::link(&self.tc, &model_dir, &files, &tag, left()).ok()??;
                 if let Some(why) = audit::objection(&program, &known) {
@@ -1661,6 +1805,7 @@ impl Run<'_> {
             real_runs,
             return_base_type: types.base_type(&f.return_type).unwrap_or_default(),
             base_types: f.params.iter().map(|p| types.number_type(&p.type_text).unwrap_or_default()).collect(),
+            models: Some(models),
         })
     }
 

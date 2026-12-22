@@ -289,7 +289,6 @@ These eight cases are three fixes shipm was developed on (in libuv, msgpack-c an
 - what a function does with a null pointer or a negative length, when both versions test for one: `return -1` that becomes `return 0` there. The report names the line;
 - two pointers to the same place;
 - a part of a line that no tried input reaches, such as one side of an `||`, or a check that was removed. At best the report names a line;
-- a declaration that changes while no function does: a function or a variable becomes `static`, a `typedef` loses its sign;
 - what only the optimizer acts on, such as an `int` written through a `float *`, or whether two arrays lie side by side, when it shows on none of the inputs that the real programs run on, or only with another of the flag sets a file is built with;
 - a tracked file that the build changes where the check does not see it. A `.c` file that the pull request changes is read as committed. So is a header that the build removes after git was told not to look at it (`--assume-unchanged`, `--skip-worktree`). And a header that the build makes from a file the pull request changes, one not named like a build file or a template of that header (`tools/gen.sh`), is read as your checkout has it;
 - two committed headers that hold the same, of which `#import` skips one;
@@ -303,6 +302,7 @@ Each way that was found and closed is a test: [`tests/attacks`](tests/attacks) h
 
 - a function that keeps a count or a "told you once" flag in a `static` variable;
 - a function that reaches a `volatile` or an atomic variable;
+- a function that other files see differently though no code in it changed, or that uses something they do: a type, visibility, thread storage, a label, `restrict`, `may_alias`, or `static` where another file that git tracks names it. A changed layout of a structure behind a pointer counts. Of 342 functions in 666 commits of libuv and c-ares, 15 more lost their answer to this, nine of them for such a structure;
 - a function that uses `_Generic`, `__builtin_constant_p` on something that is no constant, a `?:` inside `typeof` or `sizeof` that decides the type, `[0 ... 7] = x` in an initializer, or `'\e'`;
 - a function that uses a vector, or computes with a bit-field wider than an `int`. None of 415 functions in libuv and c-ares lost its answer to the comparison of types;
 - a function whose result could depend on an order C leaves open, such as `size += count(&b)` where `count` is in another file and could change `size`. In 14 files of four C projects this was 15 of 534 functions;

@@ -1,0 +1,5 @@
+tries = "an edit in the body of a helper that is static in both versions"
+function = "twice"
+outcome = ["same"]
+cflags = "-std=gnu11"
+guard = true

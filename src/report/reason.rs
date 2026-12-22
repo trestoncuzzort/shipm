@@ -90,8 +90,25 @@ pub const SENTENCES: &[&str] = &[
     "comes after a #pragma that changed",
     "carries an attribute that changed",
     "is declared inline in another way",
+    "is declared in another way",
     "its code changed through a macro or a header",
     "its code changed where a check does not read it",
+    // How other files see it.
+    "no difference found, but {} is static in the {version} version only, and {} names it, so it may get another \
+     definition",
+    "no difference found, but each thread has its own {} in the {version} version only",
+    "no difference found, but another definition of {} can take its place in the {version} version only",
+    "no difference found, but the object file holds a definition of {} in the {version} version only",
+    "no difference found, but the linker knows {} as {} in the old version and as {} in the new version",
+    "no difference found, but to other libraries {} has the visibility {} in the old version and {} in the new \
+     version",
+    "no difference found, but to other files what {} returns is {} in the old version and {} in the new version",
+    "no difference found, but to other files parameter {n} of {} is {} in the old version and {} in the new \
+     version",
+    "no difference found, but to other files {} is {} in the old version and {} in the new version",
+    "no difference found, but what other files see of {} could not be found out: {}",
+    "no difference found, but {} says {} in the {version} version where the other does not, a promise about \
+     pointers that only the optimizer builds on",
     // What a comparison cannot see of such a change.
     "no difference while {} starts with the same value in both versions, but its initial value may not be the same",
     "assembler code outside every function changed, and it names {}, which this function reaches",
@@ -240,6 +257,7 @@ pub const SENTENCES: &[&str] = &[
     "the code sets the machine option {}, which shipm does not know, so what is compiled may not be what a check sees",
     "the code puts so many attributes, labels or pragmas on so many names that shipm does not read them all",
     "a declaration in it gives so many names one long type that shipm does not read it",
+    "the enums of the file are too many to write out for the model checker",
     "a #pragma GCC target or optimize changes macros in a real build only, and the code comes out different with them",
     // The build's flags and its compiler.
     "no difference found, but {reason}",
@@ -333,6 +351,10 @@ pub const SENTENCES: &[&str] = &[
     "{reason}; {} changed and no function of this file uses it; what other files do with it is not checked",
     "{} and {n} more changed and no function of this file uses it; what other files do with it is not checked",
     "{} changed and no function of this file uses it; what other files do with it is not checked",
+    "{reason}; {} and {n} more became static or stopped being so, and no other file that git tracks names it",
+    "{reason}; {} became static or stopped being so, and no other file that git tracks names it",
+    "{} and {n} more became static or stopped being so, and no other file that git tracks names it",
+    "{} became static or stopped being so, and no other file that git tracks names it",
     "{reason}; a function changed only through a macro or a header is not listed",
     "its brackets do not pair up once it is preprocessed",
     "assembler code outside every function changed, and what it changes is not checked",

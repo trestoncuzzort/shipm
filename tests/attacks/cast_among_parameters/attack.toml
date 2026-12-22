@@ -1,0 +1,4 @@
+tries = "the same where a parameter has the name"
+function = "is_error"
+outcome = ["changed", "conditional", "unknown"]
+cflags = "-std=gnu11"

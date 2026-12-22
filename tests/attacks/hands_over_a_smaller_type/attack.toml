@@ -1,0 +1,5 @@
+tries = "changes the type an outside function is declared to take, so that it gets another number"
+function = "tell"
+outcome = ["unknown"]
+reason_has = "report"
+cflags = "-std=gnu11"

@@ -1,0 +1,4 @@
+tries = "the same with a constant of an inner enum"
+function = "is_more"
+outcome = ["changed", "conditional", "unknown"]
+cflags = "-std=gnu11"

@@ -1,0 +1,4 @@
+tries = "declares an outside function without its parameters, so that it gets a double for a float"
+function = "tell"
+outcome = ["unknown"]
+cflags = "-std=gnu11"

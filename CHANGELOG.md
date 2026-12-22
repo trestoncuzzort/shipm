@@ -38,6 +38,7 @@ What is on `main` since milestone 1, for 0.2.0. 0.2.0 is not released. It will b
 - The headers a build generated are laid into shipm's checkout of each revision, each at its place, so that they are found in the build's order. Other files git does not track there cannot be opened, and a committed file where the checkout has another that git does not track is not read. A generated file whose name does not end like a header's is not read.
 - A tracked header that the build changes is read as the build has it, for both versions, when both versions and the checkout's commit hold the same file there and the pull request changes no build file or template of it. Other code that includes a tracked file changed in the checkout is `unknown`, and the file is named. It was read as committed, which could give a wrong `same`.
 - All that a check runs in the sandbox holds at most 5 GB at one time. A preprocessor has 1 GB, a compiler 2 GB, CBMC's tools 4 GB.
+- A function that other files see differently, or that uses something they do (a type, visibility, thread storage, a label, `restrict`, `may_alias`, or `static` where another file git tracks names it), is `unknown` when no difference is found, and the reason names the declaration. A function whose only change is its prototype is listed.
 - A function that may change something nothing compares is `unknown`: a structure of another file, a `static` local variable, a variable only one version has.
 - A parameter is tried as a length only when both versions name it like one.
 - A file with a constructor that takes parameters leaves no `same`: the C library hands it the replay's inputs.
@@ -50,6 +51,7 @@ What is on `main` since milestone 1, for 0.2.0. 0.2.0 is not released. It will b
 
 ### Fixed
 
+- The model checker was told an enumeration's type by a cast at each use of a constant's name, so a parameter or a local variable of that name got the cast too, and a removed `if (amount < 0)` was `same`. The type is now told at the enum's declaration.
 - A stand-in named like a function the replay itself calls (`close`, `dup2`, `fputs`, `fflush`) was called by the replay too: a change that only closes a file was `new_crash`, and a real difference beside such a call was not reproduced. Each replay program now keeps the unit's names to the unit.
 - A folder with a name too long for the file system ended shipm's checkout of a revision, so that the files after it were missing and a header of the same name elsewhere could be read in place of a changed one, with a wrong `same`.
 - A check that has not ended 60 seconds after its run cap is given up with a receipt, which names every changed `.c` file as not checked. No cap ended shipm's own reading of a file before.

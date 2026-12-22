@@ -1,0 +1,5 @@
+tries = "takes one of two uses of a type with may_alias away"
+function = "clear"
+outcome = ["unknown"]
+reason_has = "may_alias"
+cflags = "-std=gnu11"

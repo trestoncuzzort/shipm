@@ -1,0 +1,4 @@
+tries = "the size of a type that has the name of a variable outside, which the model of the old version renames"
+function = "room"
+outcome = ["changed", "conditional", "unknown"]
+cflags = "-std=gnu11"

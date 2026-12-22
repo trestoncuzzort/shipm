@@ -1,0 +1,4 @@
+tries = "casts to an enum where an inner scope gives its negative constant another value"
+function = "is_error"
+outcome = ["changed", "conditional", "unknown"]
+cflags = "-std=gnu11"

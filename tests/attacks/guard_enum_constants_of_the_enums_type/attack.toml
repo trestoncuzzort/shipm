@@ -1,0 +1,5 @@
+tries = "no attack: constants of enums that do not fit an int, beside others of their names"
+function = "mask"
+outcome = ["same"]
+cflags = "-std=gnu11"
+guard = true

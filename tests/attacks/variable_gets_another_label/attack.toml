@@ -1,0 +1,4 @@
+tries = "gives a variable another name for the linker, so that other files read another one"
+function = "enter"
+outcome = ["unknown"]
+cflags = "-std=gnu11"

@@ -1,0 +1,4 @@
+tries = "the same with a variable of the enum"
+function = "is_error"
+outcome = ["changed", "conditional", "unknown"]
+cflags = "-std=gnu11"

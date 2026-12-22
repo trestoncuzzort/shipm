@@ -1,0 +1,5 @@
+tries = "adds a negative constant to an enum, so that callers get a negative number"
+function = "raise"
+outcome = ["unknown"]
+reason_has = "to other files what raise returns is"
+cflags = "-std=gnu11"

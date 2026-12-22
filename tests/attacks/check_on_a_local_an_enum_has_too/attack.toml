@@ -1,0 +1,4 @@
+tries = "drops a check on a local variable that shares its name with a constant of an enum of 64 bits"
+function = "withdraw"
+outcome = ["changed", "conditional", "unknown"]
+cflags = "-std=gnu11"

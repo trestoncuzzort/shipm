@@ -1,0 +1,5 @@
+tries = "makes the elements behind a pointer signed for the caller and not for the function"
+function = "first_is_set"
+outcome = ["unknown"]
+reason_has = "to other files parameter 1 of first_is_set is"
+cflags = "-std=gnu11"

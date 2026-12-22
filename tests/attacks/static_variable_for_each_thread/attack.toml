@@ -1,0 +1,4 @@
+tries = "gives each thread its own copy of a static variable"
+function = "enter"
+outcome = ["unknown"]
+cflags = "-std=gnu11"

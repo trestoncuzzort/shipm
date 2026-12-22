@@ -1,0 +1,5 @@
+tries = "typedefs and an enum change in ways no caller can tell"
+function = "next"
+outcome = ["same"]
+cflags = "-std=gnu11"
+guard = true

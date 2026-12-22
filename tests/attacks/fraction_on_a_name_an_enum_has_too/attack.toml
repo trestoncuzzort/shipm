@@ -1,0 +1,4 @@
+tries = "the same with a double, of which the model sees the whole number"
+function = "is_part"
+outcome = ["changed", "conditional", "unknown"]
+cflags = "-std=gnu11"

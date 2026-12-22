@@ -1,0 +1,4 @@
+tries = "makes a type signed, so that the function returns -1 where it returned 4294967295"
+function = "count"
+outcome = ["changed", "conditional", "unknown"]
+cflags = "-std=gnu11"

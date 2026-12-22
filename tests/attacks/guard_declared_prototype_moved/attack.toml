@@ -1,0 +1,5 @@
+tries = "a prototype with visibility moves behind another declaration, and the body is written otherwise"
+function = "allowed"
+outcome = ["same"]
+cflags = "-std=gnu11"
+guard = true

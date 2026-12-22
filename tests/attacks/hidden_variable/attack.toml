@@ -1,0 +1,5 @@
+tries = "hides a variable from other libraries, which then read another one of its name"
+function = "enter"
+outcome = ["unknown"]
+reason_has = "visibility"
+cflags = "-std=gnu11"

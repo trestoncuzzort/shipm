@@ -129,12 +129,14 @@ pub fn rewrite(text: String, renames: &[(&str, &str)], endings: &[&Ending], tag:
     for e in endings {
         let _ = write!(declared, "{} __attribute__((__noreturn__)); ", tag.apply(&signature(e)));
     }
-    // A line that starts with # (a pragma) takes nothing in front of it.
-    let mut at = 0;
-    for line in text.split_inclusive('\n').take_while(|line| line.trim_start().starts_with('#')) {
-        at += line.len();
-    }
+    let at = front(&text);
     Ok(format!("{}{declared}{}", &text[..at], &text[at..]))
+}
+
+/// Where [`rewrite`] puts its declarations: a line that starts with # (a
+/// pragma) takes nothing in front of it.
+pub fn front(text: &str) -> usize {
+    text.split_inclusive('\n').take_while(|line| line.trim_start().starts_with('#')).map(str::len).sum()
 }
 
 /// The head of an ending's stand-in.

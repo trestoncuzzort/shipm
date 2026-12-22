@@ -1,0 +1,4 @@
+tries = "gives a function another name for the linker by a label on its prototype"
+function = "allowed"
+outcome = ["changed", "unknown"]
+cflags = "-std=gnu11"
