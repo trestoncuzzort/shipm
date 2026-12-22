@@ -253,28 +253,38 @@ mod linux {
         let args: Vec<String> = folders.iter().map(|folder| format!("-I{}", folder.display())).collect();
         let reads = sandbox_reads(&args, worktree.path(), r, &checkouts).unwrap();
         assert_eq!(reads, [outside.path()]);
-        // Of the checkout, a copy: the headers generated in the build folder
-        // and beside the sources. Not its .git or its .env, and what else is in
-        // the build folder cannot be opened.
+        // Of the checkout, the headers generated in the build folder and beside
+        // the sources are laid into the worktree. What else git does not track
+        // is there and holds nothing, and what it tracks is the revision's.
         fs::write(r.join("build/gen/key"), "KEY=secret\n").unwrap();
+        fs::create_dir_all(worktree.path().join("src")).unwrap();
+        fs::write(worktree.path().join("src/a.c"), "int b;\n").unwrap();
         let base_folders = folders_of(files.tracked.iter().map(String::as_str));
         let checkout = Checkout { root: r, files: &files, base_folders: &base_folders, checkouts: &checkouts };
         let named = [".", "build/gen", "include", ".git"].map(String::from);
-        let copy = checkouts.generated.copy(&named, &checkout).unwrap();
+        checkouts.generated.lay(&named, worktree.path(), &checkout).unwrap();
         let mut found = Vec::new();
-        let mut open = vec![copy.clone()];
+        let mut open = vec![worktree.path().to_path_buf()];
         while let Some(folder) = open.pop() {
             for entry in fs::read_dir(folder).unwrap().map(|e| e.unwrap().path()) {
+                let name = entry.strip_prefix(worktree.path()).unwrap().display().to_string();
                 match entry.is_dir() {
                     true => open.push(entry),
-                    false => found.push(entry.strip_prefix(&copy).unwrap().display().to_string()),
+                    false => found.push((name, fs::read_to_string(entry).unwrap_or_default())),
                 }
             }
         }
         found.sort();
-        assert_eq!(found, ["build/gen/key", "build/gen/version.h", "config.h", "src/gen.h"]);
-        assert_eq!(fs::read_to_string(copy.join("config.h")).unwrap(), "#define C 1\n");
-        assert_eq!(fs::metadata(copy.join("build/gen/key")).unwrap().len(), 0);
+        let laid = [
+            (".env", ""),
+            ("build/gen/key", ""),
+            ("build/gen/version.h", "#define V 1\n"),
+            ("config.h", "#define C 1\n"),
+            ("src/a.c", "int b;\n"),
+            ("src/gen.h", "#define G 1\n"),
+        ];
+        assert_eq!(found, laid.map(|(name, text)| (name.to_string(), text.to_string())));
+        assert_eq!(fs::metadata(worktree.path().join("build/gen/key")).unwrap().len(), 0);
     }
 
     #[test]
@@ -299,8 +309,7 @@ mod linux {
         fs::write(worktree.path().join("a.c"), "#include \"config.h\"\nint g = GENERATED;\n").unwrap();
         let flags = vec!["-Ibuild".to_string()];
         let out = pp(worktree.path(), "a.c", &flags, Some(checkout.path())).unwrap();
-        // A macro from a system folder is expanded on a line of its own.
-        assert_eq!(out.split_whitespace().collect::<Vec<_>>().join(" "), "int g = 7 ;");
+        assert_eq!(out.trim(), "int g = 7;");
     }
 
     #[test]

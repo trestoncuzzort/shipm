@@ -1676,7 +1676,8 @@ impl Run<'_> {
             (read(Values::Checked), other.join(), texts.join())
         });
         let checked = checked?;
-        let folders = Folders::new(&tree, &flags.applied, build::system_folders(&self.tc.cc)?);
+        let is_put = |at: &Path| self.checkouts.generated.has_put(&tree, at);
+        let folders = Folders::new(&tree, &flags.applied, build::system_folders(&self.tc.cc)?, &is_put);
         let asked = asks::objection(&checked.origins, path, &flags.applied, &folders, |paths| {
             let read = self.sources[usize::from(head)].read(paths, asbuilt::SOURCE_BYTES);
             read.into_iter().map(|(path, bytes)| (path.clone(), bytes)).collect()

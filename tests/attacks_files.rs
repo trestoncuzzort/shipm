@@ -598,7 +598,7 @@ fn a_large_build_folder() {
     symlink("0/31.h", pr.repo().join("build/near.h")).unwrap();
     symlink(pr.repo().canonicalize().unwrap().join("build/39"), pr.repo().join("build/far")).unwrap();
     symlink("repo", pr.dir.path().join("alias")).unwrap();
-    // Out of the copy and back into the checkout: a folder named through it.
+    // A link that leaves the checkout and comes back: a folder named through it.
     pr.write("private/deep/deep.h", "int deep;\n");
     symlink("../../repo/private", pr.repo().join("build/around")).unwrap();
     let headers =

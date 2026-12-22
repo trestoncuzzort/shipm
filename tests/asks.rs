@@ -23,7 +23,7 @@ fn with_flags(text: &str, more: &[&str]) -> Option<String> {
     std::os::unix::fs::symlink(outside.path().join("secret"), tree.join("src/away.h")).unwrap();
     std::os::unix::fs::symlink(outside.path(), tree.join("src/up")).unwrap();
     let flags: Vec<String> = ["-Iinclude"].iter().chain(more).map(|f| f.to_string()).collect();
-    let folders = Folders::new(&tree, &flags, vec!["/usr/include".into()]);
+    let folders = Folders::new(&tree, &flags, vec!["/usr/include".into()], &|_| false);
     let markers =
         "# 1 \"src/case.c\"\n# 1 \"/usr/include/x86_64-linux-gnu/sys/cdefs.h\" 1 3 4\n# 2 \"src/case.c\" 2\nint x;\n";
     let (_, origins) = read_markers(markers);
@@ -37,7 +37,7 @@ fn with_flags(text: &str, more: &[&str]) -> Option<String> {
 fn a_file_that_is_not_read_is_refused() {
     let tree = TempDir::new().unwrap();
     fs::write(tree.path().join("case.c"), "int x;\n").unwrap();
-    let folders = Folders::new(tree.path(), &[], Vec::new());
+    let folders = Folders::new(tree.path(), &[], Vec::new(), &|_| false);
     let (_, origins) = read_markers("# 1 \"case.c\"\nint x;\n");
     assert!(objection(&origins, "case.c", &[], &folders, |_| Default::default()).is_some());
 }
@@ -49,7 +49,7 @@ fn a_question_behind_a_link_is_found() {
     fs::write(tree.path().join("case.c"), "#include \"link.h\"\n").unwrap();
     fs::write(tree.path().join("real.h"), "#if __has_include(\"nothing.h\")\n#endif\n").unwrap();
     std::os::unix::fs::symlink("real.h", tree.path().join("link.h")).unwrap();
-    let folders = Folders::new(tree.path(), &[], Vec::new());
+    let folders = Folders::new(tree.path(), &[], Vec::new(), &|_| false);
     let (_, origins) = read_markers("# 1 \"case.c\"\n# 1 \"link.h\" 1\nint x;\n# 2 \"case.c\" 2\n");
     let why = objection(&origins, "case.c", &[], &folders, |paths| {
         assert!(paths.contains("real.h") && !paths.contains("link.h"));

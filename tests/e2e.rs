@@ -725,7 +725,7 @@ fn untracked_files_of_the_checkout_stay_out_of_the_sandbox() {
     let dir = fixture_repo_with("reads_dotenv", &[(".env", "42\n")]);
     let outcome = only_outcome(dir.path(), &shipm_check(dir.path(), &["--cflags", "-std=c11 -I."]));
     assert_eq!(outcome["outcome"], "unknown", "{outcome:#}");
-    assert!(outcome["reason"].as_str().unwrap().contains(".env: No such file"), "{outcome:#}");
+    assert!(outcome["reason"].as_str().unwrap().contains(".env: Permission denied"), "{outcome:#}");
 }
 
 #[test]

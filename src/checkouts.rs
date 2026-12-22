@@ -40,7 +40,7 @@ pub struct Checkouts {
     opened: Mutex<HashMap<PathBuf, Option<Repo>>>,
     /// The repositories in the folders the sandbox is given.
     pub clones: Clones,
-    /// The headers copied from the checkout.
+    /// The headers of the checkout that were laid into shipm's own ones.
     pub generated: Generated,
 }
 

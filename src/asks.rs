@@ -40,10 +40,17 @@ pub struct Folders<'a> {
     pub flags: Vec<String>,
     /// The compiler's own.
     pub system: Vec<String>,
+    /// Whether shipm put the file at a path into the tree: git has none there.
+    pub is_put: &'a dyn Fn(&Path) -> bool,
 }
 
 impl<'a> Folders<'a> {
-    pub fn new(tree: &'a Path, flags: &[String], system: Vec<String>) -> Folders<'a> {
+    pub fn new(
+        tree: &'a Path,
+        flags: &[String],
+        system: Vec<String>,
+        is_put: &'a dyn Fn(&Path) -> bool,
+    ) -> Folders<'a> {
         let mut folders = Vec::new();
         let mut args = flags.iter();
         while let Some(arg) = args.next() {
@@ -53,7 +60,22 @@ impl<'a> Folders<'a> {
                 folders.push(folder.to_string());
             }
         }
-        Folders { tree, flags: folders, system }
+        Folders { tree, flags: folders, system, is_put }
+    }
+
+    /// The path in the repository of the commit's file `name`, once links are
+    /// followed. It is not opened. Git's own folder holds none, and neither
+    /// does what a link leads to outside.
+    fn tracked(&self, name: &str) -> Option<PathBuf> {
+        let relative = Path::new(name);
+        let relative = relative.strip_prefix(self.tree).unwrap_or(relative);
+        if relative.is_absolute() {
+            return None;
+        }
+        let (root, path) = (self.tree.canonicalize().ok()?, self.tree.join(relative).canonicalize().ok()?);
+        let inside = path.strip_prefix(root).ok()?.to_path_buf();
+        let is_git = inside.components().any(|part| part.as_os_str().eq_ignore_ascii_case(".git"));
+        (path.is_file() && !is_git && !(self.is_put)(&inside)).then_some(inside)
     }
 
     /// The text of `name` if it lies in one of the system's folders. A line
@@ -94,7 +116,7 @@ pub fn objection(
     // name at their end.
     let mut files: Vec<(&str, String)> = Vec::new();
     for name in names {
-        let Some(path) = tracked(folders.tree, name) else {
+        let Some(path) = folders.tracked(name) else {
             if let Some(text) = folders.system_header(name) {
                 directives(&text).iter().for_each(|line| systems.read(line));
             }
@@ -212,7 +234,7 @@ fn question(tokens: &[&str], at: usize, file: &str, folders: &Folders) -> Option
     let beside = quoted.map(|_| file.rsplit_once('/').map_or("", |(dir, _)| dir).to_string());
     let has_steps = path.split('/').any(|part| part == "..");
     let in_tree = |dir: &String| {
-        !path.starts_with('/') && !dir.starts_with('/') && tracked(folders.tree, &format!("./{dir}/{path}")).is_some()
+        !path.starts_with('/') && !dir.starts_with('/') && folders.tracked(&format!("./{dir}/{path}")).is_some()
     };
     let in_system = |dir: &String| dir.starts_with('/') && Path::new(dir).join(path).is_file();
     let known = beside.iter().chain(&folders.flags).any(in_tree)
@@ -223,21 +245,6 @@ fn question(tokens: &[&str], at: usize, file: &str, folders: &Folders) -> Option
              a real build may find what the check does not"
         )
     })
-}
-
-/// The path in the repository of the commit's file `name`, once links are
-/// followed. It is not opened. Git's own folder holds none, and neither does
-/// what a link leads to outside.
-fn tracked(tree: &Path, name: &str) -> Option<PathBuf> {
-    let relative = Path::new(name);
-    let relative = relative.strip_prefix(tree).unwrap_or(relative);
-    if relative.is_absolute() {
-        return None;
-    }
-    let (root, path) = (tree.canonicalize().ok()?, tree.join(relative).canonicalize().ok()?);
-    let inside = path.strip_prefix(root).ok()?.to_path_buf();
-    let is_git = inside.components().any(|part| part.as_os_str().eq_ignore_ascii_case(".git"));
-    (path.is_file() && !is_git).then_some(inside)
 }
 
 /// Whether `name` is two or more of `words` in a row.

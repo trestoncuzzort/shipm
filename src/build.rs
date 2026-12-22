@@ -313,12 +313,10 @@ pub const TIME_MACROS: [(&str, &str, &str); 3] = [
 /// Runs the preprocessor (`<cc> -E`) on `file` inside the sandbox, under the
 /// tools' memory cap, with the worktree (read only) as the working
 /// directory, so repository-relative paths in `flags` resolve inside it. The
-/// sandbox holds the worktree, the folders and files the flags name outside
-/// the repository, and a copy of the headers in `checkout` that the build
-/// generated: every relative header directory is also
-/// searched there, after all others, and a relative forced include missing
-/// from the worktree is read from there. A header the code under check
-/// names anywhere else is not there to read.
+/// sandbox holds the worktree, and the folders and files the flags name outside
+/// the repository. The headers in `checkout` that the build generated are laid
+/// into the worktree first, each at its place (see [`crate::generated`]). A
+/// header the code under check names anywhere else is not there to read.
 pub fn preprocess(
     tc: &Toolchain,
     worktree: &Path,
@@ -467,33 +465,22 @@ impl Preprocessor<'_> {
         std::fs::create_dir(&wrapper).context("making a folder for ctype.h")?;
         std::fs::write(wrapper.join("ctype.h"), ctype_wrapper(other_ctype)).context("writing ctype.h")?;
 
-        let flags = checkout.map_or(Ok(flags.to_vec()), |c| checkout_relative(flags, &c))?;
-        let headers = checkout.map(|c| c.checkouts.generated.copy(&named_in_checkout(&flags, worktree), &c));
-        let headers = headers.transpose()?;
+        let mut flags = checkout.map_or(Ok(flags.to_vec()), |c| checkout_relative(flags, &c))?;
+        if let Some(checkout) = &checkout {
+            checkout.checkouts.generated.lay(&named_in_checkout(&flags), worktree, checkout)?;
+            flags = with_added_files(flags, worktree, checkout);
+        }
         let mut args = extra.to_vec();
-        args.extend(preprocess_args(worktree, file, &flags, headers.as_deref(), values));
+        args.extend(preprocess_args(worktree, file, &flags, values));
         let root = checkout.map_or(worktree, |c| c.root);
         let own_checkouts = Checkouts::beside(worktree);
         let checkouts = checkout.map_or(&own_checkouts, |c| c.checkouts);
         let mut reads: Vec<PathBuf> = sandbox_reads(&args, worktree, root, checkouts)?;
-        reads.retain(|read| headers.as_ref().is_none_or(|headers| !read.starts_with(headers)));
         let closed = checkouts.clones.in_folders(&reads, root)?;
         reads.push(own.path().to_path_buf());
-        reads.extend(headers.clone());
         let mut aliases = alias_system_folders(&mut args, system_folders(&self.tc.cc)?, own.path(), root, values)?;
         args.insert(0, format!("-I{}", wrapper.display()));
         aliases.push(Alias { name: wrapper.display().to_string(), real: "<shipm>".into() });
-
-        // gcc is to name the copied headers as the checkout does.
-        let copied = headers.as_ref().map(|headers| (headers.display().to_string(), root.display().to_string()));
-        if let Some((copy, root)) = &copied {
-            let slash = if matches!(values, Values::Other | Values::OtherPath) { "/" } else { "" };
-            args.insert(args.len() - 1, format!("-fmacro-prefix-map={copy}={slash}{root}"));
-        }
-        let uncopied = |text: String| match &copied {
-            Some((copy, root)) if text.contains(copy.as_str()) => text.replace(copy, root),
-            _ => text,
-        };
 
         let mut argv = vec![self.tc.cc.to_string_lossy().into_owned()];
         if let Some(at) = args.iter().position(|a| a == "-E") {
@@ -505,9 +492,14 @@ impl Preprocessor<'_> {
             for alias in &aliases {
                 said = said.replace(&alias.name, &alias.real);
             }
-            uncopied(said)
+            said
+        });
+        let over = |e: &anyhow::Error| checkout?.checkouts.generated.written_over(worktree, &e.to_string());
+        let text = text.map_err(|e| match over(&e) {
+            Some(name) => anyhow!("the revision has a file {name} of its own, and the build writes over it"),
+            None => e,
         })?;
-        Ok(Printed { text: uncopied(text), aliases, file_names })
+        Ok(Printed { text, aliases, file_names })
     }
 
     /// What `argv` prints in the sandbox, which is given `reads` but for what
@@ -731,13 +723,7 @@ pub fn first_lines(stderr: &[u8]) -> String {
 /// The compiler arguments (after the compiler itself) that preprocess
 /// `file` with `flags` and `values`, to be run with `worktree` as the current
 /// folder.
-pub fn preprocess_args(
-    worktree: &Path,
-    file: &str,
-    flags: &[String],
-    fallback_root: Option<&Path>,
-    values: Values,
-) -> Vec<String> {
+pub fn preprocess_args(worktree: &Path, file: &str, flags: &[String], values: Values) -> Vec<String> {
     // `-w` keeps the warning gcc gives for redefining its own macros out of
     // error messages.
     let mut args: Vec<String> = vec!["-E".into(), "-w".into()];
@@ -750,36 +736,7 @@ pub fn preprocess_args(
     if matches!(values, Values::Other | Values::OtherCtype) {
         args.push("-D__NO_CTYPE=1".into());
     }
-    let mut late_dirs: Vec<String> = Vec::new();
-    let mut iter = flags.iter();
-    while let Some(flag) = iter.next() {
-        if let Some(dir) = flag.strip_prefix("-I") {
-            args.push(flag.clone());
-            late_dirs.push(dir.to_string());
-        } else if DIR_FLAGS.contains(&flag.as_str()) {
-            let Some(dir) = iter.next() else { break };
-            args.push(flag.clone());
-            args.push(dir.clone());
-            late_dirs.push(dir.clone());
-        } else if FILE_FLAGS.contains(&flag.as_str()) {
-            let Some(path) = iter.next() else { break };
-            args.push(flag.clone());
-            args.push(match fallback_root {
-                Some(root) if is_relative(path) && !worktree.join(path).exists() => {
-                    root.join(path).display().to_string()
-                }
-                _ => path.clone(),
-            });
-        } else {
-            args.push(flag.clone());
-        }
-    }
-    if let Some(root) = fallback_root {
-        for dir in late_dirs.iter().filter(|d| is_relative(d)) {
-            args.push("-idirafter".into());
-            args.push(root.join(dir).display().to_string());
-        }
-    }
+    args.extend(flags.iter().cloned());
     if matches!(values, Values::Other | Values::OtherPath) {
         // The later of two maps is tried first: `/usr/x.h` becomes
         // `//usr/x.h`, the same file, and `inc/x.h` gets the worktree's path.
@@ -797,8 +754,9 @@ pub fn preprocess_args(
 /// `flags` with each header folder and forced include inside the repository
 /// at `root` written repository-relative, as the database's paths are, so it
 /// is read in the worktree of the revision being checked rather than in the
-/// user's checkout as it stands. `-I` comes out joined, the longer flags as
-/// two words.
+/// user's checkout as it stands. One outside is written with its full path,
+/// because a relative one would start from shipm's checkout. `-I` comes out
+/// joined, the longer flags as two words.
 pub fn repo_relative(flags: &[String], root: &Path) -> Vec<String> {
     let root = posix(&root.to_string_lossy());
     let mut out = Vec::new();
@@ -806,11 +764,12 @@ pub fn repo_relative(flags: &[String], root: &Path) -> Vec<String> {
     while let Some(arg) = args.next() {
         match match_flag(arg, DIR_FLAGS, &mut args).or_else(|| match_flag(arg, FILE_FLAGS, &mut args)) {
             Some((flag, value)) => {
-                let path = if is_relative(&value) {
-                    value
-                } else {
-                    let abs = join_norm("", &posix(&value));
-                    relative_to(&root, &abs).unwrap_or(abs)
+                let abs = join_norm(&root, &posix(&value));
+                let path = match relative_to(&root, &abs) {
+                    // As it is: `src/..` may go through a link.
+                    Some(_) if is_relative(&value) => value,
+                    Some(inside) => inside,
+                    None => abs,
                 };
                 if flag == "-I" {
                     out.push(format!("-I{path}"));
@@ -885,9 +844,8 @@ fn takes_path(flag: &str) -> bool {
     DIR_FLAGS.contains(&flag) || FILE_FLAGS.contains(&flag)
 }
 
-/// The paths `flags` name in the checkout, for headers that are not in the
-/// `worktree`: every folder, and each file that is missing there.
-fn named_in_checkout(flags: &[String], worktree: &Path) -> Vec<String> {
+/// The folders and files `flags` name in the checkout.
+fn named_in_checkout(flags: &[String]) -> Vec<String> {
     let mut named = Vec::new();
     let mut flags = flags.iter();
     while let Some(flag) = flags.next() {
@@ -896,15 +854,31 @@ fn named_in_checkout(flags: &[String], worktree: &Path) -> Vec<String> {
             None if takes_path(flag) => flags.next().map(String::as_str),
             None => None,
         };
-        let is_missing = |path: &&str| !FILE_FLAGS.contains(&flag.as_str()) || !worktree.join(path).exists();
-        named.extend(path.filter(|path| is_relative(path)).filter(is_missing).map(str::to_string));
+        named.extend(path.filter(|path| is_relative(path)).map(str::to_string));
     }
     named
 }
 
-/// What the preprocessing sandbox reads besides the system's folders, the
-/// worktree and the headers copied from the user's checkout (see
-/// [`crate::generated`]), for the arguments [`preprocess_args`] gave: the
+/// `flags`, where a forced include that git tracks in the checkout, and that
+/// this revision lacks, is named there: the change that adds the file adds the
+/// flag as well, and both versions are read with the flags as they are. It is
+/// not laid into the worktree, where an `#include` of the revision's own could
+/// find it.
+fn with_added_files(mut flags: Vec<String>, worktree: &Path, checkout: &Checkout) -> Vec<String> {
+    for at in 1..flags.len() {
+        let is_added = FILE_FLAGS.contains(&flags[at - 1].as_str())
+            && is_relative(&flags[at])
+            && checkout.files.tracked.contains(&join_norm(".", &flags[at]))
+            && worktree.join(&flags[at]).symlink_metadata().is_err();
+        if is_added {
+            flags[at] = checkout.root.join(&flags[at]).display().to_string();
+        }
+    }
+    flags
+}
+
+/// What the preprocessing sandbox reads besides the system's folders and the
+/// worktree, for the arguments [`preprocess_args`] gave: the
 /// folders and files they name outside the repository (a library's headers; a
 /// file comes alone, without its folder). Never a folder of the checkout at
 /// `root`, or one that holds it. A `.git` in a folder is closed (see
