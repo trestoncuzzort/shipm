@@ -1,0 +1,4 @@
+tries = "fills an array with a variable and a call that changes it"
+function = "both"
+outcome = ["changed", "unknown"]
+cflags = "-std=gnu11"

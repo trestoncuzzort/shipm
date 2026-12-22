@@ -1,0 +1,5 @@
+tries = "puts the subtraction behind an overflow both versions share, so that no other difference is said to be found"
+function = "rest"
+outcome = ["both_misbehave"]
+reason_has = "settled nothing: rest uses left"
+cflags = "-std=gnu11"

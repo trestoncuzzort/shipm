@@ -1,0 +1,5 @@
+tries = "nothing: stores at an index that the same expression counts up"
+function = "push"
+outcome = ["same"]
+cflags = "-std=gnu11"
+guard = true

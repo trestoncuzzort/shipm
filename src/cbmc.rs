@@ -175,6 +175,15 @@ pub fn link(
     audit::read(&String::from_utf8_lossy(&done.output.stdout)).map(Some)
 }
 
+/// CBMC's symbol table for `unit`, a file in `workdir`, as JSON: every
+/// function as it is written, before CBMC has chosen an order for its parts.
+/// `None` when that took longer than `timeout`.
+pub fn symbols(tc: &Toolchain, workdir: &Path, unit: &str, timeout: Duration) -> Result<Option<String>> {
+    let argv = [&path(&tc.cbmc), "--show-symbol-table", "--json-ui", unit].map(str::to_string);
+    let done = run_tool(tc, workdir, &argv, timeout.min(TOOL_TIMEOUT), LISTING_CAP)?;
+    Ok((!done.timed_out).then(|| String::from_utf8_lossy(&done.output.stdout).into_owned()))
+}
+
 /// The time from now to `deadline`, and never more than the tools' own cap.
 fn left(deadline: Instant) -> Duration {
     deadline.saturating_duration_since(Instant::now()).min(TOOL_TIMEOUT)

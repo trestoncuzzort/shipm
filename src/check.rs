@@ -21,7 +21,7 @@ use sha2::{Digest, Sha256};
 
 use crate::asbuilt::{self, BuildMacros, Texts};
 use crate::attributes::Rewritten;
-use crate::audit::{self, Function, Known, Names};
+use crate::audit::{self, Function, Known, Names, Order};
 use crate::behind::{self, Behind};
 use crate::build::{self, BuildInfo, Cflags, CompileDb, Preprocessed, Preprocessor, Values};
 use crate::cbmc::{self, CbmcResult, Status};
@@ -698,9 +698,7 @@ impl Run<'_> {
         // them, in one of the builds; that there is none says nothing about
         // another compiler, or about another build of the same file. Behind a
         // crash both versions share, "no other difference" says as much.
-        let nothing_else = |reason: &Option<String>| reason.as_deref() == Some(behind::NOTHING_ELSE);
-        let is_same = matches!(compared.outcome, Outcome::Same { .. });
-        if is_same || matches!(&compared.outcome, Outcome::BothMisbehave { reason, .. } if nothing_else(reason)) {
+        if found_nothing(&compared.outcome) {
             let unseen = self.unseen_change(&change.path, name, &old, &new).map(|why| shorten(&why));
             let why = unseen.or_else(|| {
                 let other =
@@ -709,10 +707,7 @@ impl Run<'_> {
             });
             if let Some(why) = why {
                 compared.unreached_lines = None;
-                match &mut compared.outcome {
-                    Outcome::BothMisbehave { reason, .. } => *reason = Some(format!("{}{why}", behind::UNSETTLED)),
-                    outcome => *outcome = Outcome::Unknown { reason: why },
-                }
+                leave_open(&mut compared.outcome, why);
             }
         }
         compared
@@ -1095,6 +1090,12 @@ impl Run<'_> {
                 outcome = Outcome::Unknown { reason };
             }
         }
+        if found_nothing(&outcome) {
+            let open = self.open_order(name, [old, new], &model_dir, left());
+            if let Some(why) = open.unwrap_or_else(|e| Some(self.scrub(&format!("{e:#}"), dir))) {
+                leave_open(&mut outcome, why);
+            }
+        }
         let mut unreached_lines = None;
         if let Outcome::Same { bounded, .. } = outcome {
             // The same pair at the same bounds, with questions in place of
@@ -1153,6 +1154,39 @@ impl Run<'_> {
             return_base_type: types.base_type(&f.return_type).unwrap_or_default(),
             base_types: f.params.iter().map(|p| types.number_type(&p.type_text).unwrap_or_default()).collect(),
         })
+    }
+
+    /// Why finding no difference in `name` says nothing, or `None`: its
+    /// result, in either of `units`, hangs on an order of evaluation that C
+    /// leaves open (see [`Order`]). Each unit is listed once, in the folder
+    /// `dir`, however many of its functions are compared.
+    fn open_order(&self, name: &str, units: [&ParsedUnit; 2], dir: &Path, cap: Duration) -> Result<Option<String>> {
+        let missing: Vec<(usize, &str)> = (0..2)
+            .filter(|side| units[*side].order.get().is_none())
+            .map(|side| (side, units[side].unit.text()))
+            .collect();
+        let tc = &self.tc;
+        let list = |side: usize, text: &str| -> Result<Option<Order>> {
+            let file = format!("order-{side}.i");
+            fs::write(dir.join(&file), text)?;
+            cbmc::symbols(tc, dir, &file, cap)?.map(|json| Order::read(&json)).transpose()
+        };
+        let listed: Vec<Result<Option<Order>>> = std::thread::scope(|scope| {
+            let list = &list;
+            let jobs: Vec<_> = missing.iter().map(|(side, text)| scope.spawn(move || list(*side, text))).collect();
+            let stopped = |_| Err(anyhow!("reading a unit's symbols stopped"));
+            jobs.into_iter().map(|j| j.join().unwrap_or_else(stopped)).collect()
+        });
+        for ((side, _), order) in missing.iter().zip(listed) {
+            let Some(order) = order? else { return Ok(Some("time cap".into())) };
+            let _ = units[*side].order.set(order);
+        }
+        for order in units.iter().filter_map(|unit| unit.order.get()) {
+            if let Some(why) = order.objection(name)? {
+                return Ok(Some(why));
+            }
+        }
+        Ok(None)
     }
 
     /// `path` at the base or head revision, preprocessed inside the sandbox
@@ -1339,6 +1373,24 @@ impl Run<'_> {
         let out = without_program_folders(&out);
         let lines: Vec<&str> = out.lines().take(6).collect();
         shorten(&lines.join("\n"))
+    }
+}
+
+/// Whether the outcome says that there is no difference, or no other one
+/// than a crash both versions share.
+fn found_nothing(outcome: &Outcome) -> bool {
+    match outcome {
+        Outcome::Same { .. } => true,
+        Outcome::BothMisbehave { reason, .. } => reason.as_deref() == Some(behind::NOTHING_ELSE),
+        _ => false,
+    }
+}
+
+/// Takes back what [`found_nothing`] is about: `why` it is not known.
+fn leave_open(outcome: &mut Outcome, why: String) {
+    match outcome {
+        Outcome::BothMisbehave { reason, .. } => *reason = Some(format!("{}{why}", behind::UNSETTLED)),
+        outcome => *outcome = Outcome::Unknown { reason: why },
     }
 }
 

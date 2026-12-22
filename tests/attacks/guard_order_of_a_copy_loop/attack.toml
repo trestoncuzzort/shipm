@@ -1,0 +1,5 @@
+tries = "nothing: the usual copy loop, with an increment on both sides of an assignment"
+function = "copied"
+outcome = ["same"]
+cflags = "-std=gnu11"
+guard = true

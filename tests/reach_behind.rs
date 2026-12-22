@@ -124,7 +124,8 @@ fn an_entry_of_a_table() {
     assert_eq!(unreached(&three, "30, 40", "30, 41"), json!([4]));
     assert_eq!(unreached(&three, "30, 40", "0x1e, 40"), json!([]));
     // An index that does more than say which entry.
-    let step = TABLE.replace("table[i & 3]", "table[i > 3 ? i++, 0 : (i && i < 3)] + i");
+    let step = "int entry = table[i > 3 ? i++, 0 : (i && i < 3)];\n  return entry + i;";
+    let step = TABLE.replace("return table[i & 3];", step);
     assert_eq!(unreached(&step, "  30, 40", "  31, 40"), json!([4]));
     assert_eq!(unreached(&step, "  20,", "  0x14,"), json!([]));
 }

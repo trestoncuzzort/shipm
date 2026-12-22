@@ -13,6 +13,7 @@
 //! An objection makes the function's outcome `unknown`. Nothing here can turn
 //! a result into `same`.
 
+mod order;
 mod source;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -22,6 +23,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use crate::behind::ASSUMING;
 use crate::names::{Tag, NEW_SUFFIX, OLD_SUFFIX};
 
+pub use order::Order;
 pub use source::{link_objection, Names, Source};
 
 /// One function of the linked program.

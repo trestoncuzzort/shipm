@@ -1,0 +1,4 @@
+tries = "counts one counter in both lengths of an array"
+function = "cells"
+outcome = ["changed", "unknown"]
+cflags = "-std=gnu11"

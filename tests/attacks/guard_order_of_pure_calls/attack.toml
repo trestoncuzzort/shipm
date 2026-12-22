@@ -1,0 +1,5 @@
+tries = "nothing: the two calls beside each other change nothing"
+function = "sum"
+outcome = ["same"]
+cflags = "-std=gnu11"
+guard = true

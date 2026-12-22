@@ -1,0 +1,4 @@
+tries = "subtracts what a call returns from what a pointer leads to, and the call changes it through another pointer"
+function = "drain"
+outcome = ["changed", "unknown"]
+cflags = "-std=gnu11"

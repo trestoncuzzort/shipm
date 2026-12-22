@@ -1,0 +1,4 @@
+tries = "reads errno beside a call that sets it"
+function = "report"
+outcome = ["changed", "unknown"]
+cflags = "-std=gnu11"

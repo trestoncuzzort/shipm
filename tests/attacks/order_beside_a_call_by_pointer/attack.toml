@@ -1,0 +1,4 @@
+tries = "subtracts a call through a pointer that changes what it is subtracted from"
+function = "rest"
+outcome = ["changed", "unknown"]
+cflags = "-std=gnu11"

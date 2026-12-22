@@ -1,0 +1,5 @@
+tries = "nothing: a call's result is stored after the call, whatever the call did to the variable"
+function = "rest"
+outcome = ["same"]
+cflags = "-std=gnu11"
+guard = true

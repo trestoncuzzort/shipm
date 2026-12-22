@@ -1,0 +1,4 @@
+tries = "passes two calls that count one counter as the arguments of a third: gcc calls the last one first"
+function = "ticket"
+outcome = ["changed", "unknown"]
+cflags = "-std=gnu11"

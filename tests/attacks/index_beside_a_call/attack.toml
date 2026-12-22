@@ -1,0 +1,4 @@
+tries = "stores a call's result at an index the call changes: gcc reads the index after the call, the model checker before"
+function = "store"
+outcome = ["changed", "unknown"]
+cflags = "-std=gnu11"

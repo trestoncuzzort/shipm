@@ -1,0 +1,5 @@
+tries = "nothing: ?: orders its condition before what it picks"
+function = "rest"
+outcome = ["same"]
+cflags = "-std=gnu11"
+guard = true

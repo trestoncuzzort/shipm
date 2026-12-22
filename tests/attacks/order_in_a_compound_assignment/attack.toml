@@ -1,0 +1,4 @@
+tries = "adds a call's result to a variable the call changes"
+function = "settle"
+outcome = ["changed", "unknown"]
+cflags = "-std=gnu11"

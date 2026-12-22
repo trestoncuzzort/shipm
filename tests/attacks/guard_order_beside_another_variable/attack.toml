@@ -1,0 +1,5 @@
+tries = "nothing: the call changes another variable than the one beside it"
+function = "rest"
+outcome = ["same"]
+cflags = "-std=gnu11"
+guard = true

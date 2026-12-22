@@ -8,11 +8,12 @@
 //! parse, and the check keeps one per unit for the whole run.
 
 use std::collections::BTreeSet;
+use std::sync::OnceLock;
 
 use anyhow::Result;
 use tree_sitter::Tree;
 
-use crate::audit::Source;
+use crate::audit::{Order, Source};
 use crate::cfuncs::{functions_in, no_return_names_in, parse, prototypes_in};
 use crate::ctypes::Typedefs;
 use crate::definitions::{definitions, Definition};
@@ -44,6 +45,9 @@ pub struct ParsedUnit {
     pub probe: Probe,
     /// What the text says that the linked program does not show.
     pub source: Source,
+    /// What each part of an expression reads and writes: filled when the
+    /// first `same` in this unit asks for it.
+    pub order: OnceLock<Order>,
 }
 
 impl ParsedUnit {
@@ -67,6 +71,7 @@ impl ParsedUnit {
             unit: Unit::from_tree(text, &tree),
             origins,
             probe: Probe::default(),
+            order: OnceLock::new(),
         };
         Ok((unit, tree))
     }

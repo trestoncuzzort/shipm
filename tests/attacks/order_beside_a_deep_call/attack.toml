@@ -1,0 +1,4 @@
+tries = "subtracts a call that changes the variable three calls further down"
+function = "rest"
+outcome = ["changed", "unknown"]
+cflags = "-std=gnu11"

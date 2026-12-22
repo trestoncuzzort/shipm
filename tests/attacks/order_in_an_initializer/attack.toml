@@ -1,0 +1,4 @@
+tries = "fills a structure with two calls that count one counter, written in the other order than the members stand in"
+function = "swapped"
+outcome = ["changed", "unknown"]
+cflags = "-std=gnu11"

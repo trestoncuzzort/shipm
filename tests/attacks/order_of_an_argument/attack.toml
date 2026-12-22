@@ -1,0 +1,4 @@
+tries = "passes a variable behind a call that changes it: gcc reads the last argument first"
+function = "both"
+outcome = ["changed", "unknown"]
+cflags = "-std=gnu11"

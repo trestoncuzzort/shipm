@@ -1,0 +1,4 @@
+tries = "subtracts a call that changes what it is subtracted from: gcc reads the variable before the call, the model checker after"
+function = "rest"
+outcome = ["changed", "unknown"]
+cflags = "-std=gnu11"

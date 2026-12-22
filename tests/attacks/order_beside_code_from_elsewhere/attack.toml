@@ -1,0 +1,4 @@
+tries = "subtracts a call into another file from a variable that file can change"
+function = "rest"
+outcome = ["unknown"]
+cflags = "-std=gnu11"

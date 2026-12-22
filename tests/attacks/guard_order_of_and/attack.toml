@@ -1,0 +1,5 @@
+tries = "nothing: && and || order their two sides"
+function = "rest"
+outcome = ["same"]
+cflags = "-std=gnu11"
+guard = true

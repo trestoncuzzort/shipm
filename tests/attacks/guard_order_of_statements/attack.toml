@@ -1,0 +1,5 @@
+tries = "nothing: the call stands in a statement of its own"
+function = "rest"
+outcome = ["same"]
+cflags = "-std=gnu11"
+guard = true

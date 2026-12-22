@@ -1,0 +1,4 @@
+tries = "hands a call the address of the variable it is subtracted from"
+function = "drain"
+outcome = ["changed", "unknown"]
+cflags = "-std=gnu11"

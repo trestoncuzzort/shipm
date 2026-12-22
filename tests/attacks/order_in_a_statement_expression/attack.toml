@@ -1,0 +1,4 @@
+tries = "hides the call that changes the variable in a statement expression"
+function = "rest"
+outcome = ["changed", "unknown"]
+cflags = "-std=gnu11"

@@ -1,0 +1,4 @@
+tries = "tidies a function and, in the helper it calls, subtracts a call that changes what it is subtracted from"
+function = "rest"
+outcome = ["changed", "unknown"]
+cflags = "-std=gnu11"

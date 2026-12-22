@@ -104,6 +104,21 @@ pub const SENTENCES: &[&str] = &[
      name: end it with return 0;",
     "a constructor in the code, which runs before main, ends the program or loops past the unwind bound, so the model \
      checker never reaches the function",
+    // An expression whose parts C does not order.
+    "{} uses what a pointer leads to beside a call of {}, which can change it, and C leaves open which comes first",
+    "{} changes what a pointer leads to beside a call of {}, which can use it, and C leaves open which comes first",
+    "{} changes what a pointer leads to and uses what may be the same place in one expression, and C leaves open which \
+     comes first",
+    "{} uses {} beside a call of {}, which can change it, and C leaves open which comes first",
+    "{} changes {} beside a call of {}, which can use it, and C leaves open which comes first",
+    "{} changes {} and uses it again in one expression, and C leaves open which comes first",
+    "{} calls {} twice in one expression, each can change what the other uses, and C leaves open which comes first",
+    "{} calls {} twice in one expression, each can change {}, and C leaves open which comes first",
+    "{} calls {} and {} in one expression, one can change what the other uses, and C leaves open which comes first",
+    "{} calls {} and {} in one expression, one can change {}, and C leaves open which comes first",
+    "cbmc does not list {}",
+    "cbmc listed no symbols",
+    "cbmc failed: {}",
     // The build's flags and its compiler.
     "no difference found, but {reason}",
     "the build compiles with {}, which is not the gcc shipm reads the code as: macros, type sizes and the sign of char \
