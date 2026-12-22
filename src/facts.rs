@@ -35,7 +35,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 
-use crate::cbmc::{parse_json, Status, MEMORY_CAP_BYTES};
+use crate::cbmc::{crashed, parse_json, said, Status, MEMORY_CAP_BYTES};
 use crate::names::Tag;
 use crate::sandbox::{self, Folder, Job};
 use crate::tools::{Finished, Toolchain};
@@ -205,15 +205,18 @@ impl Asking<'_> {
         let goto_cc = self.tc.goto_cc.to_string_lossy();
         let done = self.run(&[&goto_cc, "-c", "types.i", "-o", "types.goto"])?;
         if !done.output.status.success() {
-            let said = String::from_utf8_lossy(&done.output.stderr).into_owned();
-            let line = said.lines().find(|l| l.contains("error: ")).unwrap_or_default();
+            let printed = String::from_utf8_lossy(&done.output.stderr).into_owned();
+            let line = printed.lines().find(|l| l.contains("error: ")).unwrap_or_default();
             let failed = line
                 .split("static assertion failed: ")
                 .nth(1)
                 .and_then(|id| probe.reason(&self.tag.remove(id), answers));
             return match failed {
                 Some(why) => Ok(Some(why)),
-                None => bail!("goto-cc failed: {}", said.lines().rfind(|l| l.contains("error: ")).unwrap_or(&said)),
+                None => {
+                    let error = printed.lines().rfind(|l| l.contains("error: ")).map(String::from);
+                    bail!("goto-cc failed: {}", error.unwrap_or_else(|| said(&done)))
+                }
             };
         }
         if probe.facts.iter().all(|f| f.bits.is_empty()) {
@@ -221,6 +224,9 @@ impl Asking<'_> {
         }
         let cbmc = self.tc.cbmc.to_string_lossy();
         let done = self.run(&[&cbmc, "types.goto", "--function", &entry, "--no-standard-checks", "--json-ui"])?;
+        if crashed(&done) {
+            bail!("cbmc failed: {}", said(&done));
+        }
         let checks = parse_json(&self.tag.remove(&String::from_utf8_lossy(&done.output.stdout)))?;
         let (reached, checks): (Vec<_>, Vec<_>) = checks.iter().partition(|c| c.description.starts_with(REACHED));
         let asking = || probe.facts.iter().filter(|f| !f.bits.is_empty());

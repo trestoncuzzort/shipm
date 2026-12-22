@@ -126,3 +126,84 @@ pub fn without_program_folders(text: &str) -> String {
         })
         .collect()
 }
+
+/// `text` without what a tool prints about its own crash that is new in each
+/// run: the addresses of its code, which the system places anew. What it
+/// was doing stays: CBMC's tools name the file, the function and the condition
+/// that failed, gcc the line it was reading.
+pub fn without_backtrace(text: &str) -> String {
+    // `cbmc(+0x197fac) [0x5742de745fac]`, as glibc writes a frame.
+    let glibc = |line: &str| {
+        let address = line.strip_suffix(']').and_then(|l| l.rsplit_once("[0x"));
+        address.is_some_and(|(_, digits)| is_hex(digits))
+    };
+    // `0x108da98 internal_error(char const*, ...)`, as gcc does, with the
+    // place in its own source on a line below.
+    let gcc = |line: &str| {
+        let address = line.strip_prefix("0x").map(|l| l.split(' ').next().unwrap_or_default());
+        address.is_some_and(|digits| digits.len() >= 5 && is_hex(digits))
+    };
+    let around =
+        |line: &str| line == "Backtrace:" || line.starts_with("--- ") && line.contains(" invariant violation ");
+    let mut kept = Vec::new();
+    let mut in_frame = false;
+    for line in text.lines() {
+        let bare = line.trim();
+        if in_frame && line.starts_with('\t') {
+            continue;
+        }
+        in_frame = gcc(bare);
+        if !in_frame && !glibc(bare) && !around(bare) {
+            kept.push(without_addresses(line));
+        }
+    }
+    kept.join("\n")
+}
+
+fn is_hex(digits: &str) -> bool {
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// `line` with each address of a running program written as `<address>`. On
+/// x86-64 Linux those of code, heap, libraries and stack have twelve digits
+/// and start with 5, 6 or 7. A shorter number can be the project's own.
+fn without_addresses(line: &str) -> String {
+    let mut parts = line.split("0x");
+    let mut out = parts.next().unwrap_or_default().to_string();
+    for part in parts {
+        let digits = part.bytes().take_while(u8::is_ascii_hexdigit).count();
+        let is_address = digits == 12 && part.starts_with(['5', '6', '7']);
+        out.push_str(if is_address { "<address>" } else { "0x" });
+        out.push_str(if is_address { &part[digits..] } else { part });
+    }
+    out
+}
+
+/// `text` with the folders that shipm and goto-cc make for themselves written
+/// without the folder they are in and the random end of their name:
+/// `/tmp/shipm-wt-a1B2c3/tree` is `<tmp>/shipm-wt/tree`.
+pub fn without_own_folders(text: &str) -> String {
+    const RANDOM: usize = 6;
+    let is_random = |s: &str| s.len() == RANDOM && s.bytes().all(|b| b.is_ascii_alphanumeric());
+    let own = |name: &str| -> Option<String> {
+        let (start, random) = name.split_at_checked(name.len().checked_sub(RANDOM)?)?;
+        let start = start.strip_suffix(['-', '.'])?;
+        let kind = start.strip_prefix("shipm-").is_some_and(|kind| kind.bytes().all(|b| b.is_ascii_lowercase()));
+        (is_random(random) && (kind || start == "goto-cc")).then(|| start.to_string())
+    };
+    let is_end = |c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '`' | ':' | ',' | ';' | '(' | ')');
+    text.split_inclusive(is_end)
+        .map(|word| {
+            let Some(path) = word.find('/') else { return word.to_string() };
+            let mut at = path;
+            for name in word[path..].split('/') {
+                if let Some(name) = own(name.trim_end_matches(is_end)) {
+                    let rest = &word[at + name.len() + 1 + RANDOM..];
+                    return format!("{}<tmp>/{name}{rest}", &word[..path]);
+                }
+                at += name.len() + 1;
+            }
+            word.to_string()
+        })
+        .collect()
+}

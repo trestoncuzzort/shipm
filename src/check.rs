@@ -54,7 +54,9 @@ use crate::rename::Unit;
 use crate::replay::{self, Programs, Side};
 use crate::report::outcome_word;
 use crate::stubs::{self, StandIns};
-use crate::text::{self, log_line, shorten, without_program_folders, without_temp_names};
+use crate::text::{
+    self, log_line, shorten, without_backtrace, without_own_folders, without_program_folders, without_temp_names,
+};
 use crate::tools::{Toolchain, PINNED_CBMC};
 use crate::uses::Differs;
 use crate::variadic::{self, Calls};
@@ -723,6 +725,7 @@ impl Run<'_> {
                 let other = old
                     .read_otherwise(name)
                     .or_else(|| new.read_otherwise(name))
+                    .map(|why| self.scrub(&why, work.path()))
                     .or_else(|| self.another_compiler(change))
                     .or_else(|| self.not_in_every_build(change, name, [&old, &new]))
                     .or_else(|| self.types_differ(name, [&old, &new], work.path()));
@@ -1506,7 +1509,7 @@ impl Run<'_> {
     /// `text` without the machine's folders in it, so receipts match across
     /// machines and runs, and shortened to its first lines.
     fn scrub(&self, text: &str, work: &Path) -> String {
-        let mut out = without_temp_names(text);
+        let mut out = without_temp_names(&without_backtrace(text));
         let mut dirs: Vec<(String, &str)> = vec![(work.display().to_string(), "<work>")];
         if let Some(t) = &self.base_tree {
             dirs.push((t.path().display().to_string(), "<base>"));
@@ -1520,7 +1523,7 @@ impl Run<'_> {
                 out = out.replace(&dir, name);
             }
         }
-        let out = without_program_folders(&out);
+        let out = without_program_folders(&without_own_folders(&out));
         let lines: Vec<&str> = out.lines().take(6).collect();
         shorten(&lines.join("\n"))
     }

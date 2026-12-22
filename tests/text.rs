@@ -1,4 +1,7 @@
-use shipm::text::{log_line, log_lines, shorten, source, unit, without_program_folders, without_temp_names};
+use shipm::text::{
+    log_line, log_lines, shorten, source, unit, without_backtrace, without_own_folders, without_program_folders,
+    without_temp_names,
+};
 
 #[test]
 fn a_log_line_is_never_a_command() {
@@ -48,5 +51,41 @@ fn a_reason_names_a_program_without_its_folder() {
     assert_eq!(without_program_folders(said), want);
     for other in ["src/bin/a.c:3: error: /usr/bin is a folder", "/etc/passwd: No such file", "a  b\n\nc "] {
         assert_eq!(without_program_folders(other), other);
+    }
+}
+
+#[test]
+fn a_crash_is_told_without_what_is_new_in_each_run() {
+    let cbmc = "--- begin invariant violation report ---\nInvariant check failed\nCondition: false\nBacktrace:\n\
+                cbmc(+0xb968a3) [0x5646d12608a3]\n/lib/libc.so.6(__libc_start_main+0x8b) [0x70ab20a2a28b]\n\n\
+                --- end invariant violation report ---";
+    assert_eq!(without_backtrace(cbmc).trim_end(), "Invariant check failed\nCondition: false");
+    let gcc = "a.c:2:1: internal compiler error: Segmentation fault\n    2 | int x\n      | ^~~\n0x108da98 \
+               internal_error(char const*, ...)\n\t???:0\n0x7f1c2b44532f ???\n\t./signal/libc_sigaction.c:0\nPlease";
+    let want = "a.c:2:1: internal compiler error: Segmentation fault\n    2 | int x\n      | ^~~\nPlease";
+    assert_eq!(without_backtrace(gcc), want);
+    assert_eq!(without_backtrace("free(): bad pointer 0x5581d3c0a2b0."), "free(): bad pointer <address>.");
+    for other in [
+        "a.c:3:9: error: 0x1234 is not a name\n    3 |   f(0xdeadbeef, a[0x10]);",
+        "x = a[0x10]; y",
+        "0x12 is short",
+        "\tindented",
+        "f(0x7fffffffffffffff)",
+    ] {
+        assert_eq!(without_backtrace(other), other);
+    }
+}
+
+#[test]
+fn a_folder_of_a_run_is_named_without_its_random_end() {
+    for (text, want) in [
+        ("git worktree add /tmp/shipm-wt-a1B2c3/tree HEAD failed", "git worktree add <tmp>/shipm-wt/tree HEAD failed"),
+        ("No space left at path \"/run/user/1/shipm-ask-Zz09aA\"", "No space left at path \"<tmp>/shipm-ask\""),
+        ("/var/tmp/goto-cc.x1y2z3/a.o: bad", "<tmp>/goto-cc/a.o: bad"),
+        ("src/shipm-wt/a.c: no", "src/shipm-wt/a.c: no"),
+        ("/usr/include/shipm-abc.h and a/b", "/usr/include/shipm-abc.h and a/b"),
+        ("é/é-ééé shipm-wt-a1B2c3", "é/é-ééé shipm-wt-a1B2c3"),
+    ] {
+        assert_eq!(without_own_folders(text), want);
     }
 }

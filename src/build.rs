@@ -22,7 +22,7 @@ use crate::flags::{match_flag, split_compiler, Flags, Source, DIR_FLAGS, FILE_FL
 use crate::git::{CheckoutFiles, Repo};
 use crate::origin::{read_markers_with, Alias, Origins};
 use crate::sandbox::{self, Folder, Job};
-use crate::text;
+use crate::text::{self, without_backtrace};
 use crate::tools::Toolchain;
 
 /// How a file is compiled, as far as a check needs to know.
@@ -729,7 +729,7 @@ fn ctype_wrapper(other: bool) -> String {
 
 /// The first lines of a compiler's error output.
 pub fn first_lines(stderr: &[u8]) -> String {
-    let stderr = String::from_utf8_lossy(stderr);
+    let stderr = without_backtrace(&String::from_utf8_lossy(stderr));
     stderr.lines().take(8).collect::<Vec<_>>().join("\n")
 }
 

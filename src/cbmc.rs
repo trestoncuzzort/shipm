@@ -15,6 +15,7 @@ use crate::audit::{self, Function};
 use crate::harness::{Bounds, STARTED};
 use crate::names::{Tag, OLD_SUFFIX};
 use crate::sandbox::{self, Folder, Job};
+use crate::text::without_backtrace;
 use crate::tools::{program_name, Finished, Toolchain};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -162,7 +163,7 @@ pub fn link(
         return Ok(None);
     }
     if !done.output.status.success() {
-        bail!("goto-cc failed: {}", tag.readable(&tail(&done.output.stderr)));
+        bail!("goto-cc failed: {}", tag.readable(&said(&done)));
     }
     let argv = [path(&tc.goto_instrument), "--show-goto-functions".into(), "--json-ui".into(), PROGRAM.into()];
     let done = run_tool(tc, workdir, &argv, left(deadline), LISTING_CAP)?;
@@ -170,7 +171,7 @@ pub fn link(
         return Ok(None);
     }
     if !done.output.status.success() {
-        bail!("goto-instrument failed: {}", tag.readable(&tail(&done.output.stderr)));
+        bail!("goto-instrument failed: {}", tag.readable(&said(&done)));
     }
     audit::read(&String::from_utf8_lossy(&done.output.stdout)).map(Some)
 }
@@ -181,6 +182,9 @@ pub fn link(
 pub fn symbols(tc: &Toolchain, workdir: &Path, unit: &str, timeout: Duration) -> Result<Option<String>> {
     let argv = [&path(&tc.cbmc), "--show-symbol-table", "--json-ui", unit].map(str::to_string);
     let done = run_tool(tc, workdir, &argv, timeout.min(TOOL_TIMEOUT), LISTING_CAP)?;
+    if !done.timed_out && crashed(&done) {
+        bail!("cbmc failed: {}", said(&done));
+    }
     Ok((!done.timed_out).then(|| String::from_utf8_lossy(&done.output.stdout).into_owned()))
 }
 
@@ -285,7 +289,7 @@ pub fn assume_checks(
             return Ok(false);
         }
         if !done.output.status.success() {
-            bail!("{} failed: {}", program_name(&argv[0]), tag.readable(&tail(&done.output.stderr)));
+            bail!("{} failed: {}", program_name(&argv[0]), tag.readable(&said(&done)));
         }
     }
     Ok(true)
@@ -299,10 +303,13 @@ fn run_with(tc: &Toolchain, workdir: &Path, tag: &Tag, flags: &[String], timeout
         return Ok(CbmcResult { properties: Vec::new(), timed_out: true });
     }
     let text = tag.remove(&String::from_utf8_lossy(&done.output.stdout));
-    let properties = parse_json(&text).with_context(|| {
-        format!("cbmc exited with {}: {}", done.output.status, tag.readable(&tail(&done.output.stderr)))
-    })?;
-    Ok(CbmcResult { properties, timed_out: false })
+    let failed = || format!("cbmc exited with {}: {}", done.output.status, tag.readable(&tail(&done.output.stderr)));
+    match parse_json(&text) {
+        Ok(properties) => Ok(CbmcResult { properties, timed_out: false }),
+        // Where its output breaks off differs from run to run.
+        Err(_) if crashed(&done) => bail!(failed()),
+        Err(e) => Err(e.context(failed())),
+    }
 }
 
 /// How much a tool may print. A counterexample's trace takes megabytes.
@@ -336,11 +343,30 @@ fn path(p: &Path) -> String {
     p.to_string_lossy().into_owned()
 }
 
-/// The last lines of a tool's error output, for error messages.
+/// Whether a signal ended a tool. The sandbox gives it as an exit code.
+pub(crate) fn crashed(done: &Finished) -> bool {
+    done.output.status.code().is_none_or(|code| code >= 128)
+}
+
+/// What a tool that failed said, or how it ended when it said nothing.
+pub(crate) fn said(done: &Finished) -> String {
+    let said = tail(&done.output.stderr);
+    if said.is_empty() {
+        done.output.status.to_string()
+    } else {
+        said
+    }
+}
+
+/// The last lines of a tool's error output, for error messages. Of a report
+/// about its own crash the first ones: they say what failed, and what follows
+/// can be a page of the expression it was at.
 fn tail(bytes: &[u8]) -> String {
-    let text = String::from_utf8_lossy(bytes);
+    let text = without_backtrace(&String::from_utf8_lossy(bytes));
     let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
-    lines[lines.len().saturating_sub(8)..].join("\n")
+    let report = lines.iter().position(|l| *l == "Invariant check failed");
+    let start = report.unwrap_or(lines.len().saturating_sub(8));
+    lines[start..].iter().take(8).copied().collect::<Vec<_>>().join("\n")
 }
 
 /// Reads CBMC's `--json-ui` output.

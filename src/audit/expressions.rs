@@ -154,11 +154,20 @@ impl Part {
     }
 }
 
+/// Where a part of an instruction's expression stands.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Place {
+    /// How long the way to it is.
+    pub len: usize,
+    /// How long the way is to the outermost part that leads to it by first
+    /// operands only: `a` in `a.b[i]`.
+    pub first_from: usize,
+}
+
 #[derive(Debug, Default)]
 pub(super) struct Reader {
-    /// The open parts, outermost first, each with the length of the way to
-    /// it.
-    open: Vec<(usize, Part)>,
+    /// The open parts, outermost first, each with its place.
+    open: Vec<(Place, Part)>,
     found: BTreeSet<Misread>,
     halves: BTreeSet<Half>,
 }
@@ -168,29 +177,29 @@ impl Reader {
     /// come in the order of the text, and one for each object as it begins.
     /// So a part is finished once something stands as high as it does, and
     /// nothing has to go down the whole way again, which can be 200,000 steps
-    /// long. Says whether it stands in an operand itself, and not in the
-    /// type or another property of one.
-    pub(super) fn take(&mut self, path: &[Step], event: &Event) -> bool {
-        while self.open.last().is_some_and(|(len, _)| *len >= path.len()) {
+    /// long. Gives the place of the innermost part it is in.
+    pub(super) fn take(&mut self, path: &[Step], event: &Event) -> Option<Place> {
+        while self.open.last().is_some_and(|(place, _)| place.len >= path.len()) {
             self.close();
         }
-        let Some(rest) = path.get(self.open.last().map_or(0, |(len, _)| *len)..) else { return false };
+        let place = self.open.last().map(|(place, _)| *place);
+        let rest = path.get(place.map_or(0, |place| place.len)..)?;
         if matches!(event, Event::Opened) {
-            let begins = match rest {
-                [Step::Key("code" | "guard")] => self.open.is_empty(),
-                [Step::Key("sub"), Step::Index(_)] => !self.open.is_empty(),
-                _ => false,
+            let first_from = match (rest, place) {
+                ([Step::Key("code" | "guard")], None) => path.len(),
+                ([Step::Key("sub"), Step::Index(0)], Some(above)) => above.first_from,
+                ([Step::Key("sub"), Step::Index(_)], Some(_)) => path.len(),
+                _ => return place,
             };
-            if begins {
-                self.open.push((path.len(), Part::default()));
-            }
-            return begins;
+            let begun = Place { len: path.len(), first_from };
+            self.open.push((begun, Part::default()));
+            return Some(begun);
         }
-        let Some((_, part)) = self.open.last_mut() else { return false };
+        let (_, part) = self.open.last_mut()?;
         let text = match event {
             Event::Text(text) => text.as_str(),
             Event::Word(word) => word,
-            Event::Opened => return false,
+            Event::Opened => return place,
         };
         match rest {
             [Step::Key("id")] => part.id = text.to_string(),
@@ -201,7 +210,7 @@ impl Reader {
             [Step::Key("namedSub"), Step::Key("type"), rest @ ..] => read_type(&mut part.type_, rest, text),
             _ => {}
         }
-        rest.len() == 1
+        place
     }
 
     pub(super) fn finish(mut self) -> (BTreeSet<Misread>, BTreeSet<Half>) {

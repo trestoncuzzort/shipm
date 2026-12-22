@@ -34,8 +34,6 @@ const TYPE_OF: &str = "the code takes the size or the type of an expression that
                        effect, which the compiler and the model checker read differently";
 const COMPATIBLE: &str = "the code compares the types of functions or of computed values \
                           (__builtin_types_compatible_p), which the compiler and the model checker do differently";
-const OBJECT_SIZE: &str = "the code asks the compiler how large an object is (__builtin_object_size), which the \
-                           model checker does not know";
 const CONSTANT: &str = "the code asks the compiler what is a constant (__builtin_constant_p), which the model \
                         checker answers differently";
 const COMPLEX: &str = "the code computes with complex numbers, which the model checker does differently";
@@ -478,7 +476,6 @@ impl<'a> Scan<'a> {
         } else {
             match word {
                 "_Generic" => self.add(i, GENERIC),
-                "__builtin_object_size" | "__builtin_dynamic_object_size" => self.add(i, OBJECT_SIZE),
                 "__builtin_types_compatible_p" if self.compares_computed(i + 1..self.closing(i + 1)) => {
                     self.add(i, COMPATIBLE);
                 }

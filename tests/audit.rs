@@ -390,6 +390,20 @@ fn deep_expressions_are_read() {
     assert_eq!(program[0].statements, [Statement::Assume]);
 }
 
+/// `a + a + a ...`: each sum is the first operand of the next.
+#[test]
+fn a_long_sum_is_read_part_by_part() {
+    let depth = 200_000;
+    let json = format!(
+        r#"[{{"functions": [{{"instructions": [{{"code": {{"id": "code", "sub": [{}{{"id": "symbol"}}{}]}},
+            "instructionId": "ASSUME"}}], "isBodyAvailable": true, "name": "f"}}]}}]"#,
+        r#"{"id": "+", "namedSub": {"type": {"id": "signedbv", "namedSub": {"width": {"id": "32"}}}}, "sub": ["#
+            .repeat(depth),
+        r#", {"id": "symbol", "namedSub": {"identifier": {"id": "a"}}}]}"#.repeat(depth)
+    );
+    assert_eq!(read(&json).unwrap()[0].statements, [Statement::Assume]);
+}
+
 /// The same with what a listing has at each level, in the second operand.
 #[test]
 fn deep_expressions_are_read_part_by_part() {

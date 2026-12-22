@@ -87,7 +87,6 @@ fn what_is_not_evaluated_may_hold_no_choice_and_no_effect() {
 #[test]
 fn questions_to_the_compiler_are_refused() {
     refused("_Generic", &["_Generic(n, int: 1, default: 2)"]);
-    refused("__builtin_object_size", &["__builtin_object_size(p, 0)", "__builtin_dynamic_object_size(p, 1)"]);
     refused("__builtin_constant_p", &["__builtin_constant_p(n)", "__builtin_constant_p(\"a\")"]);
     refused("__builtin_types_compatible_p", &["__builtin_types_compatible_p(int (int), int (const int))"]);
     refused("__builtin_types_compatible_p", &["__builtin_types_compatible_p(typeof(b.x + 0), unsigned long)"]);

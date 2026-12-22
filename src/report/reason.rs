@@ -148,7 +148,6 @@ pub const SENTENCES: &[&str] = &[
      compiler and the model checker read differently",
     "the code compares the types of functions or of computed values (__builtin_types_compatible_p), which the \
      compiler and the model checker do differently",
-    "the code asks the compiler how large an object is (__builtin_object_size), which the model checker does not know",
     "the code asks the compiler what is a constant (__builtin_constant_p), which the model checker answers \
      differently",
     "the code computes with complex numbers, which the model checker does differently",

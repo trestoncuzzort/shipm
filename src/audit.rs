@@ -712,7 +712,7 @@ impl Draft {
             ([Key("name")], Event::Text(name)) => self.name = Some(name),
             ([Key("isBodyAvailable")], Event::Word(word)) => self.has_body = Some(word == "true"),
             ([Key("instructions"), Index(i), rest @ ..], event) => {
-                let in_part = self.expressions.take(rest, &event);
+                let place = self.expressions.take(rest, &event);
                 if self.instructions.len() <= *i {
                     self.instructions.resize_with(i + 1, Instruction::default);
                 }
@@ -736,39 +736,38 @@ impl Draft {
                     }
                     _ => {}
                 }
-                if let ([Key("code"), Key("sub"), Index(0), target @ ..], Event::Text(id)) = (rest, &event) {
+                if let (Some(place), Event::Text(id)) = (place, &event) {
+                    let own = &rest[place.len..];
                     // Down the first operands: `a.b[i]` is a part of `a`.
-                    match &target[2 * first_operands(target)..] {
-                        [Key("id")] => match id.as_str() {
+                    let leads_to_target = rest[0] == Key("code") && place.first_from == 1 && place.len > 1;
+                    match own {
+                        [Key("id")] if leads_to_target => match id.as_str() {
                             "dereference" => instruction.through_pointer = true,
                             // `*&a` is `a`, whatever the casts between.
                             "address_of" if !instruction.unclear => instruction.through_pointer = false,
                             "typecast" | "member" | "index" | "symbol" => {}
                             _ => instruction.unclear = true,
                         },
-                        [Key("namedSub"), Key("identifier"), Key("id")] => instruction.target = Some(id.clone()),
+                        [Key("namedSub"), Key("identifier"), Key("id")] if leads_to_target => {
+                            instruction.target = Some(id.clone());
+                        }
                         _ => {}
                     }
-                }
-                // Every operand gives its kind before its own operands, so
-                // what follows an `&` is inside it until one does not.
-                if let Event::Text(id) = &event {
-                    let inside = |from: usize, way: &[Step]| {
-                        way.get(from..).is_some_and(|way| 2 * first_operands(way) == way.len())
-                    };
-                    match rest {
-                        // Not the parts of a type, which stand in a `namedSub`.
-                        [operand @ .., Key("id")] if in_part && matches!(operand, [.., Index(_)]) => {
+                    // Every operand gives its kind before its own operands, so
+                    // what follows an `&` is inside it until one does not.
+                    let inside = |from: usize| (place.first_from..=place.len).contains(&from);
+                    match own {
+                        [Key("id")] if place.len > 1 => {
                             if id == "address_of" {
-                                instruction.address_at = Some(operand.len());
+                                instruction.address_at = Some(place.len);
                             } else if instruction.address_at.is_some_and(|from| {
-                                !inside(from, operand) || !matches!(id.as_str(), "member" | "index" | "symbol")
+                                !inside(from) || !matches!(id.as_str(), "member" | "index" | "symbol")
                             }) {
                                 instruction.address_at = None;
                             }
                         }
-                        [operand @ .., Key("namedSub"), Key("identifier"), Key("id")]
-                            if instruction.address_at.is_some_and(|from| inside(from, operand)) =>
+                        [Key("namedSub"), Key("identifier"), Key("id")]
+                            if instruction.address_at.is_some_and(inside) =>
                         {
                             self.addresses.insert(id.clone());
                         }
@@ -855,11 +854,6 @@ impl Draft {
         }
         Ok(f)
     }
-}
-
-/// How many steps at the start of `way` lead to a first operand, two keys each.
-fn first_operands(way: &[Step]) -> usize {
-    way.chunks(2).take_while(|step| *step == [Step::Key("sub"), Step::Index(0)]).count()
 }
 
 /// One step from a JSON value to a value inside it. Keys are as written,
