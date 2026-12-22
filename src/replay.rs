@@ -192,9 +192,35 @@ pub fn build(tc: &Toolchain, dir: &Path, side: Side, unit_text: &str, timeout: D
         bail!("building the replay took longer than {timeout:?}");
     }
     if !done.output.status.success() {
-        bail!("building the replay failed: {}", String::from_utf8_lossy(&done.output.stderr).trim());
+        let said = String::from_utf8_lossy(&done.output.stderr);
+        bail!("building the replay failed: {}", without_temporary_names(said.trim()));
     }
     Ok(dir.join("replay"))
+}
+
+/// `text` with gcc's temporary objects (`/tmp/ccpHJClt.o`, a new name in
+/// each run) written as `<object>`: a link error goes into the receipt, which
+/// is the same for the same commits.
+fn without_temporary_names(text: &str) -> String {
+    const START: &str = "/tmp/cc";
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(START) {
+        let name = &rest[at + START.len()..];
+        let end = name.find(|c: char| !c.is_ascii_alphanumeric()).unwrap_or(name.len());
+        out.push_str(&rest[..at]);
+        rest = match name[end..].strip_prefix(".o") {
+            Some(after) => {
+                out.push_str("<object>");
+                after
+            }
+            None => {
+                out.push_str(START);
+                name
+            }
+        };
+    }
+    out + rest
 }
 
 /// The old and the new version of one function as programs, each in a folder

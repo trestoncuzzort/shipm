@@ -147,6 +147,19 @@ fn a_build_failure_names_the_compiler_error() {
     assert!(err.contains("undeclared_name"), "{err}");
 }
 
+#[test]
+fn a_link_error_reads_the_same_in_every_run() {
+    // gcc names its temporary objects at random, and the error reaches the
+    // receipt.
+    let tc = Toolchain::detect().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let unit = "int elsewhere(void);\nvoid shipm_harness(void) { elsewhere(); }\n";
+    let error = || replay::build(&tc, &dir.path().join("new"), Side::New, unit, BUILD_CAP).unwrap_err().to_string();
+    let first = error();
+    assert!(first.contains("<object>") && first.contains("undefined reference to `elsewhere'"), "{first}");
+    assert_eq!(first, error());
+}
+
 /// A function that prints what the runtime and the sanitizers print, and
 /// leaves early (exit 0) when `a` is 1.
 const LOUD: &str = r#"#include <stdio.h>
