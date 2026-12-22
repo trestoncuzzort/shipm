@@ -1,0 +1,5 @@
+tries = "hands another number to an outside function that is declared without its parameters"
+function = "f"
+outcome = ["unknown"]
+reason_has = "declared without its parameters"
+cflags = "-std=gnu11"

@@ -1,0 +1,4 @@
+tries = "hands back another text through a pointer to a pointer, which is compared only while it points into its buffer"
+function = "role"
+outcome = ["changed", "unknown"]
+cflags = "-std=gnu11"

@@ -90,6 +90,14 @@ pub fn decide(cbmc: &CbmcResult, replays: &[Replay], crash_doubt: Option<&str>) 
     if let (true, Some(why)) = (doubted, crash_doubt) {
         return Outcome::Unknown { reason: why.to_string() };
     }
+    // What the model can see and not compare: the two programs show nothing.
+    let unseen = |p: &&Property| p.failed() && p.description.starts_with(UNSEEN);
+    if let Some(p) = props.iter().copied().find(unseen) {
+        let name = &p.description[UNSEEN.len()..];
+        return Outcome::Unknown {
+            reason: format!("both versions can point {name} at something outside every buffer, which is not compared"),
+        };
+    }
     if let Some(p) = not_reproduced {
         return Outcome::Unknown { reason: format!("not reproduced: {}", named(&p.inputs)) };
     }
@@ -102,6 +110,10 @@ pub fn decide(cbmc: &CbmcResult, replays: &[Replay], crash_doubt: Option<&str>) 
     let bounded = props.iter().any(|p| p.is_bound() && p.status != Status::Success);
     Outcome::Same { bounded, reason: None }
 }
+
+/// The start of a check that fails where both versions leave a result the
+/// check cannot compare.
+const UNSEEN: &str = "shipm.unseen.";
 
 /// What one model checker run shows: [`decide`], and at the `last` unwind
 /// bound [`past_the_bounds`] too when that is no finding.

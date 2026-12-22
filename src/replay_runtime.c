@@ -210,14 +210,26 @@ static int copy_byte(const char *p, unsigned char *to)
 
 /* At most `most` characters, up to and with a zero byte. What cannot be read
  * ends the text: a bad pointer is for the outside code to trip over. */
-void shipm_report_text_arg(const char *text, int most)
+static int copy_text(const char *text, int most, unsigned char *copy)
 {
-  unsigned char copy[TEXT_CHARS];
   int size = 0;
   while (size < most && size < TEXT_CHARS && copy_byte(text + size, &copy[size]))
     if (copy[size++] == 0)
       break;
-  shipm_report_arg(copy, (unsigned long)size);
+  return size;
+}
+
+void shipm_report_text_arg(const char *text, int most)
+{
+  unsigned char copy[TEXT_CHARS];
+  shipm_report_arg(copy, (unsigned long)copy_text(text, most, copy));
+}
+
+/* The text a cursor points to, as a result. */
+void shipm_report_text(const char *what, const char *text)
+{
+  unsigned char copy[TEXT_CHARS];
+  shipm_report_value(what, copy, (unsigned long)copy_text(text, TEXT_CHARS, copy));
 }
 
 void shipm_report_call_end(void)

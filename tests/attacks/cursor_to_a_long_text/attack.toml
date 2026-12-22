@@ -1,0 +1,5 @@
+tries = "changes a text it hands back behind the characters that are read"
+function = "f"
+outcome = ["unknown"]
+reason_has = "outside every buffer"
+cflags = "-std=gnu11"

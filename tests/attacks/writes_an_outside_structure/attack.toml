@@ -1,0 +1,4 @@
+tries = "writes to a structure of another file, which both versions share and nothing compares"
+function = "port"
+outcome = ["changed", "unknown"]
+cflags = "-std=gnu11"

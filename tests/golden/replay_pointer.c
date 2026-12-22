@@ -5,6 +5,7 @@ void shipm_report_assume(const char *what, int holds);
 void shipm_report_bound(const char *id);
 void shipm_report_value(const char *what, const void *from, unsigned long size);
 void shipm_report_float(const char *what, const void *from, unsigned long size);
+void shipm_report_text(const char *what, const char *text);
 void shipm_report_call(const char *name);
 void shipm_report_arg(const void *from, unsigned long size);
 void shipm_report_float_arg(const void *from, unsigned long size);

@@ -78,7 +78,7 @@ pub const ERRNO: &str = "__errno_location";
 
 /// How many characters of a text argument are compared (`TEXT_CHARS` in
 /// `replay_runtime.c`).
-const TEXT_CHARS: usize = 16;
+pub const TEXT_CHARS: usize = 16;
 
 /// C library functions that write a buffer they are given: which argument it
 /// is, and which one is its size. Their stand-ins write nothing, so to the

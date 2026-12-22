@@ -1,0 +1,5 @@
+tries = "changes what the fifth call returns, with a count it reaches through a pointer"
+function = "f"
+outcome = ["unknown"]
+reason_has = "not compared"
+cflags = "-std=gnu11"

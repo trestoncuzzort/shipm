@@ -8,8 +8,12 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use shipm::audit::{before_harness, link_objection, objection, read, Function, Known, Names, Source, Statement};
+use shipm::audit::{
+    before_harness, link_objection, objection, read, unseen, Function, Known, Names, Source, Statement, Variables,
+};
+use shipm::ctypes::Typedefs;
 use shipm::names::{Tag, NEW_SUFFIX, OLD_SUFFIX};
+use shipm::rename::Unit;
 
 fn fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/audit")
@@ -78,6 +82,48 @@ fn honest_programs_raise_no_objection() {
     let json = std::fs::read_to_string(fixtures().join("control_characters/program.json")).unwrap();
     assert!(json.contains('\u{1b}') && serde_json::from_str::<serde_json::Value>(&json).is_err());
     assert_eq!(says("control_characters", &[]), None);
+}
+
+#[test]
+fn a_variable_no_comparison_sees_is_named() {
+    // The units as they are before the check renames their functions.
+    let variables = |file: &str, suffix: &str| {
+        let text = std::fs::read_to_string(fixtures().join("leaves_variables_out").join(file)).unwrap();
+        let text = text.replace(suffix, "");
+        Variables::read(&Unit::parse(text.clone()).unwrap(), &Typedefs::from_unit(&text).unwrap(), "f")
+    };
+    let (old, new) = (variables("old.c", OLD_SUFFIX), variables("new.c", NEW_SUFFIX));
+    let program = program("leaves_variables_out");
+    let mut compared = set(&["compared"]);
+    // Each one it names is compared from then on, so the next one is named.
+    // The function writes through some pointer, so every address it takes
+    // counts: `only_compared` too, though nothing writes to it.
+    let mut named = Vec::new();
+    while let Some(why) = unseen(&program, &known(&[]), &compared, &old, &new) {
+        let name = why.split(' ').next().unwrap().to_string();
+        let is_changed =
+            why.ends_with("may be changed by the new version, and what is in it afterwards is not compared");
+        assert_eq!(is_changed, name != "others_can_set", "{why}");
+        named.push(name.clone());
+        // A static local variable is never compared.
+        if !compared.insert(name.clone()) || name == "count" {
+            break;
+        }
+    }
+    assert_eq!(named, ["count"]);
+    let mut without_locals = program.clone();
+    for f in &mut without_locals {
+        f.sets.retain(|v| !v.contains("::"));
+    }
+    let mut named = Vec::new();
+    while let Some(why) = unseen(&without_locals, &known(&[]), &compared, &old, &new) {
+        let name = why.split(' ').next().unwrap().to_string();
+        assert!(compared.insert(name.clone()), "{why}");
+        named.push(name);
+    }
+    named.sort();
+    let all = ["in_a_block", "only_compared", "others_can_set", "set_by_pointer", "set_outright", "through_a_cast"];
+    assert_eq!(named, all, "neither a constant, nor what nothing can set, nor what is only read");
 }
 
 #[test]

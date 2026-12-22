@@ -1,0 +1,5 @@
+tries = "reads a structure of another file and writes nothing to it"
+function = "f"
+outcome = ["same"]
+cflags = "-std=gnu11"
+guard = true

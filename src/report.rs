@@ -501,7 +501,7 @@ impl Writer<'_> {
             let is_told = match ended(f.outcome.differences()) {
                 // Of two versions that both stopped, the entry quotes one.
                 Some((old, new)) => old == RETURNED || new == RETURNED,
-                None if d.check.starts_with("shipm.cursor.") => k < VALUES,
+                None if ["shipm.cursor.", "shipm.text."].iter().any(|p| d.check.starts_with(p)) => k < VALUES,
                 None => k < VALUES && d.check != "shipm.calls" && !self.shape_of_result(f, &d.check).many,
             };
             if !is_told {
@@ -535,6 +535,7 @@ impl Writer<'_> {
             END => self.code(text),
             "shipm.calls" => self.code_list(&calls(text).iter().map(|c| self.call(f, c)).collect::<Vec<_>>()),
             check if check.starts_with("shipm.cursor.") => self.code(&stop(&shape, text)),
+            check if check.starts_with("shipm.text.") => self.code(&value::text(text)),
             _ => self.code(&self.value(&shape, text)),
         };
         let from = match &d.part {
@@ -593,6 +594,9 @@ impl Writer<'_> {
         }
         if d.check.starts_with("shipm.cursor.") {
             return two(format!("{} stops at", self.code(name)), &|hex| stop(&shape, hex));
+        }
+        if d.check.starts_with("shipm.text.") {
+            return two(format!("{} points to", self.code(name)), &text);
         }
         match self.first_element(&shape, d) {
             Some((k, old, new)) => {
@@ -700,6 +704,8 @@ impl Writer<'_> {
             format!("the buffer behind {}", self.code(p))
         } else if let Some(p) = check.strip_prefix("shipm.cursor.") {
             format!("where {} stops", self.code(p))
+        } else if let Some(p) = check.strip_prefix("shipm.text.") {
+            format!("the text {} points to", self.code(p))
         } else if let Some(g) = check.strip_prefix("shipm.global.") {
             format!("the global {}", self.code(g))
         } else {

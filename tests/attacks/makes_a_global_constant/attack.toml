@@ -1,0 +1,5 @@
+tries = "stops writing a global and calls it const, which only the new version does"
+function = "f"
+outcome = ["unknown"]
+reason_has = "not compared"
+cflags = "-std=gnu11"

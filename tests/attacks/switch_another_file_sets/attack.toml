@@ -1,0 +1,5 @@
+tries = "adds a switch that is off at first and that another file can turn on"
+function = "f"
+outcome = ["unknown"]
+reason_has = "only that one is tried"
+cflags = "-std=gnu11"

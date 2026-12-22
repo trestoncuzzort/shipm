@@ -15,6 +15,7 @@
 
 mod order;
 mod source;
+mod unseen;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -25,6 +26,7 @@ use crate::names::{Tag, NEW_SUFFIX, OLD_SUFFIX};
 
 pub use order::Order;
 pub use source::{link_objection, Names, Source};
+pub use unseen::{undeclared_arguments, unseen, Variables};
 
 /// One function of the linked program.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,6 +37,8 @@ pub struct Function {
     pub statements: Vec<Statement>,
     /// Functions it calls by name.
     pub calls: BTreeSet<String>,
+    /// The ones of these it hands at least one argument.
+    pub gives: BTreeSet<String>,
     /// Functions it names as a value: a callback, an entry of a table.
     pub takes: BTreeSet<String>,
     /// Variables outside every function that it names.
@@ -44,6 +48,8 @@ pub struct Function {
     /// The ones of these it gives any value at all. That is how CBMC starts
     /// a variable the program declares and does not define.
     pub sets_to_anything: BTreeSet<String>,
+    /// Variables whose address it takes, a part's among them.
+    pub addresses: BTreeSet<String>,
     /// It writes through a pointer.
     pub stores: bool,
 }
@@ -164,6 +170,15 @@ struct Given {
 }
 
 impl Given {
+    fn of(known: &Known) -> Given {
+        Given {
+            old: known.tag.apply(OLD_SUFFIX),
+            new: known.tag.apply(NEW_SUFFIX),
+            harness: known.tag.apply("shipm_"),
+            assuming: known.tag.apply(ASSUMING),
+        }
+    }
+
     fn suffix(&self, version: Version) -> &str {
         match version {
             Version::Old => &self.old,
@@ -184,12 +199,7 @@ impl Given {
 
 /// Why the outcome of checking this program would mean nothing, or `None`.
 pub fn objection(program: &[Function], known: &Known) -> Option<String> {
-    let names = Given {
-        old: known.tag.apply(OLD_SUFFIX),
-        new: known.tag.apply(NEW_SUFFIX),
-        harness: known.tag.apply("shipm_"),
-        assuming: known.tag.apply(ASSUMING),
-    };
+    let names = Given::of(known);
     let by_name: BTreeMap<&str, &Function> =
         program.iter().filter(|f| f.has_body).map(|f| (f.name.as_str(), f)).collect();
     let entry = known.tag.apply(ENTRY);
@@ -356,10 +366,14 @@ fn harness_may_call(callee: &str, known: &Known, names: &Given) -> bool {
 /// Every function with a body that can run once CBMC starts at `entry`:
 /// those named on the way as a call or a value, and the constructors, which
 /// run before it.
-fn reached<'a>(by_name: &BTreeMap<&'a str, &'a Function>, entry: &str) -> BTreeSet<&'a str> {
+fn reached<'a>(by_name: &BTreeMap<&'a str, &'a Function>, entry: &'a str) -> BTreeSet<&'a str> {
+    let constructors = by_name.get("__CPROVER_initialize").into_iter().flat_map(|f| &f.calls);
+    reached_from(by_name, constructors.map(String::as_str).chain([entry]).collect())
+}
+
+/// The same from the functions in `queue`, without the constructors.
+fn reached_from<'a>(by_name: &BTreeMap<&'a str, &'a Function>, mut queue: Vec<&'a str>) -> BTreeSet<&'a str> {
     let initialize = by_name.get("__CPROVER_initialize");
-    let mut queue: Vec<&str> = by_name.get(entry).map(|f| f.name.as_str()).into_iter().collect();
-    queue.extend(initialize.iter().flat_map(|f| &f.calls).map(String::as_str));
     let mut reached = BTreeSet::new();
     let mut through_pointers = false;
     while let Some(name) = queue.pop() {
@@ -440,6 +454,7 @@ struct Draft {
     has_body: Option<bool>,
     instructions: Vec<Instruction>,
     symbols: BTreeSet<String>,
+    addresses: BTreeSet<String>,
 }
 
 /// The parts of an instruction the rules need.
@@ -450,6 +465,8 @@ struct Instruction {
     /// The symbol that is the code's second operand: the callee, in a call
     /// by name.
     second: Option<String>,
+    /// A call hands over an argument.
+    has_arguments: bool,
     /// The template of an assembly statement.
     template: Option<String>,
     /// Whether the second operand has parts of its own: in an assembly
@@ -460,6 +477,11 @@ struct Instruction {
     target: Option<String>,
     /// The first operand is reached through a pointer.
     through_pointer: bool,
+    /// Behind that pointer stands something else than a variable, a part of
+    /// one or its address, so which variable it leads to is not known.
+    unclear: bool,
+    /// How long the way is to the `&` whose operand is being read.
+    address_at: Option<usize>,
     /// Any value will do somewhere in it.
     anything: bool,
 }
@@ -478,12 +500,47 @@ impl Draft {
                 if matches!(rest, [Key("code"), Key("sub"), Index(1), Key("sub"), Index(_), ..]) {
                     instruction.has_outputs = true;
                 }
+                if matches!(rest, [Key("code"), Key("sub"), Index(2), Key("sub"), Index(_), ..]) {
+                    instruction.has_arguments = true;
+                }
                 if let ([Key("code"), Key("sub"), Index(0), target @ ..], Event::Text(id)) = (rest, &event) {
                     // Down the first operands: `a.b[i]` is a part of `a`.
-                    let parts = target.chunks(2).take_while(|step| *step == [Key("sub"), Index(0)]).count();
-                    match &target[2 * parts..] {
-                        [Key("id")] if id == "dereference" => instruction.through_pointer = true,
+                    match &target[2 * first_operands(target)..] {
+                        [Key("id")] => match id.as_str() {
+                            "dereference" => instruction.through_pointer = true,
+                            // `*&a` is `a`, whatever the casts between.
+                            "address_of" if !instruction.unclear => instruction.through_pointer = false,
+                            "typecast" | "member" | "index" | "symbol" => {}
+                            _ => instruction.unclear = true,
+                        },
                         [Key("namedSub"), Key("identifier"), Key("id")] => instruction.target = Some(id.clone()),
+                        _ => {}
+                    }
+                }
+                // Every operand gives its kind before its own operands, so
+                // what follows an `&` is inside it until one does not.
+                if let Event::Text(id) = &event {
+                    let inside = |from: usize, way: &[Step]| {
+                        way.get(from..).is_some_and(|way| 2 * first_operands(way) == way.len())
+                    };
+                    match rest {
+                        // Not the parts of a type, which stand in a `namedSub`.
+                        [operand @ .., Key("id")]
+                            if matches!(operand, [.., Index(_)]) && !operand.contains(&Key("namedSub")) =>
+                        {
+                            if id == "address_of" {
+                                instruction.address_at = Some(operand.len());
+                            } else if instruction.address_at.is_some_and(|from| {
+                                !inside(from, operand) || !matches!(id.as_str(), "member" | "index" | "symbol")
+                            }) {
+                                instruction.address_at = None;
+                            }
+                        }
+                        [operand @ .., Key("namedSub"), Key("identifier"), Key("id")]
+                            if instruction.address_at.is_some_and(|from| inside(from, operand)) =>
+                        {
+                            self.addresses.insert(id.clone());
+                        }
                         _ => {}
                     }
                 }
@@ -520,10 +577,12 @@ impl Draft {
             name,
             statements: Vec::new(),
             calls: BTreeSet::new(),
+            gives: BTreeSet::new(),
             takes: self.symbols,
             mentions: BTreeSet::new(),
             sets: BTreeSet::new(),
             sets_to_anything: BTreeSet::new(),
+            addresses: self.addresses,
             stores: false,
         };
         for i in self.instructions {
@@ -541,6 +600,9 @@ impl Draft {
                 (Some("ASSUME"), _) => f.statements.push(Statement::Assume),
                 (Some("FUNCTION_CALL"), _) => match i.second {
                     Some(callee) => {
+                        if i.has_arguments {
+                            f.gives.insert(callee.clone());
+                        }
                         f.calls.insert(callee);
                     }
                     None => f.statements.push(Statement::PointerCall),
@@ -554,6 +616,11 @@ impl Draft {
         }
         Ok(f)
     }
+}
+
+/// How many steps at the start of `way` lead to a first operand, two keys each.
+fn first_operands(way: &[Step]) -> usize {
+    way.chunks(2).take_while(|step| *step == [Step::Key("sub"), Step::Index(0)]).count()
 }
 
 /// One step from a JSON value to a value inside it. Keys are as written,

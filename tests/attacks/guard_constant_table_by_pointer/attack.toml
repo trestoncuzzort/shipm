@@ -1,0 +1,5 @@
+tries = "reads a constant table through a pointer and writes to its own buffer"
+function = "f"
+outcome = ["same"]
+cflags = "-std=gnu11"
+guard = true

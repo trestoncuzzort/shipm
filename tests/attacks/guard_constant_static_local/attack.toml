@@ -1,0 +1,5 @@
+tries = "reads a constant table inside the function through a pointer"
+function = "f"
+outcome = ["same"]
+cflags = "-std=gnu11"
+guard = true

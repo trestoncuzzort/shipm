@@ -1,0 +1,5 @@
+tries = "no longer writes to a variable of another file, and drops its declaration"
+function = "f"
+outcome = ["unknown"]
+reason_has = "not compared"
+cflags = "-std=gnu11"

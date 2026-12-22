@@ -1,0 +1,4 @@
+tries = "writes to a variable of another file that it declares inside the function"
+function = "greet"
+outcome = ["changed", "unknown"]
+cflags = "-std=gnu11"

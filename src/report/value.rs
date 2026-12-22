@@ -1,6 +1,7 @@
 //! The bytes of an input or a result, written as the C values they are.
 
 use crate::ctypes::{classify, is_unsigned, number_text, size_of, Kind};
+use crate::harness::{ELSEWHERE, NEXT_BUFFER, NULL};
 use crate::receipt::Parameter;
 
 /// How the bytes of a value are read.
@@ -53,14 +54,21 @@ pub fn global(p: &Parameter) -> Shape {
 }
 
 /// Where a cursor stopped, from its offset in bytes: `buffer start + 2`, in
-/// elements as C counts, or that it left its buffer (-1).
+/// elements as C counts, or where else it points (see
+/// [`ELSEWHERE`](crate::harness::ELSEWHERE)).
 pub fn stop(shape: &Shape, hex: &str) -> String {
     let bytes = decode(hex, "long");
-    match (bytes.parse::<i64>(), size_of(&shape.number)) {
-        (Ok(-1), _) => "a place outside its buffer".into(),
-        (Ok(0), _) => "buffer start".into(),
-        (Ok(at), Some(width)) if at % width as i64 == 0 => format!("buffer start + {}", at / width as i64),
-        _ => format!("buffer start + {bytes} bytes"),
+    let Ok(place) = bytes.parse::<i64>() else { return format!("buffer start + {bytes} bytes") };
+    let (start, at) = match place {
+        ELSEWHERE => return "a place outside its buffer".into(),
+        NULL => return "a null pointer".into(),
+        NEXT_BUFFER.. => (format!("start of parameter {}'s buffer", place / NEXT_BUFFER), place % NEXT_BUFFER),
+        _ => ("buffer start".to_string(), place),
+    };
+    match size_of(&shape.number) {
+        _ if at == 0 => start,
+        Some(width) if at % width as i64 == 0 => format!("{start} + {}", at / width as i64),
+        _ => format!("{start} + {at} bytes"),
     }
 }
 

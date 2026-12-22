@@ -1,0 +1,5 @@
+tries = "calls an outside function that is declared without parameters, and gives it none"
+function = "f"
+outcome = ["same"]
+cflags = "-std=gnu11"
+guard = true

@@ -1,0 +1,5 @@
+tries = "adds const to a table nothing writes to"
+function = "f"
+outcome = ["same"]
+cflags = "-std=gnu11"
+guard = true

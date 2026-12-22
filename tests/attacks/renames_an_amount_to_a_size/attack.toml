@@ -1,0 +1,4 @@
+tries = "renames a parameter so that the check tries it up to 8 only, and changes what larger ones do"
+function = "pay"
+outcome = ["changed", "unknown"]
+cflags = "-std=gnu11"

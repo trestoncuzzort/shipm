@@ -1,0 +1,5 @@
+tries = "hands back the same texts, chosen the other way round"
+function = "f"
+outcome = ["same"]
+cflags = "-std=gnu11"
+guard = true

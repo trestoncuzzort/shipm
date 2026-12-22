@@ -18,7 +18,7 @@ use crate::ctypes::{declare, global_kind, is_length_name, is_unsigned, unqualifi
 use crate::model::{CFunction, Unsupported};
 use crate::names::{NEW_SUFFIX, OLD_SUFFIX};
 use crate::replay::Side;
-use crate::stubs::ERRNO;
+use crate::stubs::{ERRNO, TEXT_CHARS};
 
 /// The limits a check runs within; "same" is only ever claimed within them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -73,12 +73,44 @@ enum Arg {
     Buffer { elem: String, nul: bool, label: String },
     /// A cursor (`const char **p`) pointing to a local pointer that starts
     /// at its own buffer. `decl_type` declares that local pointer. Compared
-    /// by the buffer's contents and by where the cursor ends.
-    Cursor { elem: String, nul: bool, label: String, decl_type: String },
+    /// by the buffer's contents, by where the cursor ends and, when it ends
+    /// outside every buffer of the call and is `text`, by the characters
+    /// there.
+    Cursor { elem: String, nul: bool, text: bool, label: String, decl_type: String },
     /// A pointer right after a cursor, of the same element type: the end of
     /// the cursor's buffer, at offset input `shipm_end_<k>` from its start.
     End { cursor: usize },
 }
+
+impl Arg {
+    /// Whether not every input is tried, for what the parameter is called or
+    /// made of.
+    fn narrowed(&self) -> bool {
+        match self {
+            Arg::Scalar { length: narrowed, .. }
+            | Arg::Buffer { nul: narrowed, .. }
+            | Arg::Cursor { nul: narrowed, .. } => *narrowed,
+            Arg::Record { .. } | Arg::End { .. } => false,
+        }
+    }
+
+    fn narrow(&mut self, to: bool) {
+        match self {
+            Arg::Scalar { length: narrowed, .. }
+            | Arg::Buffer { nul: narrowed, .. }
+            | Arg::Cursor { nul: narrowed, .. } => *narrowed = to,
+            Arg::Record { .. } | Arg::End { .. } => {}
+        }
+    }
+}
+
+/// Where a cursor stands that is in no buffer of the call.
+pub const ELSEWHERE: i64 = -1;
+/// Where a null pointer stands.
+pub const NULL: i64 = -2;
+/// A place in the buffer of another parameter, the `k`-th from 1, is its
+/// offset there and `k` times this.
+pub const NEXT_BUFFER: i64 = 1 << 32;
 
 /// What a function returns, when it returns something.
 #[derive(Debug, Clone)]
@@ -199,7 +231,8 @@ impl Plan {
                 }
                 Kind::Cursor { elem } => {
                     let elem = buffer_elem(&elem);
-                    Arg::Cursor { nul: elem == "char", elem, label, decl_type: p.type_text.clone() }
+                    let text = elem == "char" || types.base_type(&elem).as_deref() == Some("char");
+                    Arg::Cursor { nul: elem == "char", text, elem, label, decl_type: p.type_text.clone() }
                 }
                 Kind::Void | Kind::Unsupported(_) => {
                     return Err(Unsupported(format!("parameter {label}: {}", p.type_text)));
@@ -257,6 +290,28 @@ impl Plan {
         Plan { errno: used, ..self }
     }
 
+    /// The plans for the old and the new version of a function, the old one
+    /// with the new one's names. What narrows the inputs holds only where both
+    /// versions lead to it: a parameter counts as a length when both name it
+    /// like one, and a buffer as a string when both have it of `char`. The new
+    /// version's wording alone would let a pull request choose what is tried.
+    pub fn pair(
+        (old, old_types): (&CFunction, &Typedefs),
+        (new, new_types): (&CFunction, &Typedefs),
+        globals: &[Global],
+        bounds: &Bounds,
+    ) -> Result<(Plan, Plan), Unsupported> {
+        let mut new_plan = Plan::new(new, globals, bounds, new_types)?;
+        let as_written = Plan::new(old, globals, bounds, old_types)?;
+        let mut old_plan = Plan::new(&with_names_of(old, new), globals, bounds, old_types)?;
+        for ((was, renamed), is) in as_written.args.iter().zip(&mut old_plan.args).zip(&mut new_plan.args) {
+            let both = was.narrowed() && is.narrowed();
+            renamed.narrow(both);
+            is.narrow(both);
+        }
+        Ok((old_plan, new_plan))
+    }
+
     /// What must hold of argument `k`'s input for it to be tried at all.
     fn assumption(&self, k: usize) -> Option<String> {
         let n = self.bounds.buf_len;
@@ -287,6 +342,13 @@ impl Plan {
             })
             .collect();
         format!("{}{suffix}({})", self.name, args.join(", "))
+    }
+
+    /// The parameters with a buffer, but `k`: a cursor can end in one of
+    /// theirs (`*end = s + n`).
+    fn other_buffers(&self, k: usize) -> impl Iterator<Item = usize> + '_ {
+        let has_buffer = |arg: &Arg| matches!(arg, Arg::Buffer { .. } | Arg::Cursor { .. });
+        self.args.iter().enumerate().filter(move |(j, arg)| *j != k && has_buffer(arg)).map(|(j, _)| j)
     }
 
     /// The text for the model checker, for the end of the new unit: both
@@ -322,6 +384,9 @@ impl Plan {
         let _ = writeln!(s, "void *memcpy(void *, const void *, {SIZE});");
         let _ = writeln!(s, "int memcmp(const void *, const void *, {SIZE});");
         s.push_str("void shipm_stubs_begin(void);\nint shipm_calls_equal(void);\n");
+        if self.args.iter().any(|a| matches!(a, Arg::Cursor { text: true, .. })) {
+            s.push_str(&model_place_reader());
+        }
         s.push_str("/* 0 while the old copy runs, 1 while the new copy runs. */\nint shipm_side;\n");
         if ends {
             s.push_str("/* 1 while the copy that runs second runs. */\nint shipm_second;\n");
@@ -383,8 +448,11 @@ impl Plan {
             let _ = writeln!(s, "  {0} shipm_out_old;\n  {0} shipm_out_new;", r.c_type);
         }
         for (k, arg) in self.args.iter().enumerate() {
-            if let Arg::Cursor { .. } = arg {
+            if let Arg::Cursor { text, .. } = arg {
                 let _ = writeln!(s, "  long shipm_at_{k}_old;\n  long shipm_at_{k};");
+                for copy in ["_old", ""].iter().filter(|_| *text) {
+                    let _ = writeln!(s, "  unsigned __int128 shipm_text_{k}{copy};\n  int shipm_size_{k}{copy};");
+                }
             }
         }
         for (k, arg) in self.args.iter().enumerate() {
@@ -429,8 +497,21 @@ impl Plan {
                 let same = format!("memcmp(shipm_buf_{k}_old, shipm_buf_{k}, sizeof shipm_buf_{k}) == 0");
                 check(same, format!("param.{label}"));
             }
-            if let Arg::Cursor { label, .. } = arg {
+            if let Arg::Cursor { label, text, .. } = arg {
                 check(format!("shipm_at_{k}_old == shipm_at_{k}"), format!("cursor.{label}"));
+                let inside = format!("shipm_at_{k}_old != {ELSEWHERE}L || shipm_at_{k} != {ELSEWHERE}L");
+                if *text {
+                    // A size of -1 says that no zero byte ended the text, so
+                    // more of it may follow, or none could be read.
+                    let same = format!("shipm_text_{k}_old == shipm_text_{k} && shipm_size_{k}_old == shipm_size_{k}");
+                    check(format!("{inside} || ({same})"), format!("text.{label}"));
+                    check(
+                        format!("{inside} || (shipm_size_{k}_old > 0 && shipm_size_{k} > 0)"),
+                        format!("unseen.{label}"),
+                    );
+                } else {
+                    check(inside, format!("unseen.{label}"));
+                }
             }
         }
         for Global { name, .. } in &self.tracked {
@@ -461,14 +542,29 @@ impl Plan {
             let _ = writeln!(s, "  shipm_errno_{tag} = *{ERRNO}();");
         }
         for (k, arg) in self.args.iter().enumerate() {
-            if let Arg::Cursor { .. } = arg {
-                let (cur, buf) = (format!("shipm_cur_{k}{buf_suffix}"), format!("shipm_buf_{k}{buf_suffix}"));
-                // Its offset in the buffer, or -1 when it left it.
-                let _ = writeln!(
-                    s,
-                    "  shipm_at_{k}{buf_suffix} = __CPROVER_same_object({cur}, {buf}) && __CPROVER_POINTER_OFFSET({cur}) >= 0 \
-                     && __CPROVER_POINTER_OFFSET({cur}) <= (long)sizeof {buf} ? (long)__CPROVER_POINTER_OFFSET({cur}) : -1L;"
-                );
+            if let Arg::Cursor { text, .. } = arg {
+                let cur = format!("shipm_cur_{k}{buf_suffix}");
+                let within = |j: usize| {
+                    let buf = format!("shipm_buf_{j}{buf_suffix}");
+                    format!(
+                        "__CPROVER_same_object({cur}, {buf}) && __CPROVER_POINTER_OFFSET({cur}) >= 0 \
+                         && __CPROVER_POINTER_OFFSET({cur}) <= (long)sizeof {buf} ? "
+                    )
+                };
+                // Its offset in its buffer, a place in another one, or none.
+                let _ = write!(s, "  shipm_at_{k}{buf_suffix} = {}(long)__CPROVER_POINTER_OFFSET({cur}) : ", within(k));
+                for j in self.other_buffers(k) {
+                    let before = NEXT_BUFFER * (j as i64 + 1);
+                    let _ = write!(s, "\n    {}{before}L + (long)__CPROVER_POINTER_OFFSET({cur}) : ", within(j));
+                }
+                let _ = writeln!(s, "{cur} == 0 ? {NULL}L : {ELSEWHERE}L;");
+                if *text {
+                    let _ = writeln!(
+                        s,
+                        "  shipm_read_place(shipm_at_{k}{buf_suffix} == {ELSEWHERE}L ? (const char *){cur} : 0);\n  \
+                         shipm_text_{k}{buf_suffix} = shipm_place;\n  shipm_size_{k}{buf_suffix} = shipm_place_size;"
+                    );
+                }
             }
         }
     }
@@ -560,12 +656,29 @@ impl Plan {
             if let Arg::Buffer { label, .. } | Arg::Cursor { label, .. } = arg {
                 let _ = writeln!(s, "  shipm_report_value(\"param.{label}\", shipm_buf_{k}, sizeof shipm_buf_{k});");
             }
-            if let Arg::Cursor { label, .. } = arg {
+            if let Arg::Cursor { label, text, .. } = arg {
                 let _ = writeln!(
                     s,
                     "  long shipm_at_{k} = shipm_offset(shipm_cur_{k}, shipm_buf_{k}, sizeof shipm_buf_{k});"
                 );
+                for j in self.other_buffers(k) {
+                    let _ = writeln!(
+                        s,
+                        "  if (shipm_at_{k} == {ELSEWHERE}L && shipm_offset(shipm_cur_{k}, shipm_buf_{j}, sizeof \
+                         shipm_buf_{j}) >= 0)\n    \
+                         shipm_at_{k} = {}L + shipm_offset(shipm_cur_{k}, shipm_buf_{j}, sizeof shipm_buf_{j});",
+                        NEXT_BUFFER * (j as i64 + 1)
+                    );
+                }
+                let _ = writeln!(s, "  if (shipm_cur_{k} == 0)\n    shipm_at_{k} = {NULL}L;");
                 let _ = writeln!(s, "  shipm_report_value(\"cursor.{label}\", &shipm_at_{k}, sizeof shipm_at_{k});");
+                if *text {
+                    let _ = writeln!(
+                        s,
+                        "  if (shipm_at_{k} == {ELSEWHERE}L)\n    \
+                         shipm_report_text(\"text.{label}\", (const char *)shipm_cur_{k});"
+                    );
+                }
             }
         }
         for Global { name, .. } in &self.tracked {
@@ -580,6 +693,30 @@ impl Plan {
     }
 }
 
+/// What the model reads the text behind a cursor with, when that ends outside
+/// every buffer: its characters as one number, as a stand-in reads a text
+/// argument, and how many, or -1 when no zero byte ended them.
+fn model_place_reader() -> String {
+    let mut s = String::from(
+        "unsigned __int128 shipm_place;\nint shipm_place_size;\n\
+         #pragma CPROVER check push\n#pragma CPROVER check disable \"pointer-primitive\"\n\
+         void shipm_read_place(const char *p)\n{\n  _Bool on = p != 0;\n  unsigned char c;\n  \
+         shipm_place = 0;\n  shipm_place_size = -1;\n",
+    );
+    for k in 0..TEXT_CHARS {
+        let _ = writeln!(
+            s,
+            "  on = on && __CPROVER_r_ok(p + {k}, 1);\n  c = on ? p[{k}] : 0;\n  \
+             shipm_place |= (unsigned __int128)c << {};\n  if (on && c == 0)\n    shipm_place_size = {};\n  \
+             on = on && c != 0;",
+            8 * k,
+            k + 1
+        );
+    }
+    s.push_str("}\n#pragma CPROVER check pop\n");
+    s
+}
+
 /// `size_t`, spelled without the header that defines it.
 const SIZE: &str = "__typeof__(sizeof 0)";
 
@@ -590,6 +727,7 @@ void shipm_report_assume(const char *what, int holds);
 void shipm_report_bound(const char *id);
 void shipm_report_value(const char *what, const void *from, unsigned long size);
 void shipm_report_float(const char *what, const void *from, unsigned long size);
+void shipm_report_text(const char *what, const char *text);
 void shipm_report_call(const char *name);
 void shipm_report_arg(const void *from, unsigned long size);
 void shipm_report_float_arg(const void *from, unsigned long size);

@@ -1,0 +1,5 @@
+tries = "renames a length to another name for one"
+function = "f"
+outcome = ["same"]
+cflags = "-std=gnu11"
+guard = true

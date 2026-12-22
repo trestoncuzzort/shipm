@@ -1,0 +1,5 @@
+tries = "hands back where a number ends, as strtol does, from a loop written another way"
+function = "f"
+outcome = ["same"]
+cflags = "-std=gnu11"
+guard = true

@@ -59,6 +59,11 @@ pub const SENTENCES: &[&str] = &[
     "the search for another difference ran out of time",
     "the search for another difference settled nothing: {reason}",
     "both versions fail on the inputs left too",
+    // What the comparison leaves out.
+    "both versions can point {} at something outside every buffer, which is not compared",
+    "{} may be changed by the {version} version, and what is in it afterwards is not compared",
+    "{} can hold another value than its first one in the {version} version, and only that one is tried",
+    "outside function {} is declared without its parameters, so what it is given is not compared",
     "{} is used under another name or in a table of functions",
     "the file defines {}, which errno is read through",
     "a cleanup attribute, which the model checker ignores, runs code at the end of a scope",

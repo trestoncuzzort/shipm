@@ -1,0 +1,5 @@
+tries = "hands back a pointer to a local array, which nothing can read afterwards"
+function = "f"
+outcome = ["unknown"]
+reason_has = "outside every buffer"
+cflags = "-std=gnu11"

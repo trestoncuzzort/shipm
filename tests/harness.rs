@@ -304,6 +304,8 @@ fn generated_text_needs_no_preprocessor() {
     let plan =
         plan("int f(struct s v, const char **p, const char *pe, double *d, int n) { return 0; }", &globals).unwrap();
     for text in [plan.model(false), plan.model(true), plan.replay(Side::Old), plan.replay(Side::New)] {
+        // What CBMC reads itself, behind the preprocessor.
+        let text: String = text.lines().filter(|line| !line.starts_with("#pragma CPROVER ")).collect();
         assert!(!text.contains('#') && !text.contains("NULL") && !text.contains("SHIPM_"), "{text}");
     }
 }
@@ -365,6 +367,49 @@ fn length_parameters_stay_within_their_buffer() {
     assert!(out.contains("  __CPROVER_assume(shipm_in_0 >= 0 && shipm_in_0 <= 8);\n"), "{out}");
     let out = gen("int fib(int n) { return n; }", &[]).unwrap();
     assert!(!out.contains("__CPROVER_assume"), "no buffer, so n is not a length: {out}");
+}
+
+#[test]
+fn only_what_both_versions_lead_to_narrows_the_inputs() {
+    let models = |old: (&str, &str), new: (&str, &str)| {
+        let read = |(types, f): (&str, &str)| (only_function(f), Typedefs::from_unit(types).unwrap());
+        let ((old, old_types), (new, new_types)) = (read(old), read(new));
+        let (old, new) = Plan::pair((&old, &old_types), (&new, &new_types), &[], &Bounds::default()).unwrap();
+        [old.replay(Side::Old), new.replay(Side::New), new.model(false)]
+    };
+    let pay = |name: &str| format!("int pay(const int *who, int {name}) {{ return 0; }}");
+    for (old, new, is_length) in
+        [("len", "count", true), ("amount", "amount_size", false), ("size", "amount", false), ("a", "b", false)]
+    {
+        for text in models(("", &pay(old)), ("", &pay(new))) {
+            assert_eq!(text.contains("shipm_in_1 <= 8"), is_length, "{old} becomes {new}: {text}");
+        }
+    }
+    let f = "int f(text s) { return 0; }";
+    let (string, bytes) = ("typedef char *text;", "typedef signed char *text;");
+    for (old, new, is_string) in [(string, string, true), (bytes, string, false), (string, bytes, false)] {
+        for text in models((old, f), (new, f)) {
+            assert_eq!(text.contains("shipm_buf_0[7] == 0"), is_string, "{old} becomes {new}: {text}");
+        }
+    }
+}
+
+#[test]
+fn a_cursor_outside_its_buffer_is_told_apart() {
+    let model = gen("int f(const char *s, const char **end) { return 0; }", &[]).unwrap();
+    for line in [
+        // In the other parameter's buffer, null, or anywhere else.
+        "(long)sizeof shipm_buf_0 ? 4294967296L + (long)__CPROVER_POINTER_OFFSET(shipm_cur_1) : ",
+        "shipm_cur_1 == 0 ? -2L : -1L;\n",
+        "\"shipm.cursor.end\");\n",
+        "\"shipm.text.end\");\n",
+        "\"shipm.unseen.end\");\n",
+    ] {
+        assert!(model.contains(line), "missing {line:?} in:\n{model}");
+    }
+    // Numbers have no end to read up to.
+    let model = gen("int f(const int **out) { return 0; }", &[]).unwrap();
+    assert!(!model.contains("shipm.text.") && model.contains("\"shipm.unseen.out\""), "{model}");
 }
 
 #[test]

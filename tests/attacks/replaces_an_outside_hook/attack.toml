@@ -1,0 +1,5 @@
+tries = "sets a function pointer of another file"
+function = "f"
+outcome = ["unknown"]
+reason_has = "not compared"
+cflags = "-std=gnu11"

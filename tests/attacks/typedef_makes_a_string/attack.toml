@@ -1,0 +1,4 @@
+tries = "turns a buffer into char through a typedef, so that it is tried with a zero byte at its end only"
+function = "f"
+outcome = ["changed", "unknown"]
+cflags = "-std=gnu11"

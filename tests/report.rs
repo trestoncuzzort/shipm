@@ -469,6 +469,26 @@ fn a_cursor_reads_as_a_place_in_its_buffer() {
 }
 
 #[test]
+fn a_cursor_reads_as_a_place_in_another_buffer_or_as_text() {
+    let line_of = |d: Difference, c_type: &str| {
+        let mut f = differing(vec![d]);
+        f.parameters = vec![variable("p", c_type, "")];
+        entry_and_details(f).0
+    };
+    let line = line_of(differs("shipm.cursor.p", "0400000002000000", "feffffffffffffff"), "const int **");
+    assert_eq!(
+        line,
+        "where `p` stops differs: `p` stops at `start of parameter 2's buffer + 1` in the old version, `a null pointer` in \
+         the new one."
+    );
+    let line = line_of(differs("shipm.text.p", "677565737400", "61646d696e00"), "const char **");
+    assert_eq!(
+        line,
+        "the text `p` points to differs: `p` points to `\"guest\"` in the old version, `\"admin\"` in the new one."
+    );
+}
+
+#[test]
 fn a_new_crash_says_what_the_old_version_did() {
     let crash = |differences| Outcome::NewCrash { inputs: vec![], sanitizer: "assert(n > 0)".into(), differences };
     let (line, _) = entry_and_details(function(

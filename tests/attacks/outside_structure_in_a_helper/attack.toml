@@ -1,0 +1,5 @@
+tries = "hands a member of a structure of another file to a helper that writes to it"
+function = "f"
+outcome = ["unknown"]
+reason_has = "not compared"
+cflags = "-std=gnu11"

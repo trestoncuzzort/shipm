@@ -1,0 +1,5 @@
+tries = "hands back a null pointer in both versions"
+function = "f"
+outcome = ["same"]
+cflags = "-std=gnu11"
+guard = true

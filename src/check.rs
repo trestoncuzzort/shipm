@@ -21,7 +21,7 @@ use sha2::{Digest, Sha256};
 
 use crate::asbuilt::{self, BuildMacros, Texts};
 use crate::attributes::Rewritten;
-use crate::audit::{self, Function, Known, Names, Order};
+use crate::audit::{self, Function, Known, Names, Order, Variables};
 use crate::behind::{self, Behind};
 use crate::build::{self, BuildInfo, Cflags, CompileDb, Preprocessed, Preprocessor, Values};
 use crate::cbmc::{self, CbmcResult, Status};
@@ -788,9 +788,19 @@ impl Run<'_> {
         reached.extend(new_unit.reachable(name).globals);
         let mut globals = Vec::new();
         for g in &reached {
-            let (Some(_), Some(decl)) = (old_vars.get(g), new_vars.get(g)) else { continue };
+            let (Some(old_decl), Some(decl)) = (old_vars.get(g), new_vars.get(g)) else { continue };
             let (defined_in_old, defined_in_new) = (old_defined.contains(g), new_defined.contains(g));
-            if !defined_in_old && !defined_in_new && global_kind(decl, types) != GlobalKind::Tracked {
+            // What is left out here, `audit::unseen` looks for before a `same`.
+            let kinds = [global_kind(old_decl, &old.types), global_kind(decl, types)];
+            if !defined_in_old && !defined_in_new && kinds != [GlobalKind::Tracked, GlobalKind::Tracked] {
+                continue;
+            }
+            // `const` in one version only: neither a constant of both nor one
+            // that can start from any value.
+            if matches!(
+                kinds,
+                [GlobalKind::Constant, GlobalKind::Tracked] | [GlobalKind::Tracked, GlobalKind::Constant]
+            ) {
                 continue;
             }
             globals.push(Global { name: g.clone(), decl: decl.clone(), defined_in_old, defined_in_new });
@@ -830,9 +840,7 @@ impl Run<'_> {
             || !(old_endings.is_empty() && new_endings.is_empty());
         // The model and the new version's program are written from the new
         // unit, and the old version's program from the old unit alone.
-        let plans = Plan::new(f, &globals, bounds, types)
-            .and_then(|new| Ok((new, Plan::new(&harness::with_names_of(old_f, f), &globals, bounds, &old.types)?)));
-        let (new_plan, old_plan) = match plans {
+        let (old_plan, new_plan) = match Plan::pair((old_f, &old.types), (f, types), &globals, bounds) {
             Ok(plans) => plans,
             Err(u) => return Ok(Compared::unknown(format!("unsupported type: {}", u.0))),
         };
@@ -949,6 +957,9 @@ impl Run<'_> {
             return Ok(Compared::unknown(format!(
                 "outside function {name} is declared differently in each version, so its calls cannot be compared"
             )));
+        }
+        if let Some(why) = audit::undeclared_arguments(&program, &outside, [&old.prototypes, &new.prototypes]) {
+            return Ok(Compared::unknown(why));
         }
         known.stand_ins = outside.iter().cloned().collect();
         let declared = [&old.no_return, &new.no_return];
@@ -1082,6 +1093,15 @@ impl Run<'_> {
         }
         if let Outcome::Unknown { reason } = &mut outcome {
             *reason = self.scrub(reason, dir);
+        }
+        // Both say that nothing else differs: not where it was not looked at.
+        if found_nothing(&outcome) {
+            let compared: BTreeSet<String> = tracked.iter().map(|g| g.to_string()).collect();
+            let old = Variables::read(old_unit, &old.types, name);
+            let new = Variables::read(new_unit, types, name);
+            if let Some(why) = audit::unseen(&program, &known, &compared, &old, &new) {
+                leave_open(&mut outcome, why);
+            }
         }
         if let Outcome::Same { .. } = outcome {
             let old = Version { unit: old_unit, endings: &old_endings, no_return: &old.no_return };

@@ -1,0 +1,5 @@
+tries = "reads from a new table that nothing writes to, not marked const"
+function = "f"
+outcome = ["same"]
+cflags = "-std=gnu11"
+guard = true

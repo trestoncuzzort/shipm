@@ -1,0 +1,5 @@
+tries = "writes to a structure of another file through a pointer to it"
+function = "f"
+outcome = ["unknown"]
+reason_has = "not compared"
+cflags = "-std=gnu11"

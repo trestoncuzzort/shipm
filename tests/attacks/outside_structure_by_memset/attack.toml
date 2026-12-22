@@ -1,0 +1,5 @@
+tries = "fills a structure of another file with memset"
+function = "f"
+outcome = ["unknown"]
+reason_has = "not compared"
+cflags = "-std=gnu11"

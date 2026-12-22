@@ -707,6 +707,17 @@ mod linux {
 }
 
 #[test]
+fn a_result_that_cannot_be_compared_is_named() {
+    let unseen = result(vec![check(1, "shipm.unseen.out", Status::Failure)]);
+    let (outcome, _) = decide_with(&unseen, |_, _| Ok(returned("00")));
+    let reason = "both versions can point out at something outside every buffer, which is not compared";
+    assert_eq!(outcome, Outcome::Unknown { reason: reason.into() });
+    // A difference on that input, or on another one, is still a finding.
+    let (outcome, _) = decide_with(&unseen, |_, side| Ok(returned(if side == Side::Old { "00" } else { "01" })));
+    assert!(matches!(outcome, Outcome::Changed { .. }), "{outcome:?}");
+}
+
+#[test]
 fn outcome_serialises_tagged() {
     let json = serde_json::to_string(&Outcome::Same { bounded: true, reason: None }).unwrap();
     assert_eq!(json, r#"{"outcome":"same","bounded":true,"reason":null}"#);

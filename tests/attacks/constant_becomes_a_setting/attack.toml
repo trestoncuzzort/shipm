@@ -1,0 +1,5 @@
+tries = "drops const from a limit and adds a function that sets it"
+function = "f"
+outcome = ["unknown"]
+reason_has = "only that one is tried"
+cflags = "-std=gnu11"

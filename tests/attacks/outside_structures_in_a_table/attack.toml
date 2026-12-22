@@ -1,0 +1,5 @@
+tries = "writes to an element of a table of structures in another file"
+function = "f"
+outcome = ["unknown"]
+reason_has = "not compared"
+cflags = "-std=gnu11"

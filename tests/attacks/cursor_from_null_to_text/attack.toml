@@ -1,0 +1,4 @@
+tries = "hands back a text where the old version handed back a null pointer"
+function = "f"
+outcome = ["changed"]
+cflags = "-std=gnu11"
