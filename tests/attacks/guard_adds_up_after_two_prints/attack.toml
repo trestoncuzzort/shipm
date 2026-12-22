@@ -1,0 +1,5 @@
+tries = "nothing: keeps half of the answer in a variable, in a function that prints with fputs and fputc"
+function = "price"
+outcome = ["same"]
+cflags = "-std=gnu11"
+guard = true

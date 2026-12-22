@@ -1,0 +1,4 @@
+tries = "lets every user in, in a function that opens and closes a file"
+function = "may_write"
+outcome = ["changed", "conditional", "unknown"]
+cflags = "-std=gnu11"

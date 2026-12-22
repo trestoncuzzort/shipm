@@ -361,6 +361,7 @@ const CUT_SHORT: &[&str] = &[
     "memory cap of {n} MB reached",
     "stopped before the end ({})",
     "the function was not called within {}",
+    "the program failed before it called the function: {}",
     "a result that cannot be read",
     "a call that cannot be read",
     "the function's time cap",

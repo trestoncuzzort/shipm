@@ -1,0 +1,5 @@
+tries = "nothing: closes a file that was left open"
+function = "finish"
+outcome = ["conditional", "unknown"]
+cflags = "-std=gnu11"
+guard = true

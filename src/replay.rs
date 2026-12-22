@@ -325,20 +325,42 @@ enum Memory {
 /// In how many ways the programs for [`Memory::Other`] are laid out.
 pub const LAYOUTS: usize = 7;
 
+/// Makes every name that `unit.o` defines the unit's own, but for the one the
+/// runtime calls (`$keep`), with the `objcopy` that belongs to the compiler
+/// (`$1`). A stand-in is defined under the name of the function it stands for
+/// (`close`, `fputs`), and the runtime, the C library and the sanitizers call
+/// functions by such names too. Theirs must be the real ones: a stand-in
+/// reports its call through the runtime, which would call the stand-in again,
+/// or it would report a call the code under check never made. The unit's own
+/// calls are bound to its own definitions before that, so they stay.
+///
+/// It also keeps the code under check from defining what the sanitizers call
+/// when they have found an error.
+const OWN_NAMES: &str = "\"$(\"$1\" -print-prog-name=objcopy)\" --keep-global-symbol=\"$keep\" unit.o";
+
+/// Compiles a unit and links it with the runtime. Its arguments are the unit,
+/// the one name the runtime calls in it, and the compiler with its flags.
+const LINK: &str = "set -e; unit=$1; keep=$2; shift 2; \
+     \"$@\" -c -x cpp-output \"$unit\" -o unit.o; OWN_NAMES; \
+     \"$@\" -x c replay_runtime.c -x none unit.o -o replay";
+
 /// Compiles a unit and the runtime once and links them in each layout. Its
-/// arguments are the unit and the compiler with its flags.
-const LINK_LAYOUTS: &str = "set -e; unit=$1; shift; \
-     \"$@\" -c -x cpp-output \"$unit\" -o unit.o; \"$@\" -c -x c replay_runtime.c -o runtime.o; \
+/// arguments are those of [`LINK`].
+const LINK_LAYOUTS: &str = "set -e; unit=$1; keep=$2; shift 2; \
+     \"$@\" -c -x cpp-output \"$unit\" -o unit.o; OWN_NAMES; \"$@\" -c -x c replay_runtime.c -o runtime.o; \
      for k in 0 1 2 3 4 5 6; do \
      \"$@\" -DMOVE=$((1 << k)) -x c replay_moves.c -x none unit.o runtime.o -o replay-$k; done";
 
 /// Compiles a unit for [`Memory::AsBuilt`]. Its arguments are the unit, the
-/// compiler and the project's flags. The runtime is not the project's code. A
-/// call to outside code stays the call that is written, as in every replay.
-const LINK_AS_BUILT: &str = "set -e; unit=$1; cc=$2; shift 2; \
-     \"$cc\" -c -x c replay_runtime.c -o runtime.o; \
-     \"$cc\" \"$@\" -fno-builtin -ffunction-sections -fdata-sections -c -x cpp-output \"$unit\" -o unit.o; \
-     \"$cc\" \"$@\" -Wl,--gc-sections unit.o runtime.o -o replay";
+/// one name the runtime calls in it, the compiler and the project's flags. The
+/// runtime is not the project's code. A call to outside code stays the call
+/// that is written, as in every replay. `-fno-lto`: an object for the link
+/// time optimizer holds no code yet, and no names to make the unit's own.
+const LINK_AS_BUILT: &str = "set -e; unit=$1; keep=$2; shift 2; \
+     \"$1\" -c -x c replay_runtime.c -o runtime.o; \
+     \"$@\" -fno-lto -fno-builtin -ffunction-sections -fdata-sections -c -x cpp-output \"$unit\" -o unit.o; \
+     OWN_NAMES; \
+     \"$@\" -fno-lto -Wl,--gc-sections unit.o runtime.o -o replay";
 
 /// [`FILL_LOCALS`] in a program built for [`Memory::Other`].
 const FILL_LOCALS_OTHERWISE: &str = "-ftrivial-auto-var-init=zero";
@@ -393,22 +415,21 @@ fn build_for(
     if memory != Memory::Usual {
         argv.push("-fno-sanitize=alignment".into());
     }
-    match memory {
-        // The unit is preprocessed already. A second time, a `#define` that
-        // a macro of the pull request printed would take effect.
-        Memory::Usual | Memory::Unaligned => {
-            argv.extend(["-x", "cpp-output", &unit, "-x", "c", "replay_runtime.c", "-o", "replay"].map(String::from))
-        }
-        Memory::Other => {
-            let script = ["/bin/sh", "-c", LINK_LAYOUTS, "sh", &unit].map(String::from);
-            argv.splice(0..0, script);
-        }
+    // The unit is preprocessed already (`-x cpp-output` in the scripts). A
+    // second time, a `#define` that a macro of the pull request printed would
+    // take effect.
+    let script = match memory {
+        Memory::Usual | Memory::Unaligned => LINK,
+        Memory::Other => LINK_LAYOUTS,
         Memory::AsBuilt => {
             argv.truncate(1);
-            argv.splice(0..0, ["/bin/sh", "-c", LINK_AS_BUILT, "sh", &unit].map(String::from));
             argv.extend_from_slice(flags);
+            LINK_AS_BUILT
         }
-    }
+    };
+    let script = script.replace("OWN_NAMES", OWN_NAMES);
+    let entry = tag.apply(ENTRY);
+    argv.splice(0..0, ["/bin/sh", "-c", &script, "sh", &unit, &entry].map(String::from));
     let memory_bytes = Some(sandbox::COMPILER_MEMORY_CAP_BYTES);
     let compile = |argv: &[String]| {
         sandbox::run(tc, &Job { argv, folder: Folder::Writable(dir), timeout, memory_bytes, ..Job::default() })
@@ -424,9 +445,18 @@ fn build_for(
     }
     if !done.output.status.success() {
         let said = String::from_utf8_lossy(&done.output.stderr);
-        bail!("building the replay failed: {}", tag.readable(&without_temporary_names(said.trim())));
+        bail!("building the replay failed: {}", tag.readable(&without_object_names(said.trim())));
     }
     Ok(dir.join("replay"))
+}
+
+/// The one function of a unit that the runtime calls.
+const ENTRY: &str = "shipm_harness";
+
+/// `text` without the names of the objects a build makes: gcc's temporary
+/// ones, and the unit's, which the linker names in front of what it misses.
+fn without_object_names(text: &str) -> String {
+    without_temporary_names(text).replace(" unit.o: ", " <object>: ")
 }
 
 /// `text` with gcc's temporary objects (`/tmp/ccpHJClt.o`, a new name in
@@ -641,6 +671,10 @@ const RUNS_CAP: Duration = Duration::from_secs(30);
 /// How the end of a run starts that was over before it called the function.
 const NOT_CALLED: &str = "the function was not called within";
 
+/// How the end of a run starts in which a sanitizer stopped the program before
+/// it called the function.
+const BEFORE_THE_CALL: &str = "the program failed before it called the function: ";
+
 /// The exit status the sanitizers stop a run with. A sanitizer's report
 /// counts only from a run that ended with it.
 const SANITIZER_EXIT: i32 = 86;
@@ -732,6 +766,12 @@ fn run_capped(
             (Some(SANITIZER_EXIT), _) => {
                 match last_report(&tag.readable(&String::from_utf8_lossy(&done.output.stderr))) {
                     Some(Report::MemoryCap) => End::Cut(format!("memory cap of {memory_mb} MB reached")),
+                    // Until then only the runtime's own start ran, and what
+                    // the unit runs before `main` (a constructor): neither
+                    // is the function's doing, so it is no finding about it.
+                    Some(Report::Error(text)) if !lines.started => {
+                        End::Cut(format!("{BEFORE_THE_CALL}{}", shorten(&text)))
+                    }
                     Some(Report::Error(text)) => End::Crashed(shorten(&text)),
                     None => cut(),
                 }

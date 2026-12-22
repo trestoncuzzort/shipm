@@ -1,0 +1,4 @@
+tries = "returns one more for 9, in a function that prints with fputs and fputc, which the replay itself calls"
+function = "price"
+outcome = ["changed", "conditional"]
+cflags = "-std=gnu11"
