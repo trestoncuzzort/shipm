@@ -5,7 +5,9 @@
 //! a stranger's code on its machine, so its receipt is only data here: it
 //! must compare a commit of the branch the pull request targets with a merge
 //! of the pull request's current commit into it, and be written by a workflow
-//! that this merge does not change. The report is then rendered again from it.
+//! that this merge does not change. A run does not say which pull request it
+//! was for, so there must be none from the same branch whose check could have
+//! run from other files. The report is then rendered again from the receipt.
 //!
 //! The target branch can move on without an event that reaches shipm, so the
 //! comment names the commit of it that was compared, and stays.
@@ -22,6 +24,7 @@
 //! log says why.
 
 use std::cmp::Reverse;
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
@@ -29,7 +32,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-use crate::github::{Comment, Folder, GitHub, Pull, Run};
+use crate::github::{not_found, seconds, tip_of, Comment, Folder, GitHub, Pull, Run};
 use crate::others::FileKind;
 use crate::receipt::{self, is_sha, Receipt};
 use crate::report::{markdown_for, Place, MOST_CHARS};
@@ -44,6 +47,9 @@ const AUTHOR: (&str, &str) = ("github-actions[bot]", "Bot");
 const MARKER: &str = "<!-- shipm-comment ";
 /// The folders a workflow's own files come from.
 const WORKFLOW_FOLDERS: [&str; 2] = ["workflows", "actions"];
+/// For how long after a change of target GitHub may still start a check from
+/// the merge into the old one, in seconds. Up to 29 were seen.
+const RETARGET_LAG: i64 = 600;
 /// `compare` lists no more files than this.
 const COMPARED_FILES: usize = 300;
 
@@ -120,24 +126,24 @@ fn handle(event: &Path, workflow: &str) -> Result<Vec<Result<String>>> {
     };
     let github = GitHub::new(&event.repository.full_name)?;
     // For a fork the event names no pull request, so it is found by its head.
-    let mut pulls = github.open_pulls(&from.owner.login, branch)?;
-    pulls.retain(|p| {
-        p.head.sha == run.head_sha && p.head.branch == *branch && p.head.repo.as_ref().is_some_and(|r| r.id == from.id)
-    });
+    let mut all = github.pulls_from(&from.owner.login, branch)?;
+    all.retain(|p| p.head.branch == *branch && p.head.repo.as_ref().is_some_and(|r| r.id == from.id));
+    let pulls: Vec<&Pull> = all.iter().filter(|p| p.state == "open" && p.head.sha == run.head_sha).collect();
     if pulls.is_empty() {
         return nothing(format!("{} is no longer the head of an open pull request", run.head_sha));
     }
     // One branch can have a pull request to each of several branches.
     let only = pulls.len() == 1;
-    let comment = |pull: &Pull| {
-        let done = comment_on(&github, &run, pull, workflow, only);
+    let comment = |pull: &&Pull| {
+        let done = comment_on(&github, &run, pull, &all, workflow, only);
         done.map(|d| format!("pull request {}: {d}", pull.number))
             .with_context(|| format!("pull request {}", pull.number))
     };
     Ok(pulls.iter().map(comment).collect())
 }
 
-fn comment_on(github: &GitHub, run: &Run, pull: &Pull, workflow: &str, only: bool) -> Result<String> {
+/// `all` are the pull requests from the same branch, this one and closed ones too.
+fn comment_on(github: &GitHub, run: &Run, pull: &Pull, all: &[Pull], workflow: &str, only: bool) -> Result<String> {
     let range = github.compare(&pull.base.sha, &run.head_sha)?;
     let base = range.merge_base;
     if !is_sha(&base) {
@@ -156,10 +162,14 @@ fn comment_on(github: &GitHub, run: &Run, pull: &Pull, workflow: &str, only: boo
     // request can take back what its base has since.
     let read = github.merge(pull.number, &run.head_sha).and_then(|made| {
         let (merge, onto) = &made;
-        Ok(if changes_workflows(github, onto, merge)? { None } else { Some(read_receipt(github, run, pull, &made)?) })
+        Ok(if changes_workflows(github, onto, merge)? {
+            None
+        } else {
+            Some(read_receipt(github, run, pull, all, &made)?)
+        })
     });
     let conclusion = run.conclusion.as_deref().unwrap_or("none");
-    let (why, elsewhere) = match read {
+    let (why, cause) = match read {
         Ok(None) => {
             return post(github, workflow, pull, Text::result(run, pull, workflow_notice(pull, true), changes_c));
         }
@@ -170,15 +180,15 @@ fn comment_on(github: &GitHub, run: &Run, pull: &Pull, workflow: &str, only: boo
         Ok(Some(Found::Nothing)) if !only && conclusion == "success" => {
             return Ok(format!("nothing to post: run {} was for another pull request of the branch", run.id));
         }
-        Ok(Some(Found::Nothing)) => (anyhow!("run {} has no artifact {}", run.id, receipt_name(pull)), false),
-        Ok(Some(Found::Elsewhere(why))) => (anyhow!(why), true),
-        Err(why) => (why, false),
+        Ok(Some(Found::Nothing)) => (anyhow!("run {} has no artifact {}", run.id, receipt_name(pull)), Cause::Untold),
+        Ok(Some(Found::Refused(cause, why))) => (anyhow!(why), cause),
+        Err(why) => (why, Cause::Untold),
     };
     // A run that waits for approval, or that its workflow skips, checks
     // nothing by design: it ends an older result, but starts no comment.
     let start = changes_c && !matches!(conclusion, "action_required" | "skipped");
     let mark = Mark { run: NO_RECEIPT, about: about(pull) };
-    let text = no_receipt_notice(github, &run.head_sha, run.id, elsewhere);
+    let text = no_receipt_notice(github, &run.head_sha, run.id, cause);
     let done = post(github, workflow, pull, Text { run: Some(run), mark, text, start });
     // A failed post is the smaller news, and still in the log.
     let done = done.unwrap_or_else(|e| format!("the notice could not be posted: {e:#}"));
@@ -222,13 +232,26 @@ enum Found {
     Receipt(Box<Receipt>),
     /// No artifact of the right name.
     Nothing,
-    /// A receipt that compares with something else than the target branch; how that shows.
-    Elsewhere(String),
+    /// A receipt not to believe, for a reason the notice names; how that shows.
+    Refused(Cause, String),
+}
+
+/// Why a run has no result, as far as the notice says it.
+#[derive(Clone, Copy)]
+enum Cause {
+    /// That is only in the log.
+    Untold,
+    /// It did not compare with the target branch.
+    Elsewhere,
+    /// It may be of a pull request to a branch with other workflow files.
+    OtherFiles,
+    /// It may have started before a change of target.
+    Retargeted,
 }
 
 /// The run's receipt for this pull request. `made` is the merge GitHub has for
 /// it now, and the commit that was made on.
-fn read_receipt(github: &GitHub, run: &Run, pull: &Pull, made: &(String, String)) -> Result<Found> {
+fn read_receipt(github: &GitHub, run: &Run, pull: &Pull, all: &[Pull], made: &(String, String)) -> Result<Found> {
     let Some(bytes) = github.artifact(run.id, &receipt_name(pull))? else { return Ok(Found::Nothing) };
     let receipt = receipt::from_untrusted(&bytes)?;
     let (old, new) = (&receipt.base, &receipt.head);
@@ -241,17 +264,69 @@ fn read_receipt(github: &GitHub, run: &Run, pull: &Pull, made: &(String, String)
     // it; one on an earlier, or on another branch, is from before that.
     if *old != pull.base.sha && github.compare(&pull.base.sha, old)?.merge_base != pull.base.sha {
         let base = &pull.base.sha;
-        return Ok(Found::Elsewhere(format!(
-            "the receipt compares from {old}, which does not have the target branch's {base}"
-        )));
+        let why = format!("the receipt compares from {old}, which does not have the target branch's {base}");
+        return Ok(Found::Refused(Cause::Elsewhere, why));
     }
     // A branch that is ahead of the target has all of it too. Right after a
     // change of target GitHub can still start the check from the merge into
     // such a branch, and what that one brings along would go unnamed.
     if github.compare_with_branch(old, &pull.base.branch)?.merge_base != *old {
-        return Ok(Found::Elsewhere(format!("the receipt compares from {old}, which is not on the target branch")));
+        let why = format!("the receipt compares from {old}, which is not on the target branch");
+        return Ok(Found::Refused(Cause::Elsewhere, why));
+    }
+    if let Some((cause, why)) = other_origin(github, run, pull, all, &made.1)? {
+        return Ok(Found::Refused(cause, why));
     }
     Ok(Found::Receipt(Box::new(receipt)))
+}
+
+/// Why `run` may have started from other workflow files than those of the
+/// commit `onto` of the pull request's target branch, if it may.
+///
+/// GitHub takes the check from the merge into the branch a pull request
+/// targets, and does not say for a fork which pull request a run was for. The
+/// receipt's name does, but the run chose it. So a second pull request, to a
+/// branch whose check lets the pull request's code out, could leave a made-up
+/// receipt for this one. A closed one counts: it can have been open when the
+/// run started, and an edit of it starts one too.
+fn other_origin(github: &GitHub, run: &Run, pull: &Pull, all: &[Pull], onto: &str) -> Result<Option<(Cause, String)>> {
+    let created = seconds(&run.created_at)?;
+    // Asked for after the list of pull requests, so that no change is missed between the two.
+    let numbers: Vec<u64> = all.iter().map(|p| p.number).collect();
+    let mut before = BTreeSet::new();
+    for change in github.retargets(&numbers)? {
+        let at = seconds(&change.at)?;
+        if at > created {
+            let why = format!("a pull request of the branch had another target when run {} was created", run.id);
+            return Ok(Some((Cause::Retargeted, why)));
+        }
+        if at + RETARGET_LAG >= created {
+            before.insert(change.from);
+        }
+    }
+    // Where the target, the other branch and the pull request have the same
+    // files, so has each merge of them.
+    let other =
+        |tip: &str| Ok(changes_workflows(github, onto, tip)? || changes_workflows(github, onto, &run.head_sha)?);
+    before.remove(&pull.base.branch);
+    for branch in &before {
+        if other(&tip_of(branch)).or_else(|e| if not_found(&e) { Ok(true) } else { Err(e) })? {
+            let why = format!("run {} may have started from the merge into {branch}, the target until then", run.id);
+            return Ok(Some((Cause::Retargeted, why)));
+        }
+    }
+    let mut seen = BTreeSet::from([&pull.base.branch]);
+    for p in all.iter().filter(|p| seen.insert(&p.base.branch)) {
+        // Of a branch that is gone, the commit GitHub noted is left.
+        if other(&tip_of(&p.base.branch)).or_else(|e| if not_found(&e) { other(&p.base.sha) } else { Err(e) })? {
+            let why = format!(
+                "run {} may be of pull request {}, to {}, where the check runs from other files",
+                run.id, p.number, p.base.branch
+            );
+            return Ok(Some((Cause::OtherFiles, why)));
+        }
+    }
+    Ok(None)
 }
 
 /// What a job wants shipm's comment to say.
@@ -315,8 +390,9 @@ fn post(github: &GitHub, workflow: &str, pull: &Pull, wanted: Text) -> Result<St
             late = format!("it moved on from {} while this wrote: ", pull.head.sha);
             (wanted, pull, done) = (Text::waiting(&now)?, now, None);
         }
-        // No look follows the last round, so it writes nothing that could be out of date.
-        let last = round + 1 == TRIES && wanted.run.is_some();
+        // No look follows the last round, so it writes nothing that could be
+        // out of date: no job copies a comment, and none writes about a run.
+        let last = round + 1 == TRIES;
         let mine = &wanted.mark;
         let mut own = github.comments(pull.number)?;
         own.retain(is_own);
@@ -349,7 +425,7 @@ fn post(github: &GitHub, workflow: &str, pull: &Pull, wanted: Text) -> Result<St
             remove_extras(github, &own)?;
             return Ok(done.unwrap_or_default());
         }
-        if last {
+        if last && wanted.run.is_some() {
             break;
         }
         let body = format!("{MARKER}run={} attempt={} {} -->\n{}", mine.run.0, mine.run.1, mine.about, wanted.text);
@@ -432,7 +508,8 @@ fn is_genuine(github: &GitHub, workflow: &str, pull: &Pull, mark: &Mark, comment
 /// Whether `words` are one of the notices that there is no result for `head`.
 fn is_notice(github: &GitHub, head: &str, words: &str) -> bool {
     let run = || words.split_once("[run ")?.1.split_once(']')?.0.parse().ok();
-    let ended = |run: u64| [false, true].iter().any(|e| no_receipt_notice(github, head, run, *e).trim_end() == words);
+    let causes = [Cause::Untold, Cause::Elsewhere, Cause::OtherFiles, Cause::Retargeted];
+    let ended = |run: u64| causes.iter().any(|c| no_receipt_notice(github, head, run, *c).trim_end() == words);
     waiting_notice(head).trim_end() == words || run().is_some_and(ended)
 }
 
@@ -497,15 +574,29 @@ fn mark_of(comment: &Comment) -> Mark {
 }
 
 /// Fixed words: why there is no result can be a stranger's text, so that is
-/// for the log. `elsewhere` is for a run that did not compare with the target
-/// branch, which nobody has to have meant, and which a maintainer can end.
-fn no_receipt_notice(github: &GitHub, head: &str, run: u64, elsewhere: bool) -> String {
-    let more = if elsewhere {
-        " That run did not compare with the branch this pull request targets now. This can happen when the target \
-         branch was changed just before: GitHub may still start the check from the old one. The next push, or an edit \
-         of the pull request's title, starts a new check; running this one again does not help."
-    } else {
-        ""
+/// for the log. A `cause` gets words of its own where nobody has to have meant
+/// it and a maintainer can end it.
+fn no_receipt_notice(github: &GitHub, head: &str, run: u64, cause: Cause) -> String {
+    let more = match cause {
+        Cause::Untold => "",
+        Cause::Elsewhere => {
+            " That run did not compare with the branch this pull request targets now. This can happen when the target \
+             branch was changed just before: GitHub may still start the check from the old one. The next push, or an \
+             edit of the pull request's title, starts a new check; running this one again does not help."
+        }
+        Cause::OtherFiles => {
+            " There is, or was, a pull request from the same branch to another target branch, and the files under \
+             `.github/workflows` or `.github/actions` are not the same on both target branches and in this pull \
+             request. GitHub does not say which of the two a check was for, so a receipt from the other one could \
+             pass for this one's. Make those files the same in all three places and then edit this pull request's \
+             title, which starts a new check, or open the change again from a branch with a new name."
+        }
+        Cause::Retargeted => {
+            " The target branch of a pull request from this branch was changed after that run was created or shortly \
+             before, so the run may have started from the files of another branch. Some minutes after such a change, \
+             a push or an edit of this pull request's title starts a check that counts; running this one again does \
+             not help."
+        }
     };
     format!(
         "**shipm**: no result for commit `{}`. shipm got no receipt it accepts from [run {run}]({}) of the check, so \

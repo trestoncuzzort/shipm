@@ -59,7 +59,9 @@ case "$*" in
 */comments*)
   cat "$here/comments"
   if [ -d "$here/then" ]; then mv "$here/then"/* "$here/"; rmdir "$here/then"; fi ;;
-*"-f state=open"*) cat "$here/pulls" ;;
+*"-f state=all"*) cat "$here/pulls" ;;
+# No pull request had another target branch.
+*graphql*) echo '{"data":{"repository":{"p7":{"timelineItems":{"pageInfo":{"hasPreviousPage":false},"nodes":[]}}}}}' ;;
 */pulls/7*) cat "$here/pull" ;;
 */compare/*)
   range=${*##*/compare/} range=${range%%\?*}
@@ -93,7 +95,7 @@ fn left_by_text(receipt: &str, prepare: impl Fn(&Path)) -> (String, String) {
     let event = json!({
         "action": "completed", "repository": {"full_name": "o/r"},
         "workflow_run": {
-            "id": 500, "run_attempt": 1, "path": ".github/workflows/shipm.yml", "event": "pull_request",
+            "id": 500, "run_attempt": 1, "created_at": "2026-12-20T10:00:00Z", "path": ".github/workflows/shipm.yml", "event": "pull_request",
             "conclusion": "success", "head_sha": HEAD, "head_branch": "fix",
             "head_repository": {"id": 2, "owner": {"login": "forker"}},
         },

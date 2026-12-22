@@ -1,7 +1,7 @@
 //! What `shipm comment` asks of GitHub, each question one `gh api` call. gh
 //! holds the token; shipm never reads it. Commits are named by SHA, so an
-//! answer about one cannot change while the comment is being made. The one
-//! question about a branch is whether it has a commit.
+//! answer about one cannot change while the comment is being made. What is
+//! asked about a branch is whether it has a commit, and what its files are.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -24,11 +24,17 @@ const CALL_TIME: Duration = Duration::from_secs(60);
 const PAGE: usize = 100;
 /// GitHub takes no more comments on a pull request after 2,500.
 const COMMENT_PAGES: usize = 30;
-/// One branch can have a pull request to every other branch.
+/// One branch can have a pull request to every other branch, and closed ones.
 const PULL_PAGES: usize = 30;
 /// How often GitHub is asked for a pull request's merge, which it makes some
 /// time after a push. The wait doubles from one second each time.
 const MERGE_TRIES: u32 = 5;
+/// The changes of a pull request's target branch, by a person or by GitHub
+/// when that branch was merged and deleted. Only GraphQL names the branch.
+const RETARGETS: &str = "timelineItems(last:100,itemTypes:[BASE_REF_CHANGED_EVENT,\
+    AUTOMATIC_BASE_CHANGE_SUCCEEDED_EVENT]){pageInfo{hasPreviousPage}nodes{\
+    ...on BaseRefChangedEvent{at:createdAt from:previousRefName}\
+    ...on AutomaticBaseChangeSucceededEvent{at:createdAt from:oldBase}}}";
 
 pub struct GitHub {
     /// `owner/name`.
@@ -68,6 +74,8 @@ pub struct RepoId {
 pub struct Run {
     pub id: u64,
     pub run_attempt: u64,
+    /// Of the first attempt: a later one starts from the same commit.
+    pub created_at: String,
     /// The workflow's file. A name proves nothing: any workflow can take it.
     pub path: String,
     pub event: String,
@@ -86,6 +94,14 @@ pub struct HeadRepository {
 #[derive(Debug, Clone, Deserialize)]
 pub struct Owner {
     pub login: String,
+}
+
+/// A change of a pull request's target branch.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Retarget {
+    pub at: String,
+    /// The branch it targeted before.
+    pub from: String,
 }
 
 /// What lies between a pull request's base and its head.
@@ -123,13 +139,13 @@ impl GitHub {
         }
     }
 
-    /// The open pull requests whose head is `branch` of a repository of `owner`.
-    pub fn open_pulls(&self, owner: &str, branch: &str) -> Result<Vec<Pull>> {
+    /// The pull requests whose head is `branch` of a repository of `owner`, closed ones too.
+    pub fn pulls_from(&self, owner: &str, branch: &str) -> Result<Vec<Pull>> {
         let head = format!("head={owner}:{branch}");
         let mut all = Vec::new();
         for page in 1..=PULL_PAGES {
             let (size, page) = (format!("per_page={PAGE}"), format!("page={page}"));
-            let args = ["-f", "state=open", "-f", &head, "-f", &size, "-f", &page];
+            let args = ["-f", "state=all", "-f", &head, "-f", &size, "-f", &page];
             let mut some: Vec<Pull> = self.json(&[&["--method", "GET", &self.at("pulls")], &args[..]].concat())?;
             let last = some.len() < PAGE;
             all.append(&mut some);
@@ -137,11 +153,58 @@ impl GitHub {
                 return Ok(all);
             }
         }
-        bail!("the branch has more than {} open pull requests", PULL_PAGES * PAGE)
+        bail!("the branch has more than {} pull requests", PULL_PAGES * PAGE)
     }
 
     pub fn pull(&self, number: u64) -> Result<Pull> {
         self.json(&[&self.at(&format!("pulls/{number}"))])
+    }
+
+    /// Every change of target of the pull requests `numbers`.
+    pub fn retargets(&self, numbers: &[u64]) -> Result<Vec<Retarget>> {
+        #[derive(Deserialize)]
+        struct Answer {
+            data: Data,
+        }
+        #[derive(Deserialize)]
+        struct Data {
+            repository: BTreeMap<String, Timeline>,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Timeline {
+            timeline_items: Items,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Items {
+            page_info: PageInfo,
+            nodes: Vec<Retarget>,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct PageInfo {
+            has_previous_page: bool,
+        }
+        let (owner, name) = self.repo.split_once('/').unwrap_or_default();
+        let (owner, name) = (format!("owner={owner}"), format!("name={name}"));
+        let mut all = Vec::new();
+        for some in numbers.chunks(PAGE) {
+            let each: String = some.iter().map(|n| format!("p{n}:pullRequest(number:{n}){{{RETARGETS}}}")).collect();
+            let query =
+                format!("query=query($owner:String!,$name:String!){{repository(owner:$owner,name:$name){{{each}}}}}");
+            let answer: Answer = self.json(&["graphql", "-f", &owner, "-f", &name, "-f", &query])?;
+            let mut found = answer.data.repository;
+            for n in some {
+                let items = found.remove(&format!("p{n}")).map(|t| t.timeline_items);
+                let items = items.with_context(|| format!("GitHub said nothing about pull request {n}"))?;
+                if items.page_info.has_previous_page {
+                    bail!("the target branch of pull request {n} was changed more than {PAGE} times");
+                }
+                all.extend(items.nodes);
+            }
+        }
+        Ok(all)
     }
 
     /// The commit that merges `head`, a pull request's, into its base, and
@@ -191,8 +254,7 @@ impl GitHub {
 
     /// The commit `sha` and the newest one of the repository's own `branch`.
     pub fn compare_with_branch(&self, sha: &str, branch: &str) -> Result<Comparison> {
-        // In full, so that no tag of the same name is meant.
-        self.compare(sha, &format!("refs/heads/{}", in_path(branch)))
+        self.compare(sha, &tip_of(branch))
     }
 
     pub fn compare(&self, base: &str, head: &str) -> Result<Comparison> {
@@ -214,8 +276,8 @@ impl GitHub {
         Ok(Comparison { merge_base: answer.merge_base_commit.sha, files })
     }
 
-    /// The folder `sha` names (a tree, or a commit for its top folder); None
-    /// when it holds more than GitHub lists.
+    /// The folder `sha` names (a tree, or a commit or [`tip_of`] a branch for
+    /// its top folder); None when it holds more than GitHub lists.
     pub fn folder(&self, sha: &str) -> Result<Option<Folder>> {
         #[derive(Deserialize)]
         struct Answer {
@@ -332,6 +394,28 @@ impl GitHub {
     }
 }
 
+/// The newest commit of the repository's own `branch`, as part of an address.
+/// In full, so that no tag of the same name is meant.
+pub fn tip_of(branch: &str) -> String {
+    format!("refs/heads/{}", in_path(branch))
+}
+
+/// A time as GitHub writes it, `2026-12-01T03:06:27Z`, in seconds from a fixed one.
+pub fn seconds(time: &str) -> Result<i64> {
+    let read = || {
+        let part = |from: usize, to: usize| time.get(from..to)?.parse::<i64>().ok();
+        // Years that start in March have their leap day at the end.
+        let (year, month) = match (part(0, 4)?, part(5, 7)?) {
+            (year, month @ 1..=2) => (year - 1, month + 9),
+            (year, month) => (year, month - 3),
+        };
+        let days = 365 * year + year / 4 - year / 100 + year / 400 + (153 * month + 2) / 5 + part(8, 10)?;
+        let of_day = part(11, 13)? * 3600 + part(14, 16)? * 60 + part(17, 19)?;
+        (time.get(19..) == Some("Z")).then_some(days * 86400 + of_day)
+    };
+    read().with_context(|| format!("{time:?} is not a time as GitHub writes it"))
+}
+
 /// A branch's name as part of an address: it can hold a `#` or a `%`.
 fn in_path(branch: &str) -> String {
     let plain = |b: u8| b.is_ascii_alphanumeric() || b"-_./".contains(&b);
@@ -339,6 +423,6 @@ fn in_path(branch: &str) -> String {
 }
 
 /// Whether gh failed because GitHub has no such thing.
-fn not_found(e: &Error) -> bool {
+pub fn not_found(e: &Error) -> bool {
     e.to_string().contains("(HTTP 404)")
 }

@@ -51,7 +51,9 @@ case "$*" in
   { printf '['; cat "$here/one"; printf ']'; } > "$here/comments"
   cat "$here/one" ;;
 */comments*) cat "$here/comments" ;;
-*"-f state=open"*) cat "$here/pulls" ;;
+*"-f state=all"*) cat "$here/pulls" ;;
+# No pull request had another target branch.
+*graphql*) echo '{"data":{"repository":{"p7":{"timelineItems":{"pageInfo":{"hasPreviousPage":false},"nodes":[]}}}}}' ;;
 */pulls/7*) cat "$here/pull" ;;
 */compare/*) cat "$here/compare" ;;
 */git/commits/*) cat "$here/merge" ;;
@@ -78,7 +80,7 @@ fn posted(receipt: &Receipt, comments: Value, prepare: impl Fn(&Path)) -> (Optio
     let event = json!({
         "action": "completed", "repository": {"full_name": "o/r"},
         "workflow_run": {
-            "id": 500, "run_attempt": 1, "path": ".github/workflows/shipm.yml", "event": "pull_request",
+            "id": 500, "run_attempt": 1, "created_at": "2026-12-20T10:00:00Z", "path": ".github/workflows/shipm.yml", "event": "pull_request",
             "conclusion": "success", "head_sha": HEAD, "head_branch": "fix",
             "head_repository": {"id": 2, "owner": {"login": "forker"}},
         },

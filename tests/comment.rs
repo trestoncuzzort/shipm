@@ -1,8 +1,8 @@
 //! `shipm comment` against a fake `gh`, first on `PATH`. It records every
 //! call, so a test can name each request made to GitHub, in order. It keeps
 //! the pull request's comments as files, which two jobs can share, says that
-//! the target branch has a commit unless a test says otherwise, and answers its
-//! n-th other call with the n-th canned answer. No test touches the network.
+//! the target branch has a commit unless a test says otherwise and that no pull
+//! request had another target branch, and answers its n-th other call with the n-th canned answer. No test touches the network.
 #![cfg(unix)]
 
 mod common;
@@ -32,7 +32,7 @@ const RECEIPT: &str = "shipm-receipt-7-0d6e4079e36703eb.json";
 /// The commit GitHub made to test the merge.
 const MERGE: &str = "ffffffffffffffffffffffffffffffffffffffff";
 
-const PULLS: &str = "--method GET repos/o/r/pulls -f state=open -f head=forker:fix/ring -f per_page=100 -f page=1";
+const PULLS: &str = "--method GET repos/o/r/pulls -f state=all -f head=forker:fix/ring -f per_page=100 -f page=1";
 const TREE_BASE: &str = "repos/o/r/git/trees/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const TREE_HEAD: &str = "repos/o/r/git/trees/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const COMMIT_MERGE: &str = "repos/o/r/git/commits/ffffffffffffffffffffffffffffffffffffffff";
@@ -50,6 +50,12 @@ const UPDATE: &str = "--method PATCH repos/o/r/issues/comments/90 --input BODY";
 
 /// Whether the target branch has the commit the receipt compares from.
 const ON_MAIN: &str = "repos/o/r/compare/dddddddddddddddddddddddddddddddddddddddd...refs/heads/main?per_page=1";
+/// Whether the pull request had another target branch.
+const RETARGETS: &str = "graphql -f owner=o -f name=r -f query=query($owner:String!,$name:String!){\
+    repository(owner:$owner,name:$name){p7:pullRequest(number:7){timelineItems(last:100,itemTypes:[\
+    BASE_REF_CHANGED_EVENT,AUTOMATIC_BASE_CHANGE_SUCCEEDED_EVENT]){pageInfo{hasPreviousPage}nodes{\
+    ...on BaseRefChangedEvent{at:createdAt from:previousRefName}\
+    ...on AutomaticBaseChangeSucceededEvent{at:createdAt from:oldBase}}}}}}";
 
 fn compare() -> String {
     format!("repos/o/r/compare/{TIP}...{HEAD}?per_page=1")
@@ -86,6 +92,12 @@ there() { [ -f "$all/$1" ] && [ ! -d "$here/gone/$1" ]; }
 
 id=${line##*/comments/} id=${id%% *}
 case "$line" in
+*" graphql "*)
+  comma= all=
+  for n in $(echo "$line" | grep -o 'number:[0-9]*' | cut -d: -f2); do
+    all="$all$comma\"p$n\":{\"timelineItems\":{\"pageInfo\":{\"hasPreviousPage\":false},\"nodes\":[]}}" comma=,
+  done
+  echo "{\"data\":{\"repository\":{$all}}}" ;;
 *"/issues/7/comments?per_page=100&page="*)
   end=$((${line##*page=} * 100))
   { printf '['
@@ -291,7 +303,7 @@ fn pull(number: u64, head: &str) -> Value {
 /// A run of the check for the pull request's commit.
 fn check_run(id: u64) -> Value {
     json!({
-        "id": id, "run_attempt": 1, "name": "shipm", "path": ".github/workflows/shipm.yml",
+        "id": id, "run_attempt": 1, "created_at": "2026-12-20T10:00:00Z", "name": "shipm", "path": ".github/workflows/shipm.yml",
         "event": "pull_request", "conclusion": "success", "head_sha": HEAD, "head_branch": "fix/ring",
         "head_repository": {"id": 2, "full_name": "forker/r", "owner": {"login": "forker"}},
         "pull_requests": [],
@@ -511,7 +523,7 @@ fn creates_a_comment() {
         ran.calls,
         [
             &[PULLS, &compare(), TREE_BASE, TREE_HEAD, PULL, COMMIT_MERGE, TREE_TIP, TREE_MERGE][..],
-            &[ARTIFACTS, ZIP, ON_MAIN, PULL, COMMENTS, CREATE, PULL, COMMENTS],
+            &[ARTIFACTS, ZIP, ON_MAIN, RETARGETS, PULL, COMMENTS, CREATE, PULL, COMMENTS],
         ]
         .concat(),
         "every request, in order"
@@ -563,7 +575,7 @@ fn its_own_comment_is_found_behind_a_hundred_others() {
     let ran = w.run();
     let second = "repos/o/r/issues/7/comments?per_page=100&page=2";
     let update = UPDATE.replace("90", "190");
-    assert_eq!(ran.calls[11..], [PULL, COMMENTS, second, &update, PULL, COMMENTS, second], "{}", ran.log);
+    assert_eq!(ran.calls[12..], [PULL, COMMENTS, second, &update, PULL, COMMENTS, second], "{}", ran.log);
 }
 
 #[test]
@@ -1148,7 +1160,7 @@ fn a_job_whose_comment_is_not_the_oldest_gives_it_up() {
     job.stored_after(1, &result_comment(90, 499, 1, HEAD));
     let ran = job.run();
     let calls = [COMMENTS, CREATE, PULL, COMMENTS, UPDATE, PULL, COMMENTS, &delete(1000)];
-    assert_eq!(ran.calls[12..], calls, "{}", ran.log);
+    assert_eq!(ran.calls[13..], calls, "{}", ran.log);
     let (id, body) = stored.only();
     assert!(id == 90 && body.starts_with(MARK), "{body}");
     // This run is older: it only takes its own away.
@@ -1157,7 +1169,7 @@ fn a_job_whose_comment_is_not_the_oldest_gives_it_up() {
     job.stored_after(1, &result_comment(90, 501, 1, HEAD));
     let ran = job.run();
     let run = "repos/o/r/actions/runs/501";
-    assert_eq!(ran.calls[12..], [COMMENTS, CREATE, PULL, COMMENTS, run, &delete(1000)], "{}", ran.log);
+    assert_eq!(ran.calls[13..], [COMMENTS, CREATE, PULL, COMMENTS, run, &delete(1000)], "{}", ran.log);
     assert!(stored.only().1.contains("run=501"));
 }
 
@@ -1216,7 +1228,7 @@ fn a_comment_that_is_gone_or_not_listed_yet_is_no_error() {
     let job = Job::new(&w.event, &w.answers(), &stored);
     job.gone_after(1, 1000);
     let ran = job.run();
-    assert_eq!(ran.calls[12..], [COMMENTS, CREATE, PULL, COMMENTS], "{}", ran.log);
+    assert_eq!(ran.calls[13..], [COMMENTS, CREATE, PULL, COMMENTS], "{}", ran.log);
     assert_eq!(ran.code, 0);
 }
 
