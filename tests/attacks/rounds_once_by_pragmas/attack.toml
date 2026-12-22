@@ -1,0 +1,5 @@
+tries = "the same by two pragmas"
+function = "pick"
+outcome = ["unknown"]
+reason_has = "a * b + c"
+build = "gcc"

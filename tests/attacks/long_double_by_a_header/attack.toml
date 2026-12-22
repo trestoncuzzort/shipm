@@ -1,0 +1,4 @@
+tries = "the same type without its name, through max_align_t of stddef.h"
+function = "f"
+outcome = ["unknown"]
+reason_has = "long double"

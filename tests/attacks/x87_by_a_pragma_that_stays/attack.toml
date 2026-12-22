@@ -1,0 +1,4 @@
+tries = "the pragma that seems to end the option has junk behind it, so gcc ignores it"
+function = "f"
+outcome = ["unknown"]
+reason_has = "fpmath=387"

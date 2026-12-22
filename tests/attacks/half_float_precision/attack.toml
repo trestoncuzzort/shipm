@@ -1,0 +1,4 @@
+tries = "gcc adds 16-bit floats up in float and rounds once at the end, the model after every step"
+function = "f"
+outcome = ["unknown"]
+reason_has = "16-bit float"

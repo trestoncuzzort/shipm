@@ -1,0 +1,5 @@
+tries = "without sse2 gcc has only the x87 unit for a double"
+function = "f"
+outcome = ["unknown"]
+reason_has = "no-sse2"
+cflags = "-std=gnu17"

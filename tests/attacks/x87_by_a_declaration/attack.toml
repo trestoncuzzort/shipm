@@ -1,0 +1,4 @@
+tries = "the pragma ends before the function, which it reaches through a declaration inside another one"
+function = "f"
+outcome = ["unknown"]
+reason_has = "fpmath=387"

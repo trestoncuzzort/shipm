@@ -1,0 +1,4 @@
+tries = "#pragma GCC optimize defines __OPTIMIZE__ in a build without -O"
+function = "f"
+outcome = ["unknown"]
+reason_has = "#pragma GCC"

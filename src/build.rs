@@ -14,7 +14,7 @@ use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::time::Duration;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use serde::Deserialize;
 
 use crate::checkouts::{Checkouts, Found};
@@ -349,6 +349,20 @@ pub struct Preprocessor<'a> {
     pub timeout: Duration,
 }
 
+/// Compiles instead of preprocessing, and prints the assembly with every
+/// function in it, and each function as the parser read it: gcc leaves an
+/// inline function out of the assembly.
+const COMPILE: &[&str] = &[
+    "-S",
+    "-o",
+    "-",
+    "-fdump-tree-original-nouid=stdout",
+    "-fkeep-static-functions",
+    "-fkeep-inline-functions",
+    "-fno-lto",
+    "-frandom-seed=0",
+];
+
 /// What a run of the preprocessor printed, line markers included.
 #[derive(Debug, Clone)]
 pub struct Printed {
@@ -401,7 +415,45 @@ impl Preprocessor<'_> {
         Ok(printed.with_text(text).unit())
     }
 
+    /// Whether the unit, preprocessed and then compiled, is the program that
+    /// gcc makes of it in one go with the build's `compared` flags. A pragma
+    /// that sets options tells them apart: it changes gcc's macros in one go,
+    /// and not when gcc only preprocesses.
+    pub fn is_what_is_compiled(&self, compared: &[String]) -> Result<bool> {
+        let folder = tempfile::Builder::new().prefix("shipm-compile-").tempdir().context("making a folder")?;
+        let in_steps = || -> Result<String> {
+            let printed = self.run(Values::Checked, compared)?;
+            std::fs::write(folder.path().join("unit.c"), &printed.text).context("writing a unit")?;
+            let mut argv = vec![self.tc.cc.to_string_lossy().into_owned()];
+            argv.extend(compared.iter().cloned());
+            argv.extend(COMPILE.iter().map(|a| a.to_string()));
+            argv.push("-fpreprocessed".into());
+            let dialect = |f: &&String| f.starts_with("-std=") || matches!(f.as_str(), "-ansi" | "-trigraphs");
+            argv.extend(self.flags.iter().filter(dialect).cloned());
+            argv.extend(["-x", "c", "unit.c"].map(String::from));
+            self.output(&argv, folder.path(), &[], &|said| said)
+        };
+        let (at_once, in_steps) = std::thread::scope(|scope| {
+            let at_once = scope.spawn(|| self.run_as(COMPILE, Values::Checked, compared));
+            let in_steps = in_steps();
+            (at_once.join(), in_steps)
+        });
+        let at_once = at_once.map_err(|_| anyhow!("preprocessing stopped"))?;
+        // Code that only one of the two ways compiles is not the same code.
+        let (Ok(at_once), Ok(in_steps)) = (at_once, in_steps) else { return Ok(false) };
+        // Each names the file it was given.
+        let program = |text: &str| -> Vec<String> {
+            text.lines().filter(|l| !l.trim_start().starts_with(".file")).map(String::from).collect()
+        };
+        Ok(program(&at_once.text) == program(&in_steps))
+    }
+
     fn run(&self, values: Values, extra: &[String]) -> Result<Printed> {
+        self.run_as(&["-E"], values, extra)
+    }
+
+    /// Runs gcc on the file with the arguments that say what to do with it.
+    fn run_as(&self, task: &[&str], values: Values, extra: &[String]) -> Result<Printed> {
         let Preprocessor { worktree, file, flags, checkout, .. } = *self;
         // Its name is random and long: see [`Alias`].
         let own = tempfile::Builder::new()
@@ -427,6 +479,9 @@ impl Preprocessor<'_> {
         aliases.push(Alias { name: wrapper.display().to_string(), real: "<shipm>".into() });
 
         let mut argv = vec![self.tc.cc.to_string_lossy().into_owned()];
+        if let Some(at) = args.iter().position(|a| a == "-E") {
+            args.splice(at..=at, task.iter().map(|a| a.to_string()));
+        }
         let file_names = args.iter().filter(|a| a.starts_with("-fmacro-prefix-map=")).cloned().collect();
         argv.extend(args);
         let text = self.output(&argv, worktree, &reads, &|mut said| {

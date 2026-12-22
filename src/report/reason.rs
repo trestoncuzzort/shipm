@@ -131,6 +131,11 @@ pub const SENTENCES: &[&str] = &[
     "cbmc does not list {}",
     "cbmc listed no symbols",
     "cbmc failed: {}",
+    "the code sets the machine option {}, which can change what it computes, and the model checker does not read it",
+    "the code sets the machine option {}, which stands for the machine the build runs on, so what it compiles is not \
+     fixed",
+    "the code sets the machine option {}, which shipm does not know, so what is compiled may not be what a check sees",
+    "a #pragma GCC target or optimize changes macros in a real build only, and the code comes out different with them",
     // The build's flags and its compiler.
     "no difference found, but {reason}",
     "the build compiles with {}, which is not the gcc shipm reads the code as: macros, type sizes and the sign of char \
@@ -226,6 +231,10 @@ const VALUES: &[&str] = &[
     "a macro that the build's {} changes",
     "how a * b + c is rounded (the build's flags together can do it in one step)",
     "how a * b + c is rounded (the build's {} can do it in one step)",
+    "how a * b + c is rounded (the code's own optimize and target options can do it in one step)",
+    "the precision of long double",
+    "the precision of a 16-bit float",
+    "the size of a type with the attribute mode",
     "the word {} (a name, not a keyword, in the build's ISO C)",
     "{names} (the build's flags together)",
     "{names} (the build's {})",

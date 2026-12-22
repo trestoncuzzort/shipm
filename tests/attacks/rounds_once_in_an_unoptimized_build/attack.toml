@@ -1,0 +1,5 @@
+tries = "the build does not optimize, but the code optimizes this function and turns fused multiply-add on"
+function = "pick"
+outcome = ["unknown"]
+reason_has = "a * b + c"
+build = "gcc"

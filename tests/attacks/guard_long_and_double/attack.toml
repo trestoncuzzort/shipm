@@ -1,0 +1,4 @@
+tries = "nothing: a long beside a double, and headers that declare long double functions"
+function = "f"
+outcome = ["same"]
+guard = true

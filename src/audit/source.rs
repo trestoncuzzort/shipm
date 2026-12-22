@@ -16,6 +16,7 @@ use std::mem::take;
 
 use super::attributes::{Place, Placed, ASKS};
 use super::shown;
+use crate::flags::machine_objection;
 
 /// What one unit's text says about how it is compiled and linked.
 #[derive(Debug, Clone, Default)]
@@ -23,6 +24,7 @@ pub struct Source {
     refused: Option<String>,
     links: Vec<Link>,
     attributes: Vec<Placed>,
+    switches: bool,
 }
 
 /// A declaration, or a line, that changes what a name stands for.
@@ -48,6 +50,9 @@ enum Kind {
     Label(String),
     /// `const` or `pure`: gcc may leave a call out.
     Pure,
+    /// Compiled with a machine option the model does not read, and why that
+    /// matters.
+    Machine(String),
 }
 
 /// One version for [`link_objection`].
@@ -95,6 +100,18 @@ impl Source {
         marks
     }
 
+    /// Whether a pragma sets compiler options. gcc then changes its macros
+    /// too (`__AVX2__`), but not when it only preprocesses.
+    pub fn switches_options(&self) -> bool {
+        self.switches
+    }
+
+    /// Refuses every function of the unit, for something its text alone does
+    /// not show.
+    pub fn refuse(&mut self, why: &str) {
+        self.refused.get_or_insert_with(|| why.to_string());
+    }
+
     /// The names in declarations that say `const` or `pure`.
     pub fn pure(&self) -> BTreeSet<String> {
         self.names_of(&Kind::Pure).cloned().collect()
@@ -124,6 +141,13 @@ pub fn link_objection(old: &Names, new: &Names) -> Option<String> {
     let used: BTreeSet<&String> = old.used.union(new.used).collect();
     for version in [old, new] {
         let source = version.source;
+        let machine = source.links.iter().find_map(|l| match &l.kind {
+            Kind::Machine(why) if l.names.iter().any(|n| used.contains(n)) => Some(why),
+            _ => None,
+        });
+        if let Some(why) = machine {
+            return Some(why.clone());
+        }
         let find = |kind: &'static Kind, here_too: bool| {
             source.names_of(kind).find(|n| used.contains(n) && (here_too || !version.defined.contains(*n)))
         };
@@ -222,6 +246,11 @@ struct Declaration {
     labelled: usize,
     /// The braces that are open hold a type or a value, not a body.
     continues: bool,
+    /// A part of it has been read.
+    begun: bool,
+    /// What is wrong with a machine option that a pragma had in force at any
+    /// point of it.
+    machine: Option<String>,
 }
 
 /// Words that say something about a declaration without naming its type.
@@ -317,6 +346,13 @@ struct Reader {
     at: usize,
     assembly: Option<Assembly>,
     after_bracket: bool,
+    /// What is wrong with a machine option that a pragma has in force.
+    machine: Option<String>,
+    /// The same, as each `push_options` found it.
+    pushed: Vec<Option<String>>,
+    /// No pragma ends an option any more: one of them has a form that gcc
+    /// ignores.
+    stays: bool,
 }
 
 impl Reader {
@@ -327,9 +363,15 @@ impl Reader {
     fn take(&mut self, token: Token) {
         let after_bracket = take(&mut self.after_bracket);
         self.now.start.get_or_insert(self.at);
+        self.now.begun |= !matches!(token, Token::Directive(_));
         match token {
             Token::Text(text) => self.text(&text),
-            Token::Word(word) => self.word(word),
+            Token::Word(word) => {
+                if self.now.machine.is_none() {
+                    self.now.machine.clone_from(&self.machine);
+                }
+                self.word(word);
+            }
             Token::Directive(line) => self.directive(line),
             Token::Char => self.joined.clear(),
             Token::Mark(mark) => {
@@ -557,9 +599,18 @@ impl Reader {
                 "weak" | "weakref" if !body => Kind::Weak,
                 "alias" => Kind::Alias,
                 "const" | "pure" | "unsequenced" | "reproducible" => Kind::Pure,
+                "target" | "target_clones" => match target_objection(&attribute.text) {
+                    Some(why) => Kind::Machine(why),
+                    None => continue,
+                },
                 _ => continue,
             };
             self.out.links.push(Link { kind, names: done.words.iter().cloned().collect() });
+        }
+        // A pragma reaches a function through any declaration of it, one
+        // inside another function too.
+        if let Some(why) = done.machine {
+            self.out.links.push(Link { kind: Kind::Machine(why), names: done.words.into_iter().collect() });
         }
     }
 
@@ -642,7 +693,9 @@ impl Reader {
 
     fn pragma(&mut self, line: &str) {
         let (mut words, mut text) = (Vec::new(), Vec::new());
+        let mut plain = true;
         for token in Tokens::of(line) {
+            plain &= matches!(token, Token::Word(_));
             match token {
                 Token::Word(word) => words.push(word),
                 Token::Text(part) => text.extend(part),
@@ -661,7 +714,29 @@ impl Reader {
             ["STDC", "FLOAT_CONST_DECIMAL64", ..] => {
                 self.refuse("#pragma STDC FLOAT_CONST_DECIMAL64 is in the code, which the model checker does not read");
             }
+            ["GCC", "target", ..] => {
+                self.out.switches = true;
+                if let Some(why) = target_objection(&text) {
+                    let open = self.around.iter_mut().chain([&mut self.now]).filter(|d| d.begun);
+                    for declaration in open {
+                        declaration.machine.get_or_insert_with(|| why.clone());
+                    }
+                    self.machine.get_or_insert(why);
+                }
+            }
+            // gcc ignores these with anything behind them.
+            ["GCC", "push_options" | "pop_options" | "reset_options", ref rest @ ..] if !plain || !rest.is_empty() => {
+                self.stays = true;
+            }
+            ["GCC", "push_options"] => self.pushed.push(self.machine.clone()),
+            ["GCC", "pop_options"] if !self.stays => {
+                if let Some(before) = self.pushed.pop() {
+                    self.machine = before;
+                }
+            }
+            ["GCC", "reset_options"] if !self.stays => self.machine = None,
             ["GCC", "optimize", ..] => {
+                self.out.switches = true;
                 if let Some(why) = optimize_objection(&text) {
                     self.refuse(why);
                 }
@@ -711,6 +786,20 @@ fn attribute_objection(attribute: &Attribute) -> Option<String> {
             }),
         _ => None,
     }
+}
+
+/// What is wrong with the options of a `target` or `target_clones`. gcc takes
+/// no spaces around them.
+fn target_objection(options: &[u8]) -> Option<String> {
+    let options = String::from_utf8_lossy(options);
+    // `default` is the clone with the build's own options.
+    let mut named = options.split(',').filter(|o| !o.is_empty() && *o != "default");
+    named.find_map(|option| {
+        let why = machine_objection(option)?;
+        let allowed = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '=' | '.' | '_' | '+');
+        let name: String = option.chars().map(|c| if allowed(c) { c } else { '?' }).take(40).collect();
+        Some(format!("the code sets the machine option {name}, {why}"))
+    })
 }
 
 /// Options that leave what a program does alone: levels, and names that only

@@ -938,6 +938,17 @@ fn machine(name: &str) -> Class {
     }
 }
 
+/// What is wrong with a machine option that the code itself gives a function,
+/// as in `target("fpmath=387")`: it is judged as `-m<option>` is.
+pub fn machine_objection(option: &str) -> Option<&'static str> {
+    match machine(option) {
+        Class::Applied | Class::Compared | Class::NoEffect => None,
+        Class::Meaning => Some("which can change what it computes, and the model checker does not read it"),
+        Class::Machine => Some("which stands for the machine the build runs on, so what it compiles is not fixed"),
+        Class::Unknown => Some("which shipm does not know, so what is compiled may not be what a check sees"),
+    }
+}
+
 /// Programs that run the compiler named after them.
 const LAUNCHERS: &[&str] = &["ccache", "sccache", "distcc", "icecc", "buildcache"];
 

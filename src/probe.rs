@@ -1124,6 +1124,9 @@ impl<'a, 't> Reader<'a, 't> {
             }
         }
         let mut seen: HashSet<String> = HashSet::new();
+        // The items whose names are all in the queue: to read one again for
+        // each of its names takes the square of their number.
+        let mut spread: HashSet<usize> = HashSet::new();
         // (name, how, macro, the first name it was reached through)
         let mut queue: VecDeque<(String, How, Cow<'static, str>, Option<String>)> =
             self.flawed.iter().map(|(n, how, name)| (n.clone(), *how, name.clone(), None)).collect();
@@ -1136,8 +1139,12 @@ impl<'a, 't> Reader<'a, 't> {
             }
             let through = through.unwrap_or_else(|| flawed.clone());
             for &i in users.get(flawed.as_str()).into_iter().flatten() {
+                if spread.contains(&i) {
+                    continue;
+                }
                 match declared(self.items[i], self.src) {
                     Some(names) => {
+                        spread.insert(i);
                         queue.extend(names.into_iter().map(|n| (n, how, name.clone(), Some(through.clone()))));
                     }
                     None => self.out.everything = Some(reason(how, &name, Some(&through))),
@@ -1227,6 +1234,7 @@ pub(crate) fn declared(item: Node, src: &str) -> Option<BTreeSet<String>> {
             for d in item.children_by_field_name("declarator", &mut cursor) {
                 names.extend(declared_name(d, src));
             }
+            names.extend(declarators(&src[item.byte_range()]));
             each_node(item, &mut |n| {
                 let named = match n.kind() {
                     "struct_specifier" | "union_specifier" | "enum_specifier" => {
@@ -1245,6 +1253,26 @@ pub(crate) fn declared(item: Node, src: &str) -> Option<BTreeSet<String>> {
         _ => names.extend(words(item, src)),
     }
     Some(names)
+}
+
+/// The words outside every bracket that end a declarator. The parser takes the
+/// `M` of `typedef __typeof__(((M *)0)->m) D;` for the name.
+fn declarators(text: &str) -> BTreeSet<String> {
+    const ASIDE: &[&str] = &["__attribute__", "__attribute", "__asm__", "__asm", "asm", "_Alignas", "_Atomic"];
+    let mut names = BTreeSet::new();
+    let (mut depth, mut before) = (0usize, None);
+    for t in tokens(text) {
+        if depth == 0 && (matches!(t.text, ";" | "," | "=" | "[" | "(") || ASIDE.contains(&t.text)) {
+            names.extend(before.filter(|w: &&str| !w.contains("typeof") && !ASIDE.contains(w)).map(String::from));
+        }
+        match t.text {
+            "(" | "[" | "{" => depth += 1,
+            ")" | "]" | "}" => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        before = (depth == 0 && t.kind == TokenKind::Word).then_some(t.text);
+    }
+    names
 }
 
 pub(crate) fn words(item: Node, src: &str) -> Vec<String> {

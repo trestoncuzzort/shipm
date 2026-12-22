@@ -1,0 +1,4 @@
+tries = "the pragma defines __AVX2__ in a real build, and not when the file is only preprocessed"
+function = "f"
+outcome = ["unknown"]
+reason_has = "#pragma GCC"

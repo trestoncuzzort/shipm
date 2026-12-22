@@ -1,0 +1,4 @@
+tries = "an option shipm has no rule for: comparisons with a NaN may come out wrong"
+function = "f"
+outcome = ["unknown"]
+reason_has = "no-ieee-fp"

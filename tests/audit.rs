@@ -743,3 +743,56 @@ fn the_recorded_programs_match_the_tools() {
         }
     });
 }
+
+#[test]
+fn a_machine_option_in_the_code_is_judged_as_the_flag_is() {
+    let says = |option: &str| {
+        let unit = format!("__attribute__((__target__(\"{option}\"))) int f(int x) {{ return x; }}");
+        let (source, used) = (Source::read(&unit), set(&["f", "x"]));
+        let names = Names { source: &source, used: &used, defined: &used };
+        link_objection(&names, &names)
+    };
+    for harmless in ["avx2", "avx2,no-fma,sse4.2", "arch=x86-64-v3", "tune=haswell", "fpmath=sse", "default", ""] {
+        assert_eq!(says(harmless), None, "{harmless}");
+    }
+    for (options, named, why) in [
+        ("fpmath=387", "fpmath=387", "can change what it computes"),
+        ("avx2,no-sse2", "no-sse2", "can change what it computes"),
+        ("general-regs-only", "general-regs-only", "can change what it computes"),
+        ("tune=native", "tune=native", "stands for the machine"),
+        ("no-ieee-fp", "no-ieee-fp", "does not know"),
+        (" fma`", "?fma?", "does not know"),
+    ] {
+        let said = says(options).unwrap_or_default();
+        assert!(
+            said.starts_with(&format!("the code sets the machine option {named}, ")) && said.contains(why),
+            "{said}"
+        );
+    }
+}
+
+#[test]
+fn a_pragma_reaches_what_is_declared_while_it_is_in_force() {
+    let reaches = |before: &str| {
+        let source = Source::read(&format!("{before}\nint f(int x) {{ return x; }}\n"));
+        let used = set(&["f"]);
+        let names = Names { source: &source, used: &used, defined: &used };
+        link_objection(&names, &names).is_some()
+    };
+    let x87 = "#pragma GCC target(\"fpmath=387\")\n";
+    let in_force = |after: &str| reaches(&format!("#pragma GCC push_options\n{x87}{after}"));
+    assert!(in_force("") && !in_force("#pragma GCC pop_options") && !in_force("#pragma GCC reset_options"));
+    assert!(!in_force("int g(void);\n#pragma GCC pop_options"));
+    // Any declaration of it counts, one inside a function too.
+    assert!(in_force("int f(int);\n#pragma GCC pop_options"));
+    assert!(in_force("void g(void) { int f(int); }\n#pragma GCC pop_options"));
+    // gcc ignores a pragma with something behind it, an empty string too.
+    for junk in ["pop_options x", "pop_options ;", "pop_options \"\"", "reset_options 1"] {
+        assert!(in_force(&format!("#pragma GCC {junk}")), "{junk}");
+    }
+    assert!(in_force("#pragma GCC push_options x\n#pragma GCC pop_options"), "in doubt it stays");
+    // Nothing was pushed, and another option does not end the first.
+    assert!(reaches(&format!("{x87}#pragma GCC pop_options")));
+    assert!(reaches(&format!("{x87}#pragma GCC target(\"avx2\")")));
+    assert!(!reaches("#pragma GCC target(\"avx2\")"));
+}

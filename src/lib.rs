@@ -18,6 +18,7 @@ pub mod diffparse;
 pub mod endings;
 pub mod eval;
 pub mod flags;
+pub mod floats;
 pub mod git;
 pub mod github;
 pub mod harness;

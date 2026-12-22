@@ -1,0 +1,4 @@
+tries = "the same by a pragma, among options that are harmless"
+function = "f"
+outcome = ["unknown"]
+reason_has = "fpmath=387"

@@ -1391,6 +1391,12 @@ impl Run<'_> {
         asbuilt::compare(&mut probe, &unit, &parse, flags, &macros, texts)?;
         probe.forget(&tree.display().to_string());
         unit.probe = probe;
+        if unit.source.switches_options() && !preprocessor.is_what_is_compiled(&flags.compared)? {
+            unit.source.refuse(
+                "a #pragma GCC target or optimize changes macros in a real build only, and the code comes out \
+                 different with them",
+            );
+        }
         Ok(unit)
     }
 

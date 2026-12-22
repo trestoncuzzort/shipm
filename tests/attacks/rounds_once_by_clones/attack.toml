@@ -1,0 +1,5 @@
+tries = "one of the clones the program picks from when it starts fuses the product into the sum"
+function = "pick"
+outcome = ["unknown"]
+reason_has = "a * b + c"
+build = "gcc"

@@ -1,0 +1,5 @@
+tries = "the same in a build with flags of its own, through a pasted name"
+function = "f"
+outcome = ["unknown"]
+reason_has = "#pragma GCC"
+build = "gcc -O2"

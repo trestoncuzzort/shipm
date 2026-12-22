@@ -33,6 +33,7 @@ use tree_sitter::{Node, Tree};
 use crate::build::{first_lines, join_norm, Preprocessed, Preprocessor, Printed};
 use crate::cfuncs::{function_name, parse};
 use crate::flags::Flags;
+use crate::floats;
 use crate::git::Sources;
 use crate::origin::Origins;
 use crate::parsed::ParsedUnit;
@@ -190,22 +191,21 @@ fn words_that_differ(unit: &ParsedUnit, tree: &Tree, flags: &Flags, macros: &Bui
         }
     }
     let optimizes = macros.changed.contains("__OPTIMIZE__");
-    let fuses = macros.fuses().or_else(|| (optimizes && picks_a_target(unit)).then(|| macros.flags_of(None)));
+    let fuses = macros.fuses().or_else(|| {
+        let by = || if optimizes { macros.flags_of(None) } else { "the code's own optimize and target options".into() };
+        ((optimizes || optimizes_itself(unit)) && picks_a_target(unit)).then(by)
+    });
     if let Some(by) = fuses.filter(|_| flags.contracts()) {
         let value = format!("how a * b + c is rounded ({by} can do it in one step)");
         let types = ["float", "double", "_Float32", "_Float64", "_Float32x", "_Float16", "__bf16", "_Complex"];
-        let mut found = mark(&types, value);
-        let root = tree.root_node();
-        let literal = |t: &str| {
-            let hex = t.starts_with("0x") || t.starts_with("0X");
-            t.contains('.') || t.contains(if hex { ['p', 'P'] } else { ['e', 'E'] })
-        };
-        for item in root.children(&mut root.walk()).filter(|n| n.kind() == "function_definition") {
-            if tokens(&text[item.byte_range()]).any(|t| t.kind == TokenKind::Number && literal(t.text)) {
-                found.names.get_or_insert_default().extend(function_name(item, text.as_bytes()));
-            }
+        // A type can stand in the code without its name.
+        for names in floats::unnamed(unit, tree) {
+            marks.push(Mark { names, ..mark(&[], value.clone()) });
         }
-        marks.push(found);
+        marks.push(mark(&types, value));
+    }
+    for (names, what) in floats::of_another_precision(unit, tree) {
+        marks.push(Mark { names, ..mark(&[], what.to_string()) });
     }
     marks
 }
@@ -223,6 +223,14 @@ fn picks_a_target(unit: &ParsedUnit) -> bool {
             last = [last[1], t.text];
             picks
         })
+}
+
+/// Whether the code asks for optimization whatever the build does
+/// (`__attribute__((optimize("O2")))`, `#pragma GCC optimize 2`).
+fn optimizes_itself(unit: &ParsedUnit) -> bool {
+    let text = unit.unit.text();
+    text.contains("optimize")
+        && project_tokens(text, &unit.origins).any(|t| matches!(t.text, "optimize" | "__optimize__"))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

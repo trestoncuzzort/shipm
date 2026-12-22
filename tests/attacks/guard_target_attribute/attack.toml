@@ -1,0 +1,5 @@
+tries = "nothing: an instruction set for a function without floating point"
+function = "count"
+outcome = ["same"]
+guard = true
+build = "gcc -O2"

@@ -1,0 +1,4 @@
+tries = "an attribute makes gcc compute on the x87 unit, which rounds once where the model rounds twice"
+function = "f"
+outcome = ["unknown"]
+reason_has = "fpmath=387"

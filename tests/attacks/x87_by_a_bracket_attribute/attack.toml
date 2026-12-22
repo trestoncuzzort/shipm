@@ -1,0 +1,5 @@
+tries = "the attribute in the spelling of C23"
+function = "f"
+outcome = ["unknown"]
+reason_has = "fpmath=387"
+cflags = "-std=gnu17"

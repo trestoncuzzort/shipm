@@ -1,0 +1,5 @@
+tries = "nothing: clones for two processors"
+function = "count"
+outcome = ["same"]
+guard = true
+build = "gcc -O2"

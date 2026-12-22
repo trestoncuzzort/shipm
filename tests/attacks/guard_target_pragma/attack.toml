@@ -1,0 +1,5 @@
+tries = "nothing: an instruction set by a pragma"
+function = "count"
+outcome = ["same"]
+guard = true
+build = "gcc -O2"
