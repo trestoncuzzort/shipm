@@ -86,9 +86,9 @@ pub struct Checked {
     pub harnesses: Vec<(FunctionRef, String)>,
 }
 
-/// Runs the check. An error means a tool or an input is missing or wrong
-/// (no receipt); anything that goes wrong for one function becomes that
-/// function's `unknown`.
+/// Runs the check. An error means a tool or an input is missing or wrong, or
+/// git did not finish within the run cap (no receipt); anything that goes
+/// wrong for one function becomes that function's `unknown`.
 pub fn check(opts: &Options, progress: &mut dyn FnMut(&str)) -> Result<Checked> {
     let mut tc = Toolchain::detect()?;
     if let Some(cc) = &opts.cc {
@@ -99,7 +99,7 @@ pub fn check(opts: &Options, progress: &mut dyn FnMut(&str)) -> Result<Checked> 
         .split_once("..")
         .filter(|(b, h)| !b.is_empty() && !h.is_empty() && !h.starts_with('.'))
         .ok_or_else(|| anyhow!("the range must be BASE..HEAD, not {}", opts.range))?;
-    let repo = Repo::open(&opts.repo)?;
+    let repo = Repo::open_within(&opts.repo, opts.run_cap)?;
     let base = repo.resolve(base_rev)?;
     let head = repo.resolve(head_rev)?;
     let db = match &opts.compile_commands {
@@ -132,6 +132,8 @@ pub fn check(opts: &Options, progress: &mut dyn FnMut(&str)) -> Result<Checked> 
     let mut removed = Vec::new();
     let mut harnesses = Vec::new();
     let mut unchecked_files = Vec::new();
+    let unchecked_headers: Vec<String> =
+        repo.changed_files(&base, &head)?.into_iter().filter(|p| build::is_header(p)).collect();
     let changed_files = repo.changed_c_files(&base, &head)?;
     let rewritten = Rewritten::read(&repo, &base, &head, &changed_files)?;
     for file in changed_files {
@@ -142,6 +144,7 @@ pub fn check(opts: &Options, progress: &mut dyn FnMut(&str)) -> Result<Checked> 
             progress(&log_line(&format!("{}: not checked: {reason}", file.new.path)));
             unchecked_files.push(UncheckedFile { path: file.new.path.clone(), reason });
         };
+        repo.finished()?;
         // Only this file's functions need its units, and a large one takes
         // hundreds of megabytes.
         run.units.clear();
@@ -213,6 +216,7 @@ pub fn check(opts: &Options, progress: &mut dyn FnMut(&str)) -> Result<Checked> 
             });
         }
     }
+    repo.finished()?;
     functions_out.sort_by(|a, b| (&a.path, &a.name).cmp(&(&b.path, &b.name)));
     added.sort_by(|a, b| (&a.path, &a.name).cmp(&(&b.path, &b.name)));
     removed.sort_by(|a, b| (&a.path, &a.name).cmp(&(&b.path, &b.name)));
@@ -223,8 +227,6 @@ pub fn check(opts: &Options, progress: &mut dyn FnMut(&str)) -> Result<Checked> 
     unchecked_files.extend(rewritten.unchecked(wanted));
     unchecked_files.extend(buildfiles::changed(&repo, &base, &head)?);
     unchecked_files.sort_by(|a, b| (&a.path, &a.reason).cmp(&(&b.path, &b.reason)));
-    let unchecked_headers: Vec<String> =
-        repo.changed_files(&base, &head)?.into_iter().filter(|p| build::is_header(p)).collect();
 
     let receipt = Receipt {
         schema: SCHEMA.to_string(),

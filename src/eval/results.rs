@@ -5,6 +5,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
@@ -12,6 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use super::case::{is_full_sha, is_name, is_plain_url, Expect, Shard};
 use crate::harness::Bounds;
+use crate::outdir::{self, OutDir};
 use crate::receipt::Tools;
 
 pub const SCHEMA: &str = "shipm.eval/1";
@@ -223,36 +225,38 @@ pub fn merge_dir(dir: &Path, out: &Path) -> Result<Evaluation> {
     let copies: Vec<(PathBuf, String)> =
         folders.iter().zip(&shards).flat_map(|(f, s)| s.results.iter().map(|r| (f.clone(), r.id()))).collect();
     let whole = merge(shards)?;
-    new_output(out)?;
+    let out = new_output(out)?;
     for (folder, id) in copies {
-        let (from, to) = (folder.join(&id), out.join(&id));
+        let from = folder.join(&id);
         if from.is_dir() {
-            fs::create_dir_all(&to)?;
             for entry in fs::read_dir(&from)? {
                 let entry = entry?;
-                fs::copy(entry.path(), to.join(entry.file_name()))
+                let mut to = out.create(Path::new(&id).join(entry.file_name()))?;
+                fs::File::open(entry.path())
+                    .and_then(|mut from| io::copy(&mut from, &mut to))
                     .with_context(|| format!("copying {}", entry.path().display()))?;
             }
         }
     }
-    write(&whole, out)?;
+    write(&whole, &out)?;
     Ok(whole)
 }
 
 /// Makes the output folder. One that already holds results is refused, so
 /// that a run never mixes its receipts with another's.
-pub fn new_output(out: &Path) -> Result<()> {
+pub fn new_output(out: &Path) -> Result<OutDir> {
+    let dir = OutDir::at(out)?;
     if out.join(RESULTS_FILE).exists() {
         bail!("{} already holds the results of a run: name another folder", out.display());
     }
-    fs::create_dir_all(out).with_context(|| format!("making {}", out.display()))
+    fs::create_dir_all(out).with_context(|| format!("making {}", out.display()))?;
+    Ok(dir)
 }
 
 /// Writes `results.json` and `summary.md`.
-pub fn write(eval: &Evaluation, out: &Path) -> Result<()> {
-    fs::write(out.join(RESULTS_FILE), eval.to_json()?)?;
-    fs::write(out.join("summary.md"), full_report(eval))?;
-    Ok(())
+pub fn write(eval: &Evaluation, out: &OutDir) -> Result<()> {
+    out.write(RESULTS_FILE, eval.to_json()?)?;
+    out.write("summary.md", full_report(eval))
 }
 
 /// `n` of a thing: `1 case`, `2 cases`.
@@ -558,10 +562,9 @@ pub fn write_pages(results: &Path, pages: &[PathBuf]) -> Result<()> {
         let link = table.strip_prefix(page.parent().unwrap_or(Path::new(""))).unwrap_or(&table);
         let text = with_results(&text, &eval, &link.to_string_lossy())
             .with_context(|| format!("writing the results into {}", page.display()))?;
-        fs::write(page, text)?;
+        outdir::write(page, text)?;
     }
-    fs::write(&table, every_case(&eval))?;
-    Ok(())
+    outdir::write(&table, every_case(&eval))
 }
 
 /// The page of every case: `results.md`.

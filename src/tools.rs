@@ -99,13 +99,18 @@ pub struct Finished {
 /// group of its own and the whole group is killed, so a child it started
 /// cannot keep the output open past the cap.
 pub fn run_with_timeout(cmd: &mut Command, timeout: Duration, output_cap: usize) -> Result<Finished> {
+    run_with_input(cmd, Stdio::null(), timeout, output_cap)
+}
+
+/// The same, with `stdin` as the command's input: a file it reads to its end.
+pub fn run_with_input(cmd: &mut Command, stdin: Stdio, timeout: Duration, output_cap: usize) -> Result<Finished> {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
     }
     let mut child = cmd
-        .stdin(Stdio::null())
+        .stdin(stdin)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()

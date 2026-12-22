@@ -28,6 +28,7 @@ pub use results::{
 use crate::check::{self, Options};
 use crate::harness::Bounds;
 use crate::model::Outcome;
+use crate::outdir::OutDir;
 use crate::receipt::{FunctionRef, Receipt};
 use crate::report::{self, outcome_word};
 use crate::tools::{run_with_timeout, Toolchain};
@@ -73,7 +74,7 @@ pub fn run(opts: &EvalOptions, progress: &mut dyn FnMut(&str)) -> Result<Evaluat
     }
     // A missing tool or a sandbox that cannot start would fail every case.
     Toolchain::detect()?;
-    results::new_output(&opts.out)?;
+    let out = results::new_output(&opts.out)?;
     let mut eval = Evaluation {
         schema: SCHEMA.to_string(),
         commit: opts.commit.clone(),
@@ -88,17 +89,17 @@ pub fn run(opts: &EvalOptions, progress: &mut dyn FnMut(&str)) -> Result<Evaluat
         shard: (opts.shard.count > 1).then_some(opts.shard.index),
         results: Vec::new(),
     };
-    results::write(&eval, &opts.out)?;
+    results::write(&eval, &out)?;
     let mine = opts.shard.take(cases);
     for (k, case) in mine.iter().enumerate() {
         progress(&format!("{} ({} of {})", case.id(), k + 1, mine.len()));
-        let (result, receipt) = run_case(case, opts, progress)?;
+        let (result, receipt) = run_case(case, opts, &out, progress)?;
         progress(&format!("{}: {} ({} s)", case.id(), result.outcome, result.seconds));
         if let Some(receipt) = receipt {
             eval.add_tools(&receipt.tools);
         }
         eval.results.push(result);
-        results::write(&eval, &opts.out)?;
+        results::write(&eval, &out)?;
     }
     Ok(eval)
 }
@@ -108,10 +109,10 @@ pub fn run(opts: &EvalOptions, progress: &mut dyn FnMut(&str)) -> Result<Evaluat
 fn run_case(
     case: &NamedCase,
     opts: &EvalOptions,
+    out: &OutDir,
     progress: &mut dyn FnMut(&str),
 ) -> Result<(CaseResult, Option<Receipt>)> {
-    let out = opts.out.join(case.id());
-    fs::create_dir_all(&out)?;
+    let folder = PathBuf::from(case.id());
     let work = tempfile::tempdir()?;
     let mut result = CaseResult {
         set: case.set.clone(),
@@ -130,7 +131,7 @@ fn run_case(
         second_answer: None,
         seconds: 0,
     };
-    let mut log = fs::File::create(out.join("build.log"))?;
+    let mut log = out.create(folder.join("build.log"))?;
     let mut steps = Steps { folder: work.path(), cap: opts.build_cap, env: &[], log: &mut log, progress };
     let options = match prepare(&case.case, &mut steps, opts) {
         Ok(options) => options,
@@ -156,8 +157,8 @@ fn run_case(
         }
     };
     let json = receipt.to_json();
-    fs::write(out.join("receipt.json"), &json)?;
-    fs::write(out.join("report.md"), report::markdown(&receipt))?;
+    out.write(folder.join("receipt.json"), &json)?;
+    out.write(folder.join("report.md"), report::markdown(&receipt))?;
     judge(&mut result, &receipt);
 
     if opts.twice {
@@ -181,7 +182,7 @@ fn run_case(
                 Some(reason) => format!("{}: {reason}", second.outcome),
                 None => second.outcome,
             });
-            fs::write(out.join("receipt-second.json"), again)?;
+            out.write(folder.join("receipt-second.json"), again)?;
         }
     }
     Ok((result, Some(receipt)))

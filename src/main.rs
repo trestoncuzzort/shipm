@@ -1,6 +1,5 @@
-use std::fs;
 use std::panic;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -12,8 +11,14 @@ use shipm::comment;
 use shipm::eval;
 use shipm::harness::Bounds;
 use shipm::mcp;
+use shipm::outdir::OutDir;
 use shipm::report;
 use shipm::text::{log_line, log_lines};
+
+/// What `check` leaves in its `--out` folder.
+const RECEIPT: &str = "receipt.json";
+const REPORT: &str = "report.md";
+const HARNESSES: &str = "harness";
 
 #[derive(Parser)]
 #[command(
@@ -228,6 +233,11 @@ fn run_eval(args: &EvalArgs) -> Result<()> {
 }
 
 fn run_check(args: &CheckArgs) -> Result<u8> {
+    // Before the check too: it can take minutes.
+    let out = OutDir::at(&args.out)?;
+    for name in [RECEIPT, REPORT, HARNESSES] {
+        out.check(name)?;
+    }
     let opts = Options {
         repo: args.repo.clone(),
         range: args.range.clone(),
@@ -241,16 +251,19 @@ fn run_check(args: &CheckArgs) -> Result<u8> {
     };
     let checked = check::check(&opts, &mut |line| eprintln!("{line}"))?;
     let report = report::markdown(&checked.receipt);
-    fs::create_dir_all(args.out.join("harness"))?;
-    fs::write(args.out.join("receipt.json"), checked.receipt.to_json())?;
-    fs::write(args.out.join("report.md"), &report)?;
-    for (f, text) in &checked.harnesses {
+    let harnesses: Vec<_> =
+        checked.harnesses.iter().map(|(f, text)| (f, Path::new(HARNESSES).join(f.harness_file()), text)).collect();
+    // All of them before the first is written: a refusal leaves no receipt.
+    for (_, file, _) in &harnesses {
+        out.check(file)?;
+    }
+    out.write(RECEIPT, checked.receipt.to_json())?;
+    out.write(REPORT, &report)?;
+    for (f, file, text) in harnesses {
         // Named after a file and a function of the pull request, which can
         // be longer than a file name may be; the results are written by now.
-        let file = args.out.join("harness").join(f.harness_file());
-        let dir = file.parent().unwrap_or(&args.out);
-        if let Err(e) = fs::create_dir_all(dir).and_then(|()| fs::write(&file, text)) {
-            eprintln!("{}", log_line(&format!("shipm: the harness of {} was not written: {e}", f.name)));
+        if let Err(e) = out.write(file, text) {
+            eprintln!("{}", log_line(&format!("shipm: the harness of {} was not written: {e:#}", f.name)));
         }
     }
     println!("{}", report.lines().next().unwrap_or_default());

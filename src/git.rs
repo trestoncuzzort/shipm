@@ -6,14 +6,22 @@
 //! the repository (`core.hooksPath=.husky`), the program is the pull
 //! request's own. So every git command goes through [`Git`], which turns
 //! them all off.
+//!
+//! The commits themselves can keep git busy: twelve nested trees of ten
+//! entries each are a few kilobytes, and stand for 10^12 files. So every
+//! command also has a time cap, what is left of the run's, and a memory cap.
 
+use std::cell::OnceCell;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 
 use crate::model::ChangeStatus;
+use crate::tools::run_with_input;
 
 /// Settings every git command gets, whatever the user's configuration says.
 const SETTINGS: &[&str] = &[
@@ -34,11 +42,54 @@ const SETTINGS: &[&str] = &[
 const EMPTY: (&str, &str) = ("SHIPM_GIT_EMPTY", "");
 const FALSE: (&str, &str) = ("SHIPM_GIT_FALSE", "false");
 
+/// The run cap of `shipm check` when nobody names another.
+const DEFAULT_CAP: Duration = Duration::from_secs(600);
+
+/// What a command that reads one file or makes a checkout gets when less of
+/// the run cap is left. Files are still read after it, to name the functions
+/// that were not compared, and that is no reason to end without a receipt.
+const LEAST: Duration = Duration::from_secs(10);
+
+/// What git may take to forget a checkout, whatever is left.
+const CLEANUP_CAP: Duration = Duration::from_secs(10);
+
+/// The most git may print. A path is some hundred bytes, so this is a list
+/// of more than a million files.
+const OUTPUT_BYTES: usize = 256 << 20;
+
+/// git's memory cap. It keeps every changed path in memory, and a list
+/// without end would use up the machine's long before the time cap. Files
+/// git maps, such as its packs, do not count.
+#[cfg(target_os = "linux")]
+const MEMORY_BYTES: u64 = 2 << 30;
+
+/// The time a run gives git, shared by all its commands.
+#[derive(Debug, Clone)]
+struct Clock {
+    started: Instant,
+    cap: Duration,
+    /// Says which command was stopped at its cap, once one was.
+    stopped: Rc<OnceCell<String>>,
+}
+
+impl Clock {
+    fn new(cap: Duration) -> Clock {
+        Clock { started: Instant::now(), cap, stopped: Rc::default() }
+    }
+
+    fn left(&self) -> Duration {
+        self.cap.saturating_sub(self.started.elapsed())
+    }
+}
+
 /// Runs git in one folder, with nothing the configuration there names
 /// started.
 #[derive(Debug, Clone)]
 struct Git {
     dir: PathBuf,
+    clock: Clock,
+    /// The least time a command gets.
+    least: Duration,
     /// Options that turn off what is configured by a name of its own.
     off: Vec<String>,
 }
@@ -49,8 +100,8 @@ impl Git {
     /// and Git LFS's asks the server the pull request's `.lfsconfig` names.
     /// Hooks can have names too (`hook.<name>.command`, since git 2.54), and
     /// `core.hooksPath` says nothing about those.
-    fn at(dir: &Path) -> Result<Git> {
-        let mut git = Git { dir: dir.to_path_buf(), off: Vec::new() };
+    fn at(dir: &Path, clock: &Clock, least: Duration) -> Result<Git> {
+        let mut git = Git { dir: dir.to_path_buf(), clock: clock.clone(), least, off: Vec::new() };
         let keys = git.bytes(&["config", "--list", "--name-only", "-z"])?;
         let mut off = Vec::new();
         for key in keys.split(|b| *b == 0) {
@@ -81,26 +132,65 @@ impl Git {
 
     /// Runs git, with `index` in place of the repository's own index.
     fn run(&self, args: &[&str], index: Option<&Path>, stdin: Stdio) -> Result<Vec<u8>> {
-        let out = Command::new("git")
-            .arg("-C")
+        let mut cmd = capped_git();
+        cmd.arg("-C")
             .arg(&self.dir)
             .args(SETTINGS.iter().flat_map(|setting| ["-c", setting]))
             .args(&self.off)
             .args(args)
-            .envs([EMPTY, FALSE])
-            .envs(index.map(|index| ("GIT_INDEX_FILE", index)))
-            .stdin(stdin)
-            .output()
+            // A partial clone may have to log in to fetch. In a process group
+            // of its own git cannot ask at the terminal, and would wait.
+            .envs([EMPTY, FALSE, ("GIT_TERMINAL_PROMPT", "0")])
+            .envs(index.map(|index| ("GIT_INDEX_FILE", index)));
+        // The command's own name: settings given with `-c` stand before it.
+        let what = args.iter().find(|a| !a.starts_with('-') && !a.contains('=')).unwrap_or(&"");
+        let done = run_with_input(&mut cmd, stdin, self.clock.left().max(self.least), OUTPUT_BYTES)
             .context("running git (is it installed?)")?;
-        if !out.status.success() {
-            bail!("git {} failed: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim());
+        if done.timed_out {
+            let why = format!(
+                "git {what} did not finish within the run cap ({} seconds) and was stopped, so there is no result: \
+                 the commits may hold more files than git can go through",
+                self.clock.cap.as_secs()
+            );
+            let _ = self.clock.stopped.set(why.clone());
+            bail!(why);
         }
-        Ok(out.stdout)
+        if !done.output.status.success() {
+            let said = String::from_utf8_lossy(&done.output.stderr);
+            let cap = match said.to_lowercase().contains("out of memory") {
+                true => " (shipm caps git's memory: the commits may hold more files than git can go through)",
+                false => "",
+            };
+            bail!("git {} failed: {}{cap}", args.join(" "), said.trim());
+        }
+        if done.truncated {
+            bail!("git {what} printed more than {} MB", OUTPUT_BYTES >> 20);
+        }
+        Ok(done.output.stdout)
+    }
+
+    /// For what is still done when the run cap has passed.
+    fn at_least(&self, least: Duration) -> Git {
+        Git { least, ..self.clone() }
     }
 
     fn text(&self, args: &[&str]) -> Result<String> {
         Ok(String::from_utf8_lossy(&self.bytes(args)?).into_owned())
     }
+}
+
+/// git, with its memory cap, and stopped when shipm is: it runs in a process
+/// group of its own, which an interrupt at the terminal does not reach.
+#[cfg(target_os = "linux")]
+fn capped_git() -> Command {
+    let mut cmd = Command::new("setpriv");
+    cmd.args(["--pdeathsig", "KILL", "--", "prlimit", &format!("--data={MEMORY_BYTES}"), "--", "git"]);
+    cmd
+}
+
+#[cfg(not(target_os = "linux"))]
+fn capped_git() -> Command {
+    Command::new("git")
 }
 
 pub struct Repo {
@@ -110,11 +200,24 @@ pub struct Repo {
 
 impl Repo {
     pub fn open(path: &Path) -> Result<Repo> {
-        let out = Git::at(path)
+        Repo::open_within(path, DEFAULT_CAP)
+    }
+
+    /// Opens the repository for a run that may take `cap`, from now.
+    pub fn open_within(path: &Path, cap: Duration) -> Result<Repo> {
+        let clock = Clock::new(cap);
+        let out = Git::at(path, &clock, Duration::ZERO)
             .and_then(|git| git.text(&["rev-parse", "--show-toplevel"]))
             .with_context(|| format!("{} is not inside a git repository", path.display()))?;
         let root = PathBuf::from(out.trim());
-        Ok(Repo { git: Git::at(&root)?, root })
+        Ok(Repo { git: Git::at(&root, &clock, Duration::ZERO)?, root })
+    }
+
+    /// An error once a git command was stopped at its time cap. What it was
+    /// to say is missing, so the run has no result, even where the command
+    /// was about one file only.
+    pub fn finished(&self) -> Result<()> {
+        self.git.clock.stopped.get().map_or(Ok(()), |why| bail!(why.clone()))
     }
 
     pub fn root(&self) -> &Path {
@@ -175,16 +278,17 @@ impl Repo {
     /// otherwise give "Binary files differ" and hide every changed line.
     pub fn diff_blobs(&self, old_id: &str, new_id: &str) -> Result<String> {
         let args = ["diff", "-U0", "--inter-hunk-context=0", "--text", "--no-color", "--no-ext-diff", "--no-textconv"];
-        self.git.text(&[&args[..], &[old_id, new_id]].concat())
+        self.git.at_least(LEAST).text(&[&args[..], &[old_id, new_id]].concat())
     }
 
     /// The bytes of a blob, or an error when there are more than `cap`.
     pub fn blob(&self, id: &str, cap: u64) -> Result<Vec<u8>> {
-        let size: u64 = self.git.text(&["cat-file", "-s", id])?.trim().parse().context("the size of a blob")?;
+        let git = self.git.at_least(LEAST);
+        let size: u64 = git.text(&["cat-file", "-s", id])?.trim().parse().context("the size of a blob")?;
         if size > cap {
             bail!("larger than {} MB", cap >> 20);
         }
-        self.git.bytes(&["cat-file", "blob", id])
+        git.bytes(&["cat-file", "blob", id])
     }
 
     /// Every file the range changes, by its path in `head`, sorted.
@@ -264,16 +368,17 @@ impl Repo {
         let dir = tempfile::Builder::new().prefix("shipm-wt-").tempdir()?;
         let path = dir.path().join("tree");
         let path_str = path.to_string_lossy().into_owned();
-        self.git
-            .text(&["worktree", "add", "--no-checkout", "--detach", "--quiet", &path_str, rev])
+        let git = self.git.at_least(LEAST);
+        git.text(&["worktree", "add", "--no-checkout", "--detach", "--quiet", &path_str, rev])
             .with_context(|| format!("checking out {rev}"))?;
-        let tree = TempWorktree { repo: self.git.clone(), path, _dir: dir };
+        let tree = TempWorktree { repo: git, path, _dir: dir };
         // Asked again there: a configuration can include a file for some
         // folders only.
-        if let Err(e) = Git::at(&tree.path)?.text(&["reset", "--hard", "--quiet"]) {
+        if let Err(e) = Git::at(&tree.path, &self.git.clock, LEAST)?.text(&["reset", "--hard", "--quiet"]) {
+            self.finished()?;
             // git goes on past a file it cannot write and fails at the end.
             // With nothing written, the checkout itself is what failed.
-            let wrote = std::fs::read_dir(&tree.path)?.flatten().any(|f| f.file_name() != ".git");
+            let wrote = fs::read_dir(&tree.path)?.flatten().any(|f| f.file_name() != ".git");
             if !wrote {
                 return Err(e.context(format!("checking out {rev}")));
             }
@@ -335,8 +440,10 @@ impl TempWorktree {
 
 impl Drop for TempWorktree {
     fn drop(&mut self) {
-        let path = self.path.to_string_lossy().into_owned();
-        let _ = self.repo.text(&["worktree", "remove", "--force", &path]);
-        let _ = self.repo.text(&["worktree", "prune"]);
+        // Not `git worktree remove`: stopped at a cap, it would leave both the
+        // files and git's record of them.
+        let _ = fs::remove_dir_all(&self.path);
+        let clock = Clock::new(CLEANUP_CAP);
+        let _ = Git { clock, ..self.repo.clone() }.text(&["worktree", "prune"]);
     }
 }
