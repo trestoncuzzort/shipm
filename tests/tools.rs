@@ -12,21 +12,36 @@ fn missing_cbmc_message_names_version() {
 #[cfg(target_os = "linux")]
 mod linux {
     use std::ffi::OsStr;
-    use std::fs;
-    use std::os::unix::fs::PermissionsExt;
-    use std::process::Command;
+    use std::io::Write;
+    use std::path::Path;
+    use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
 
     use shipm::tools::{run_with_timeout, Toolchain, PINNED_CBMC};
 
     const CAP: usize = 16 << 20;
 
+    /// Writes an executable script through a child process, so that this
+    /// process never holds the file open for writing. The tests here run on
+    /// several threads and start programs: a program started while the file
+    /// is open inherits it for a moment, and running the script in that
+    /// moment fails with "Text file busy".
+    fn script(path: &Path, text: &str) {
+        let mut sh = Command::new("sh")
+            .args(["-c", r#"cat > "$0" && chmod 755 "$0""#])
+            .arg(path)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        sh.stdin.take().unwrap().write_all(text.as_bytes()).unwrap();
+        assert!(sh.wait().unwrap().success());
+    }
+
     #[test]
     fn wrong_cbmc_version_is_named() {
         let dir = tempfile::tempdir().unwrap();
         let fake = dir.path().join("cbmc");
-        fs::write(&fake, "#!/bin/sh\necho '6.10.0 (cbmc-6.10.0)'\n").unwrap();
-        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+        script(&fake, "#!/bin/sh\necho '6.10.0 (cbmc-6.10.0)'\n");
         let err = Toolchain::detect_in(dir.path().as_os_str()).unwrap_err().to_string();
         assert!(err.contains("6.10.0") && err.contains(PINNED_CBMC), "{err}");
     }
