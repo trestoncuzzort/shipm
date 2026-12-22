@@ -1,0 +1,5 @@
+tries = "honest: a member has the name of a variable, in offsetof, in designators and behind a dot and an arrow"
+function = "next"
+outcome = ["same"]
+guard = true
+cflags = "-std=gnu11"

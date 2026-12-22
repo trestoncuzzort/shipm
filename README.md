@@ -336,9 +336,9 @@ The rules cost time as well: about 20 % more where a function writes a global va
 - CBMC has no body for `strtoul`, `strtoll` and `strtoull`, with the same effect.
 - An `extern inline` function is `unknown` when it is the one compared. As a helper it is fine.
 - `__attribute__((...))` between a function's return type and its name can be taken for the name, and what uses that function is then `unknown`.
-- A member name inside `offsetof` can be renamed with the old version's names, and the file then does not compile.
 - A type spelled another way (`struct S` to a typedef of it) counts as a changed signature, and a structure whose tag differs between the versions gives CBMC's raw error as the reason.
 - A `main` that may end without a `return` is `unknown`.
+- A type inside a function that has the name of a function outside is taken for that function handed on, and finding no difference is `unknown`.
 - A function with long loops or heavy arithmetic can reach the time cap (120 seconds unless `--time-cap` sets another), and CBMC sometimes ends with an error of its own. Both are `unknown`, with that reason.
 - shipm's own memory has no cap, only that of its tools. It reads no source file over 32 MB, and one near that size makes it hold about 2 GB.
 

@@ -303,3 +303,58 @@ fn rename_changes_identifiers_and_nothing_else() {
         "void stand_in(const char *s);\nint f(int a) { if (!a) stand_in(\"fail\"); return failed(a); }\n"
     );
 }
+
+/// `#` marks the uses of the variable `N`, or of what hides it in a function:
+/// those get the new name. Every other `N` is a tag, a member, a label or an
+/// attribute, which C looks up elsewhere.
+#[test]
+fn every_ordinary_use_of_a_name_is_renamed_and_no_other() {
+    let rows = [
+        "int f(void) { typedef char N#[3]; N# x, *y; return sizeof(N#) + sizeof N# + _Alignof(N#); }",
+        "int f(int a) { typedef char N#; N# x = (N#)a; return (N#)(a) + *(N# *)&x + _Generic(a, N#: 1, N# *: 2, default: 3); }",
+        "int f(int a) { __typeof__(N#) x; for (N# i;;) return (N#) & a; }",
+        "int f(int a) { return ((N#) - a) * ((N#) + a) + __builtin_types_compatible_p(N#, int); }",
+        "struct N { int a; }; int f(struct N *p) { enum N *q; return sizeof(struct N) + p->a + N#; }",
+        "struct __attribute__((packed)) N { int a; }; struct\n# 3 \"x.h\"\nN v;",
+        "struct s { int N, *M; __typeof__(N#) N[N#]; int N : 3; }; int f(struct s *p) { return p->N + (*p).N + p[N#].N; }",
+        "int f(void) { struct s j = { .N = N#, .N.x[N#].N = 2 }, k = { N: N#, id: 2 }; return N# ? N# : N#; }",
+        "int f(void) { return __builtin_offsetof(struct s, N) + __builtin_offsetof(s_t, N[N#].N[N#]) + N#; }",
+        "int f(void) { return __builtin_offsetof(__typeof__(g(N#, N#)), a.N) + __builtin_offsetof(__typeof__(*(struct N *)0), N); }",
+        "int f(void) { return __builtin_offsetof(struct s, a[__builtin_offsetof(struct N, N) + N#].N) + g(1, N#); }",
+        "int offsetof(int, int); int f(int a) { return offsetof(a, N#); }",
+        "int f(int a) { if (a) goto N; return N#; N: switch (a) { case N#: return a ? N# : 2; } return 1; }",
+        "int v __attribute__((N, N(1), aligned(N#))); struct __attribute__((__N, N)) s { int a; } w = { N# };",
+        "int f(int a) { __asm__(\"%[N]\" : [N] \"=r\" (N#) : \"0\" (N#)); return a; }",
+        "int f(int N#) { enum { M = N# }; return N#; } int g(int a) { enum { N# = 3 }; return a + N#; }",
+    ];
+    for row in rows {
+        let src = format!("int N#;\n{row}\n");
+        let renamed = unit(&src.replace('#', "").replace("\n 3 ", "\n# 3 ")).with_suffix("_old", &set(&["N"]));
+        let renamed = renamed.replace("f_old", "f").replace("g_old", "g");
+        assert_eq!(renamed, src.replace("N#", "N_old"), "{row}");
+    }
+}
+
+#[test]
+fn a_member_in_offsetof_is_no_use_of_the_variable() {
+    let u = unit(
+        "int wq, at;\n\
+         int f(void) { return __builtin_offsetof(struct job, wq); }\n\
+         int g(void) { return __builtin_offsetof(struct job, wq[at]); }\n\
+         int h(void) { typedef int wq; return (wq)(1); }\n",
+    );
+    assert_eq!(u.reachable("f").globals, set(&[]));
+    assert_eq!(u.reachable("g").globals, set(&["at"]));
+    // A type could be the variable: it counts as one.
+    assert_eq!(u.reachable("h").globals, set(&["wq"]));
+    assert!(!u.names_used("f").contains("wq"));
+}
+
+#[test]
+fn a_type_that_hides_a_function_is_renamed_with_it() {
+    let src = "void exit(int); int f(void) { typedef char exit[3]; struct exit *p; exit x; return sizeof(exit); }";
+    assert_eq!(
+        unit(src).rename("exit", "bye"),
+        "void bye(int); int f(void) { typedef char bye[3]; struct exit *p; bye x; return sizeof(bye); }"
+    );
+}

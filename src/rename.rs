@@ -13,6 +13,7 @@ use anyhow::Result;
 use tree_sitter::{Node, Tree};
 
 use crate::cfuncs::{file_scope_items, function_name, next_node, parse};
+use crate::facts::members_named_by_offsetof;
 
 pub use crate::names::OLD_SUFFIX;
 
@@ -41,6 +42,17 @@ struct Span {
     end: usize,
 }
 
+/// A word that C looks up among the ordinary names: those of variables,
+/// functions, typedefs and enum constants. Tags, members, labels and the names
+/// of attributes are looked up elsewhere, and are not among these.
+#[derive(Debug, Clone, Copy)]
+struct Word {
+    span: Span,
+    /// It stands where a type does, and nothing at file scope that is a
+    /// function or a variable has its name.
+    is_type: bool,
+}
+
 #[derive(Debug)]
 struct FnDef {
     name: String,
@@ -52,9 +64,11 @@ struct FnDef {
 #[derive(Debug)]
 pub struct Unit {
     text: String,
-    /// Every `identifier` node, in source order. `field_identifier`,
-    /// `type_identifier` and `statement_identifier` are other kinds.
-    idents: Vec<Span>,
+    /// Every ordinary name, in source order. A function can give a type of its
+    /// own the name of a variable outside, and `sizeof(size)` does not say
+    /// which one it means. All of them get the new name, so each still means
+    /// what it did.
+    words: Vec<Word>,
     /// File-scope function definitions, in source order.
     functions: Vec<FnDef>,
     /// Where in `functions` each name stands.
@@ -81,14 +95,38 @@ impl Unit {
     pub fn from_tree(text: String, tree: &Tree) -> Unit {
         let src = text.as_bytes();
 
-        let mut idents = Vec::new();
+        let mut words = Vec::new();
         let mut aliased = Vec::new();
+        let members = members_named_by_offsetof(&text);
+        // Where the names of attributes begin. Found from the attribute down:
+        // the cursor counts its depth anew each time it is asked, which takes
+        // hours in code that is nested deep enough.
+        let mut attributes = HashSet::new();
         let mut cursor = tree.walk();
         while next_node(&mut cursor, false) {
             let node = cursor.node();
-            if node.kind() == "identifier" {
-                idents.push(Span { start: node.start_byte(), end: node.end_byte() });
-                aliased.extend(alias_target(node, src).map(|t| Span { start: t.start_byte(), end: t.end_byte() }));
+            let span = Span { start: node.start_byte(), end: node.end_byte() };
+            let is_type = match node.kind() {
+                "attribute_specifier" => {
+                    attributes.extend(attribute_names(node));
+                    continue;
+                }
+                "identifier" => {
+                    aliased.extend(alias_target(node, src).map(|t| Span { start: t.start_byte(), end: t.end_byte() }));
+                    let is_symbol = cursor.field_name() == Some("symbol");
+                    if attributes.contains(&span.start) || is_symbol || members.contains(&span.start) {
+                        continue;
+                    }
+                    false
+                }
+                "type_identifier" if cursor.field_name() != Some("name") => true,
+                // The parser takes any `offsetof(a, b)` for the macro of that
+                // name. A unit is preprocessed, so there it is a function.
+                "field_identifier" if cursor.field_name() == Some("member") => false,
+                _ => continue,
+            };
+            if !is_tag(&text, span.start) {
+                words.push(Word { span, is_type });
             }
         }
 
@@ -103,9 +141,14 @@ impl Unit {
             by_name.entry(f.name.clone()).or_default().push(i);
         }
 
+        for word in words.iter_mut().filter(|w| w.is_type) {
+            let name = &text[word.span.start..word.span.end];
+            word.is_type = !by_name.contains_key(name) && !variables.contains_key(name);
+        }
+
         Unit {
             text,
-            idents,
+            words,
             functions: index.functions,
             by_name,
             variables,
@@ -263,7 +306,8 @@ impl Unit {
         let mut out = String::with_capacity(self.text.len() + self.text.len() / 8);
         let mut last = 0;
         let mut current = 0; // index of the first function not ending before this identifier
-        let mut names: Vec<&Span> = self.idents.iter().chain(&self.aliased).collect();
+        let words = self.words.iter().filter(|w| !w.is_type).map(|w| &w.span);
+        let mut names: Vec<&Span> = words.chain(&self.aliased).collect();
         names.sort_by_key(|s| s.start);
         for ident in names {
             let id = &self.text[ident.start..ident.end];
@@ -301,7 +345,7 @@ impl Unit {
         }
         let mut out = String::with_capacity(self.text.len());
         let mut last = 0;
-        for ident in &self.idents {
+        for ident in self.words.iter().map(|w| w.span) {
             let Some(to) = to.get(&self.text[ident.start..ident.end]) else { continue };
             out.push_str(&self.text[last..ident.start]);
             out.push_str(to);
@@ -331,11 +375,11 @@ impl Unit {
         out
     }
 
-    /// The identifiers inside `span`, from the sorted identifier list.
-    fn idents_in(&self, span: Span) -> &[Span] {
-        let from = self.idents.partition_point(|i| i.start < span.start);
-        let to = self.idents.partition_point(|i| i.start < span.end);
-        &self.idents[from..to]
+    /// The ordinary names inside `span`, those of types left out.
+    fn idents_in(&self, span: Span) -> impl Iterator<Item = &Span> {
+        let from = self.words.partition_point(|w| w.span.start < span.start);
+        let to = self.words.partition_point(|w| w.span.start < span.end);
+        self.words[from..to].iter().filter(|w| !w.is_type).map(|w| &w.span)
     }
 }
 
@@ -413,6 +457,34 @@ impl Index {
                 self.definitions.entry(name).or_insert_with(|| format!("{} {declarator};", prefix.trim()));
             }
         }
+    }
+}
+
+/// Where the names of the attributes in `specifier` begin: each item of its
+/// list, or what that item calls.
+fn attribute_names(specifier: Node) -> Vec<usize> {
+    let Some(list) = specifier.named_child(0) else { return Vec::new() };
+    let mut cursor = list.walk();
+    let name = |item: Node| item.child_by_field_name("function").unwrap_or(item).start_byte();
+    list.named_children(&mut cursor).map(name).collect()
+}
+
+/// Whether the word at `start` stands behind `struct`, `union` or `enum`. The
+/// parser loses sight of that where a line marker stands between the two, and
+/// in `__builtin_offsetof(struct job, ...)`.
+fn is_tag(src: &str, start: usize) -> bool {
+    let mut before = &src[..start];
+    loop {
+        let code = before.trim_end();
+        let line = match before[code.len()..].contains('\n') {
+            true => code.rfind('\n').map_or(0, |at| at + 1),
+            false => code.len(),
+        };
+        if !code[line..].trim_start().starts_with('#') {
+            let word = code.rfind(|c: char| !c.is_ascii_alphanumeric() && c != '_').map_or(0, |at| at + 1);
+            return matches!(&code[word..], "struct" | "union" | "enum");
+        }
+        before = &code[..line];
     }
 }
 

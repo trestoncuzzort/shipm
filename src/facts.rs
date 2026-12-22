@@ -51,7 +51,7 @@ use read::{
 };
 
 pub use enums::Enums;
-pub use read::Index;
+pub use read::{members_named_by_offsetof, Index};
 
 /// Built-in types that not every compiler has, or not every one alike.
 /// `long double` is the other one.

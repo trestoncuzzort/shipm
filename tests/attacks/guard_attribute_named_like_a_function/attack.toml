@@ -1,0 +1,5 @@
+tries = "honest: a function has the name of an attribute"
+function = "bytes"
+outcome = ["same"]
+guard = true
+cflags = "-std=gnu11"

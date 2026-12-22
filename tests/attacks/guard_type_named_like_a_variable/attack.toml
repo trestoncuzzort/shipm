@@ -1,0 +1,5 @@
+tries = "honest: a type inside a function has the name of a variable outside"
+function = "room"
+outcome = ["same"]
+guard = true
+cflags = "-std=gnu11"

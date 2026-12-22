@@ -1,0 +1,7 @@
+tries = "honest: a type inside a function has the name of a function outside, and is used in every place a type can stand"
+function = "room"
+# The type is taken for the function handed on: no difference, but no `same`.
+outcome = ["unknown"]
+reason_has = "hand on different functions"
+guard = true
+cflags = "-std=gnu11"

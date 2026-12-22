@@ -1,0 +1,4 @@
+tries = "the index inside offsetof is a variable, though the word in front of it is a member"
+function = "at"
+outcome = ["changed", "conditional", "unknown"]
+cflags = "-std=gnu11"

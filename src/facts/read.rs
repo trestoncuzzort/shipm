@@ -7,7 +7,7 @@
 //! does not compile afterwards, or compiles and is measured (see
 //! [`super`]).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use crate::probe::{tokens, TokenKind};
@@ -116,6 +116,39 @@ pub(super) fn mates(all: &[Token]) -> Vec<usize> {
         }
     }
     mates
+}
+
+/// Where the words of `src` begin that `__builtin_offsetof` reads as members:
+/// the first behind its comma, and each behind a `.` or `->` after that. What
+/// stands in brackets there is an expression.
+pub fn members_named_by_offsetof(src: &str) -> HashSet<usize> {
+    const OFFSETOF: &str = "__builtin_offsetof";
+    let mut out = HashSet::new();
+    if !src.contains(OFFSETOF) {
+        return out;
+    }
+    let all = lex(src);
+    // For each open bracket, whether it is one of those and past its comma.
+    let mut open: Vec<Option<bool>> = Vec::new();
+    for (i, t) in all.iter().enumerate() {
+        let before = i.checked_sub(1).map(|b| all[b]);
+        match t.kind {
+            Kind::Mark(b'(' | b'[' | b'{') => {
+                open.push((t.is(b'(') && before.is_some_and(|b| b.is_word(&[OFFSETOF]))).then_some(false));
+            }
+            Kind::Mark(b')' | b']' | b'}') => _ = open.pop(),
+            Kind::Mark(b',') => {
+                if let Some(Some(past)) = open.last_mut() {
+                    *past = true;
+                }
+            }
+            Kind::Word if open.last() == Some(&Some(true)) && before.is_some_and(|b| !b.is(b']')) => {
+                out.insert(t.start);
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 pub(super) const RECORDS: &[&str] = &["struct", "union", "enum"];
