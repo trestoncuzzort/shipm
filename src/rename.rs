@@ -92,12 +92,22 @@ impl Unit {
         &self.text
     }
 
-    /// How often `name` is written as an identifier in the definition of
-    /// `function`, the name it defines aside.
-    pub fn mentions(&self, function: &str, name: &str) -> usize {
-        let defs = self.functions.iter().filter(|f| f.name == function);
-        let written = defs.flat_map(|f| self.idents_in(f.span)).filter(|i| &self.text[i.start..i.end] == name).count();
-        written.saturating_sub(usize::from(function == name))
+    /// How often each identifier is written in the definitions of
+    /// `functions`, a definition's own name not counted where it is defined.
+    pub fn mentions(&self, functions: &BTreeSet<String>) -> HashMap<&str, usize> {
+        let mut count: HashMap<&str, usize> = HashMap::new();
+        for def in self.functions.iter().filter(|f| functions.contains(&f.name)) {
+            let mut own = false;
+            for ident in self.idents_in(def.span) {
+                let name = &self.text[ident.start..ident.end];
+                if name == def.name && !own {
+                    own = true;
+                    continue;
+                }
+                *count.entry(name).or_default() += 1;
+            }
+        }
+        count
     }
 
     /// File-scope variables this unit defines. The old copy renames these

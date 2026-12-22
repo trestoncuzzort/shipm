@@ -1,0 +1,4 @@
+tries = "an asm label makes an outside log call a call to a function of the same file, which keeps the line"
+function = "pick"
+outcome = ["unknown"]
+reason_has = "__LINE__"

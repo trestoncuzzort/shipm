@@ -99,6 +99,9 @@ fn any_other_use_is_a_dependence() {
         ("char pad[$L + 1]; return sizeof(pad);", "__LINE__"),
         ("return name[0];", "__FILE__"),
         ("const char *cut = strrchr($F, '/'); if (cut) return 1;", "__FILE__"),
+        ("char *(*strrchr)(const char *, int) = look; put(strrchr($F, '/'), 1, \"x\");", "__FILE__"),
+        ("cut(strrchr($F, '/')); cut($F);", "__FILE__"),
+        ("cut($F); cut(strrchr($F, '/'));", "__FILE__"),
         ("return g();", "__LINE__"),
         ("return ((((($L)))));", "__LINE__"),
     ] {
@@ -106,6 +109,8 @@ fn any_other_use_is_a_dependence() {
             "{HEAD}static const char name[] = $F;\nstatic int seen;\nstatic void keep(int l) {{ seen = l; }}\n\
              static void read_va(int n, ...) {{ __builtin_va_list ap; __builtin_va_start(ap, n); \
              seen = __builtin_va_arg(ap, int); }}\n\
+             static char *look(const char *s, int c) {{ seen = s[c]; return 0; }}\n\
+             static void cut(const char *s) {{ if (s) put(s, 1, \"y\"); }}\n\
              static int g(void) {{ return $L; }}\nint f(int a) {{ {body} return a; }}\n"
         );
         let said = why(&code).unwrap_or_else(|| panic!("no dependence seen: {body}"));
@@ -172,6 +177,22 @@ fn names_made_from_the_line() {
     let other = "int f(void) { int t_12 = 1; { int t_13 = 2; return t_12; } }";
     let shadowed = pair(checked, other);
     assert!(depends("f", &shadowed, &shadowed).is_some());
+}
+
+/// The reason ends up in the receipt, which must be the same in every run.
+#[test]
+fn reasons_do_not_vary() {
+    let other: String = (0..40).map(|i| format!("int b{i};\n")).collect();
+    let uses: String = (0..40).map(|i| format!("extern int b{i};\n")).collect();
+    let sum: String = (0..40).map(|i| format!(" + b{i}")).collect();
+    let body = format!("int f(int a) {{ return a{sum}; }}\nconst char *g(void) {{ return \"#\"; }}\n");
+    let say = || {
+        let unit = pair(&format!("{uses}{body}"), &format!("{other}{body}"));
+        assert_eq!(depends("g", &unit, &unit), None);
+        depends("f", &unit, &unit).unwrap()
+    };
+    let first = say();
+    assert!((0..10).all(|_| say() == first));
 }
 
 /// Where the preprocessor chose other code, what holds it or uses what it

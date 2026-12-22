@@ -17,7 +17,7 @@
 //! What is not recognised counts as a use, so a gap here costs an answer and
 //! never gives a wrong `same`.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use anyhow::Result;
 use tree_sitter::Node;
@@ -79,20 +79,22 @@ fn mixed(name: &str, old: &ParsedUnit, new: &ParsedUnit) -> Option<String> {
     if old.probe.handed.is_empty() && new.probe.handed.is_empty() {
         return None;
     }
-    let reached = [old, new].map(|unit| (unit, unit.unit.reachable(name).functions));
-    let mut values: BTreeMap<&(String, usize), BTreeSet<&String>> = BTreeMap::new();
-    for (unit, functions) in &reached {
+    // For each version, how often the function and what it reaches name each
+    // function, and how many of those calls hand it a value.
+    type Given<'u> = (BTreeSet<&'u String>, [usize; 2]);
+    let mut values: BTreeMap<&(String, usize), Given> = BTreeMap::new();
+    let mut named = Vec::new();
+    for (version, unit) in [old, new].into_iter().enumerate() {
+        let functions = unit.unit.reachable(name).functions;
         for (key, handed) in functions.iter().filter_map(|f| unit.probe.handed.get(f)).flatten() {
-            values.entry(key).or_default().extend(&handed.values);
+            let (given, calls) = values.entry(key).or_default();
+            given.extend(&handed.values);
+            calls[version] += handed.calls.len();
         }
+        named.push(unit.unit.mentions(&functions));
     }
-    for (key, given) in &values {
-        let everywhere = reached.iter().all(|(unit, functions)| {
-            functions.iter().all(|f| {
-                let calls = unit.probe.handed.get(f).and_then(|h| h.get(key)).map_or(0, |h| h.calls.len());
-                unit.unit.mentions(f, &key.0) == calls
-            })
-        });
+    for (key, (given, calls)) in &values {
+        let everywhere = (0..2).all(|v| named[v].get(key.0.as_str()).copied().unwrap_or(0) == calls[v]);
         if given.len() > 1 || !everywhere {
             let value = given.first().and_then(|v| v.split(' ').next()).unwrap_or_default();
             return Some(format!(
@@ -318,10 +320,16 @@ struct Reader<'a, 't> {
     items: Vec<Node<'t>>,
     /// The item that defines each function.
     defined: HashMap<String, usize>,
+    functions: HashMap<&'a str, &'a CFunction>,
     prototypes: HashMap<&'a str, &'a CFunction>,
     /// Answers already found, by function and name.
-    carried: HashMap<(usize, String, bool), bool>,
+    carried: HashMap<(usize, String, [bool; 3]), bool>,
     only_called: HashMap<(usize, String), bool>,
+    /// For each variadic function of the unit, whether it or one it reaches
+    /// reads its own arguments.
+    reads_variadic: HashMap<String, bool>,
+    /// Names in declarations that [`Reader::is_relabelled`] distrusts.
+    relabelled: Option<HashSet<String>>,
     steps: usize,
     depth: usize,
     /// File-scope variables that hold a value: the item, and the value.
@@ -341,15 +349,19 @@ impl<'a, 't> Reader<'a, 't> {
                 defined.insert(name, i);
             }
         }
-        let prototypes = unit.prototypes.iter().map(|p| (p.name.as_str(), p)).collect();
+        let by_name = |list: &'a [CFunction]| list.iter().map(|f| (f.name.as_str(), f)).collect();
+        let (functions, prototypes) = (by_name(&unit.functions), by_name(&unit.prototypes));
         Reader {
             unit,
             src,
             items,
             defined,
+            functions,
             prototypes,
             carried: HashMap::new(),
             only_called: HashMap::new(),
+            reads_variadic: HashMap::new(),
+            relabelled: None,
             steps: 0,
             depth: 0,
             globals: Vec::new(),
@@ -406,8 +418,8 @@ impl<'a, 't> Reader<'a, 't> {
             their_to -= 1;
         }
         let squeezed = |s: &str| tokens(s).map(|t| t.text).collect::<Vec<_>>().join(" ");
-        let mut functions: HashMap<String, usize> = HashMap::new();
-        let mut rest: HashMap<String, usize> = HashMap::new();
+        let mut functions: BTreeMap<String, usize> = BTreeMap::new();
+        let mut rest: BTreeMap<String, usize> = BTreeMap::new();
         for (i, item) in theirs.iter().enumerate().take(their_to).skip(from) {
             match function_name(*item, plain.as_bytes()).filter(|_| item.kind() == "function_definition") {
                 Some(name) => functions.insert(name, i),
@@ -437,10 +449,10 @@ impl<'a, 't> Reader<'a, 't> {
 
     /// Marks what `item` (of the text `src`) declares.
     fn flaw(&mut self, item: Node, src: &str, how: How, name: &'static str) {
-        let names = if src[item.byte_range()].contains('#') { None } else { declared(item, src) };
-        match names {
+        // A pragma inside a function can act on what follows it too.
+        let directive = matches!(how, How::Tested) && tokens(&src[item.byte_range()]).any(|t| t.text == "#");
+        match declared(item, src).filter(|_| !directive) {
             Some(names) => self.flawed.extend(names.into_iter().map(|n| (n, how, name))),
-            // A pragma, say: it acts on all that follows.
             None => self.out.everything = Some(reason(how, name, None)),
         }
     }
@@ -468,6 +480,10 @@ impl<'a, 't> Reader<'a, 't> {
             let carry = Carry { own: String::new(), text, whole: text, boxed: false, form: v.name.to_string() };
             if !self.passes(i, v.start, v.end, &carry, v.name) {
                 self.marked.insert(i);
+                let in_directive = |path: Vec<Node>| path.iter().any(|n| n.kind().starts_with("preproc"));
+                if self.path(i, v.start, v.end).is_some_and(in_directive) {
+                    self.out.everything = Some(reason(How::Used, v.name, None));
+                }
                 self.flaw(item, self.src, How::Used, v.name);
             }
         }
@@ -728,9 +744,10 @@ impl<'a, 't> Reader<'a, 't> {
                     parent.named_child_count() == 1
                 }
                 "argument_list" if text && !measured && i > 1 && self.text_function(path[i - 2]) => {
-                    let on = self.constant_beside(parent, child, &v.own);
+                    let name = path[i - 2].child_by_field_name("function").map_or("", |f| self.text(f));
+                    let on = self.is_only_called(item, name) && self.constant_beside(parent, child, &v.own);
                     if on {
-                        measured = self.text(path[i - 2]).trim_start_matches("__builtin_").starts_with("strlen");
+                        measured = name.ends_with("strlen");
                         i -= 1;
                     }
                     on
@@ -837,10 +854,11 @@ impl<'a, 't> Reader<'a, 't> {
         }
         let inside = self.defined.get(callee).copied();
         let function = match inside {
-            Some(_) => self.unit.functions.iter().find(|f| f.name == callee),
+            Some(_) => self.functions.get(callee).copied(),
             None => {
                 let one = BTreeSet::from([callee.to_string()]);
-                self.prototypes.get(callee).copied().filter(|_| !stubs::outside_functions(&one, &one).is_empty())
+                let outside = !stubs::outside_functions(&one, &one).is_empty() && !self.is_relabelled(callee);
+                self.prototypes.get(callee).copied().filter(|_| outside)
             }
         };
         let Some(function) = function else { return false };
@@ -848,7 +866,12 @@ impl<'a, 't> Reader<'a, 't> {
             // Behind `...` nothing is compared, and code of the unit reads it
             // only with va_arg.
             let variadic = function.params.last().is_some_and(|p| p.type_text == "...");
-            return variadic && (inside.is_none() || !self.unit.unit.names_used(callee).contains("__builtin_va_arg"));
+            if inside.is_none() || !variadic {
+                return variadic;
+            }
+            let unit = &self.unit.unit;
+            let reads = || unit.names_used(callee).contains("__builtin_va_arg");
+            return !*self.reads_variadic.entry(callee.to_string()).or_insert_with(reads);
         };
         let compared = matches!(self.unit.types.classify(&param.type_text), Kind::Int { .. } | Kind::Float { .. });
         if compared {
@@ -870,10 +893,35 @@ impl<'a, 't> Reader<'a, 't> {
         }
     }
 
+    /// Whether a declaration gives `callee` the linker name of a function of
+    /// this unit (`void log_line(int) __asm__("look")`), or one written with
+    /// escapes. The C library's headers do it with names of its own.
+    fn is_relabelled(&mut self, callee: &str) -> bool {
+        if self.relabelled.is_none() {
+            let mut found = HashSet::new();
+            for item in self.items.iter().filter(|n| n.kind() != "function_definition") {
+                let text = &self.src[item.byte_range()];
+                if !text.contains("asm") {
+                    continue;
+                }
+                let label: String = tokens(text)
+                    .skip_while(|t| !matches!(t.text, "asm" | "__asm" | "__asm__"))
+                    .filter(|t| t.kind == TokenKind::Text)
+                    .map(|t| t.text.trim_matches('"'))
+                    .collect();
+                if label.contains('\\') || self.defined.contains_key(&label) {
+                    found.extend(words(*item, self.src));
+                }
+            }
+            self.relabelled = Some(found);
+        }
+        self.relabelled.as_ref().is_some_and(|names| names.contains(callee))
+    }
+
     /// Whether every use of the variable or parameter `v.own` in the function
     /// `item` only hands it on.
     fn carries(&mut self, item: usize, v: &Carry, name: &'static str) -> bool {
-        let key = (item, v.own.clone(), v.text);
+        let key = (item, v.own.clone(), [v.text, v.whole, v.boxed]);
         if let Some(known) = self.carried.get(&key) {
             return *known;
         }
@@ -964,9 +1012,9 @@ impl<'a, 't> Reader<'a, 't> {
         }
         let mut seen: HashSet<String> = HashSet::new();
         // (name, how, macro, the first name it was reached through)
-        let mut queue: Vec<(String, How, &'static str, Option<String>)> =
+        let mut queue: VecDeque<(String, How, &'static str, Option<String>)> =
             self.flawed.iter().map(|(n, how, name)| (n.clone(), *how, *name, None)).collect();
-        while let Some((flawed, how, name, through)) = queue.pop() {
+        while let Some((flawed, how, name, through)) = queue.pop_front() {
             if !seen.insert(flawed.clone()) {
                 continue;
             }
