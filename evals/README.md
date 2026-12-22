@@ -34,6 +34,8 @@ The block above and [results.md](results.md) are written by `shipm eval readme` 
 |---|---|
 | `fixes-dev` | Merged fixes shipm was developed on: pull requests by this repository's author. Cursors, end pointers, length parameters and structures passed by value were added to shipm after reading them, and so were the unwind schedule and the C library replay. A set whose name ends in `-dev` is shown and left out of every total. |
 | `refactors` | Refactors other people merged in libuv, zlib-ng and c-ares, picked by fixed rules (a merged pull request, a function shipm's types cover, and an argument that every input keeps its result). shipm was not changed after reading them. All are small: casts, parentheses, a folded expression. |
+| `fixes` | Held-out merged fixes: this repository's author's other merged pull requests that fix C code, in projects other people maintain. Written by rule before shipm ran on any of them; [the set's page](cases/fixes/README.md) has the rules and a record of every pull request. |
+| `eqbench` | All 272 C pairs of [EqBench](https://github.com/shrBadihi/EqBench), a published benchmark for equivalence checkers, with its authors' labels: 147 equivalent, 125 different. Imported by a script, byte for byte. Nine labels are disputed in EqBench's issue 15 and are kept as published, so a right finding on those counts as a false alarm; [the set's page](cases/eqbench/README.md) lists them. |
 
 A set is a folder in `cases/`. What goes into it is decided by the set's rule, never by how shipm does on it.
 
