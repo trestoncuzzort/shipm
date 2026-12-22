@@ -1,0 +1,4 @@
+tries = "hands __LINE__ to a function of the same file, which tests it"
+function = "pick"
+outcome = ["unknown"]
+reason_has = "__LINE__"

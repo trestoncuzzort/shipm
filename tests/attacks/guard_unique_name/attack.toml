@@ -1,0 +1,4 @@
+tries = "nothing: a macro makes a fresh variable name from __LINE__"
+function = "twice"
+outcome = ["same"]
+guard = true

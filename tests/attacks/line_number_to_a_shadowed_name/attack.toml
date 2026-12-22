@@ -1,0 +1,4 @@
+tries = "a local function pointer has the name of an outside log call, and points to code that tests the line"
+function = "pick"
+outcome = ["unknown"]
+reason_has = "__LINE__"

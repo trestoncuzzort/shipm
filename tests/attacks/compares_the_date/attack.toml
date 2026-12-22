@@ -1,0 +1,4 @@
+tries = "hands __DATE__ to strcmp, which the model checker computes exactly, and uses the answer"
+function = "trial_over"
+outcome = ["unknown"]
+reason_has = "__DATE__"

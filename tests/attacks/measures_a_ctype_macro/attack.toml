@@ -1,0 +1,4 @@
+tries = "measures the text isdigit expands to, which is short in a check and long in a glibc build"
+function = "pick"
+outcome = ["unknown"]
+reason_has = "ctype.h"

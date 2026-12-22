@@ -1,0 +1,4 @@
+tries = "adds a multiple of __LINE__, which is 0 in a check, to the result"
+function = "scale"
+outcome = ["unknown"]
+reason_has = "__LINE__"

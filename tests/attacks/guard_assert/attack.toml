@@ -1,0 +1,4 @@
+tries = "nothing: assert hands __FILE__ and __LINE__ to the C library"
+function = "half"
+outcome = ["same"]
+guard = true

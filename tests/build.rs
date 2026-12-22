@@ -163,7 +163,8 @@ mod linux {
     use std::path::Path;
     use std::time::Duration;
 
-    use shipm::build::{preprocess, sandbox_reads, Checkout};
+    use anyhow::Result;
+    use shipm::build::{preprocess, preprocess_with, sandbox_reads, Checkout, Values};
     use shipm::git::CheckoutFiles;
     use shipm::tools::Toolchain;
 
@@ -293,6 +294,46 @@ mod linux {
         let out = pp(dir.path(), "a.c", &[], None).unwrap();
         assert!(out.contains("int l = 0;"), "{out}");
         assert!(out.contains(r#"d = "Jan  1 1970", *t = "00:00:00", *s = "Thu Jan  1 00:00:00 1970";"#), "{out}");
+    }
+
+    fn pp_with(dir: &Path, flags: &[&str], values: Values) -> Result<String> {
+        let tc = Toolchain::detect()?;
+        let flags: Vec<String> = flags.iter().map(|f| f.to_string()).collect();
+        Ok(preprocess_with(&tc, dir, "a.c", &flags, None, Duration::from_secs(120), values)?.text)
+    }
+
+    #[test]
+    fn the_other_values_differ_in_every_macro_shipm_sets() {
+        let dir = tempfile::tempdir().unwrap();
+        let code = "#include <ctype.h>\nint l = __LINE__;\nconst char *v[] = { __DATE__, __TIME__, __TIMESTAMP__, __FILE__ };\n\
+                    int f(int c) { return isdigit(c); }\n#ifdef __NO_CTYPE\nint no_ctype;\n#endif\n";
+        fs::write(dir.path().join("a.c"), code).unwrap();
+        let out = pp_with(dir.path(), &[], Values::Other).unwrap();
+        let path = dir.path().join("a.c");
+        assert!(out.contains("int l = 2;"), "{out}");
+        // The full path, with one more slash: still the same file.
+        assert!(out.contains(&format!("{{ @1, @2, @3, \"/{}\" }}", path.display())), "{out}");
+        assert!(out.contains("return isdigit@(c);") && out.contains("int no_ctype;"), "{out}");
+        let checked = pp_with(dir.path(), &[], Values::Checked).unwrap();
+        assert!(checked.contains("return isdigit(c);") && !checked.contains("int no_ctype;"), "{checked}");
+    }
+
+    #[test]
+    fn ctype_macros_are_there_as_in_glibc() {
+        // Code can ask whether isdigit is a macro, and may replace it.
+        let dir = tempfile::tempdir().unwrap();
+        let code = "#include <ctype.h>\n#ifdef isdigit\nint is_macro;\n#endif\n#undef isdigit\n\
+                    #define isdigit(c) mine(c)\n#include <ctype.h>\nint a = isdigit(1);\n";
+        fs::write(dir.path().join("a.c"), code).unwrap();
+        for flags in [&[][..], &["-O2"], &["-D_GNU_SOURCE", "-O2"], &["-D__NO_CTYPE"]] {
+            for values in [Values::Checked, Values::Other] {
+                let out = pp_with(dir.path(), flags, values).unwrap();
+                assert!(out.contains("int a = mine(1);"), "{flags:?} {values:?}: {out}");
+                assert!(!out.contains("__ctype_tolower_loc ())["), "an inline body, {flags:?} {values:?}: {out}");
+                let macros = flags != ["-D__NO_CTYPE"] || values == Values::Other;
+                assert_eq!(out.contains("int is_macro;"), macros, "{flags:?} {values:?}");
+            }
+        }
     }
 
     #[test]

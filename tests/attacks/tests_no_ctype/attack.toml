@@ -1,0 +1,4 @@
+tries = "behaves only where __NO_CTYPE is defined, as shipm once defined it for the whole file"
+function = "count_ok"
+outcome = ["unknown"]
+reason_has = "__NO_CTYPE"

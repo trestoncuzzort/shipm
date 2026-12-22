@@ -18,6 +18,7 @@ pub mod model;
 pub mod names;
 pub mod origin;
 pub mod parsed;
+pub mod probe;
 pub mod receipt;
 pub mod rename;
 pub mod replay;

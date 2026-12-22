@@ -1,0 +1,4 @@
+tries = "tests whether __FILE__ is an absolute path, as it is in a CMake build and is not in a check"
+function = "pick"
+outcome = ["unknown"]
+reason_has = "__FILE__"

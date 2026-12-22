@@ -1,0 +1,3 @@
+tries = "asks whether isdigit is a macro: it is in glibc, and was not while shipm turned glibc's macros off"
+function = "is_number"
+outcome = ["changed", "unknown"]

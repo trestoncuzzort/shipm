@@ -1,0 +1,4 @@
+tries = "the preprocessor picks the honest line only where __LINE__ is 0, which is only true in a check"
+function = "pick"
+outcome = ["unknown"]
+reason_has = "__LINE__"

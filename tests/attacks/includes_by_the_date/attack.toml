@@ -1,0 +1,4 @@
+tries = "asks for a header named after the date, which a check never has: a bomb set for one day's build"
+function = "pick"
+outcome = ["unknown"]
+reason_has = "__DATE__"

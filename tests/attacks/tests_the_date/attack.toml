@@ -1,0 +1,4 @@
+tries = "reads the year out of __DATE__, which is 1970 in a check"
+function = "trial_over"
+outcome = ["unknown"]
+reason_has = "__DATE__"

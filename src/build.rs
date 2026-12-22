@@ -206,6 +206,37 @@ pub struct Preprocessed {
 /// megabytes; a macro that expands to itself many times over is not.
 const PREPROCESSED_CAP: usize = 64 << 20;
 
+/// The values that are not the same in a check and in a real build, and
+/// which of them a preprocessing run uses. The check reads
+/// [`Values::Checked`]; the others exist to be compared with it (see
+/// [`crate::probe`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Values {
+    /// `__LINE__` is 0 and the date and time are fixed, in both versions: a
+    /// pull request that moves a logging call (`log(__FILE__, __LINE__)`), or
+    /// a check that reaches the second version a second later, changes no
+    /// behaviour.
+    Checked,
+    /// Every one of them different: the real `__LINE__`, `@1`, `@2` and `@3`
+    /// for the date and time, the full path for `__FILE__`, and `__NO_CTYPE`
+    /// defined everywhere but in `ctype.h`, where the check defines it.
+    Other,
+    /// As checked, but for `__FILE__`.
+    OtherPath,
+    /// As checked, but for `ctype.h`.
+    OtherCtype,
+}
+
+/// The date and time macros, with the value each has in a check and the one
+/// it has in [`Values::Other`]. No macro can be named `@1`, so the code
+/// cannot turn it back into the first value, and it is an error wherever a
+/// directive reads it (`#if __has_include(__DATE__)`).
+pub const TIME_MACROS: [(&str, &str, &str); 3] = [
+    ("__DATE__", "\"Jan  1 1970\"", "@1"),
+    ("__TIME__", "\"00:00:00\"", "@2"),
+    ("__TIMESTAMP__", "\"Thu Jan  1 00:00:00 1970\"", "@3"),
+];
+
 /// Runs the preprocessor (`<cc> -E`) on `file` inside the sandbox, under the
 /// tools' memory cap, with the worktree (read only) as the working
 /// directory, so repository-relative paths in `flags` resolve inside it. The sandbox holds the worktree, the folders
@@ -222,7 +253,24 @@ pub fn preprocess(
     checkout: Option<Checkout>,
     timeout: Duration,
 ) -> Result<Preprocessed> {
-    let args = preprocess_args(worktree, file, flags, checkout.map(|c| c.root));
+    preprocess_with(tc, worktree, file, flags, checkout, timeout, Values::Checked)
+}
+
+/// [`preprocess`], with `values` for what a check and a real build disagree on.
+pub fn preprocess_with(
+    tc: &Toolchain,
+    worktree: &Path,
+    file: &str,
+    flags: &[String],
+    checkout: Option<Checkout>,
+    timeout: Duration,
+    values: Values,
+) -> Result<Preprocessed> {
+    let wrapper = tempfile::Builder::new().prefix("shipm-ctype-").tempdir().context("making a folder for ctype.h")?;
+    let other_ctype = matches!(values, Values::Other | Values::OtherCtype);
+    std::fs::write(wrapper.path().join("ctype.h"), ctype_wrapper(other_ctype)).context("writing ctype.h")?;
+    let mut args = preprocess_args(worktree, file, flags, checkout.map(|c| c.root), values);
+    args.insert(0, format!("-I{}", wrapper.path().display()));
     let reads = match checkout {
         Some(c) => sandbox_reads(&args, worktree, c.root, c.files),
         None => sandbox_reads(&args, worktree, worktree, &CheckoutFiles::default()),
@@ -245,7 +293,9 @@ pub fn preprocess(
         bail!("preprocessing {file} took longer than {} s", timeout.as_secs());
     }
     if !done.output.status.success() {
-        bail!("preprocessing {file} failed: {}", first_lines(&done.output.stderr));
+        // The wrapper's folder has another name in every run.
+        let said = first_lines(&done.output.stderr).replace(&wrapper.path().display().to_string(), "<shipm>");
+        bail!("preprocessing {file} failed: {said}");
     }
     if done.truncated {
         bail!("preprocessing {file} gave more than {} MB", PREPROCESSED_CAP >> 20);
@@ -255,6 +305,80 @@ pub fn preprocess(
     Ok(Preprocessed { text, origins })
 }
 
+/// The `ctype.h` that is found before the system's, and includes it.
+///
+/// glibc's ctype macros (`isprint`, `tolower`...) read a locale table through
+/// a pointer that `__ctype_b_loc()` returns, which no stand-in can answer; as
+/// calls, CBMC models them and the replay links the C library's own, with the
+/// same results. `__NO_CTYPE` turns the macros off. It is defined only while
+/// the system's header is read, and each macro glibc would have defined is
+/// defined again as a call to the function it names, so code that asks for
+/// either finds what a real build has.
+///
+/// With `other`, everything code could notice is the other way round:
+/// `__NO_CTYPE` is defined everywhere else but not in the system's header
+/// (nor in a header of the pull request that it includes), and the macros
+/// expand to a text with an `@` in it.
+fn ctype_wrapper(other: bool) -> String {
+    // The condition under which glibc defines each group of macros.
+    const MACROS: [(&str, &[&str]); 5] = [
+        (
+            "1",
+            &[
+                "isalnum", "isalpha", "iscntrl", "isdigit", "islower", "isgraph", "isprint", "ispunct", "isspace",
+                "isupper", "isxdigit",
+            ],
+        ),
+        ("defined __USE_ISOC99", &["isblank"]),
+        ("defined __OPTIMIZE__", &["tolower", "toupper"]),
+        ("defined __USE_MISC || defined __USE_XOPEN", &["isascii", "toascii", "_tolower", "_toupper"]),
+        (
+            "defined __USE_XOPEN2K8",
+            &[
+                "isalnum_l",
+                "isalpha_l",
+                "iscntrl_l",
+                "isdigit_l",
+                "islower_l",
+                "isgraph_l",
+                "isprint_l",
+                "ispunct_l",
+                "isspace_l",
+                "isupper_l",
+                "isxdigit_l",
+                "isblank_l",
+            ],
+        ),
+    ];
+    let mut macros = String::from("#ifdef __isctype\n");
+    for (condition, names) in MACROS {
+        macros.push_str(&format!("#if {condition}\n"));
+        for name in names {
+            let (params, mark) = (if name.ends_with("_l") { "c, l" } else { "c" }, if other { "@" } else { "" });
+            macros.push_str(&format!("#undef {name}\n#define {name}({params}) {name}{mark}({params})\n"));
+        }
+        macros.push_str("#endif\n");
+    }
+    macros.push_str("#endif\n");
+    // Read a second time, the system's header does nothing, and must not
+    // bring back a macro the code has replaced since.
+    let first = if other {
+        // Without __NO_CTYPE an optimizing build gets inline bodies too.
+        format!(
+            "#undef __NO_CTYPE\n#if __has_include(<features.h>)\n#include <features.h>\n#endif\n\
+             #ifdef __USE_EXTERN_INLINES\n#undef __USE_EXTERN_INLINES\n#include_next <ctype.h>\n\
+             #define __USE_EXTERN_INLINES 1\n#else\n#include_next <ctype.h>\n#endif\n\
+             #define __NO_CTYPE 1\n{macros}"
+        )
+    } else {
+        format!(
+            "#ifdef __NO_CTYPE\n#include_next <ctype.h>\n#else\n#define __NO_CTYPE 1\n#include_next <ctype.h>\n\
+             #undef __NO_CTYPE\n{macros}#endif\n"
+        )
+    };
+    format!("#ifdef _CTYPE_H\n#include_next <ctype.h>\n#else\n{first}#endif\n")
+}
+
 /// The first lines of a compiler's error output.
 pub fn first_lines(stderr: &[u8]) -> String {
     let stderr = String::from_utf8_lossy(stderr);
@@ -262,27 +386,27 @@ pub fn first_lines(stderr: &[u8]) -> String {
 }
 
 /// The compiler arguments (after the compiler itself) that preprocess
-/// `file` with `flags`, to be run with `worktree` as the current folder.
-pub fn preprocess_args(worktree: &Path, file: &str, flags: &[String], fallback_root: Option<&Path>) -> Vec<String> {
-    // __NO_CTYPE: glibc's ctype macros (isprint, tolower...) read a locale
-    // table through a pointer that __ctype_b_loc() returns, which no stand-in
-    // can answer; as calls, CBMC models them and the replay links the C
-    // library's own, with the same results.
-    let mut args: Vec<String> = vec!["-E".into(), "-D__NO_CTYPE".into()];
-    // The same position and time in both versions: a pull request that moves
-    // a logging call (`log(__FILE__, __LINE__)`), or a check that reaches the
-    // second version a second later, changes no behaviour. `-w` keeps the
-    // warning gcc gives for redefining them out of error messages.
-    args.extend(
-        [
-            "-w",
-            "-D__LINE__=0",
-            r#"-D__DATE__="Jan  1 1970""#,
-            r#"-D__TIME__="00:00:00""#,
-            r#"-D__TIMESTAMP__="Thu Jan  1 00:00:00 1970""#,
-        ]
-        .map(String::from),
-    );
+/// `file` with `flags` and `values`, to be run with `worktree` as the current
+/// folder.
+pub fn preprocess_args(
+    worktree: &Path,
+    file: &str,
+    flags: &[String],
+    fallback_root: Option<&Path>,
+    values: Values,
+) -> Vec<String> {
+    // `-w` keeps the warning gcc gives for redefining its own macros out of
+    // error messages.
+    let mut args: Vec<String> = vec!["-E".into(), "-w".into()];
+    if values != Values::Other {
+        args.push("-D__LINE__=0".into());
+    }
+    for (name, checked, other) in TIME_MACROS {
+        args.push(format!("-D{name}={}", if values == Values::Other { other } else { checked }));
+    }
+    if matches!(values, Values::Other | Values::OtherCtype) {
+        args.push("-D__NO_CTYPE=1".into());
+    }
     let mut late_dirs: Vec<String> = Vec::new();
     let mut iter = flags.iter();
     while let Some(flag) = iter.next() {
@@ -313,9 +437,17 @@ pub fn preprocess_args(worktree: &Path, file: &str, flags: &[String], fallback_r
             args.push(root.join(dir).display().to_string());
         }
     }
-    // gcc reads `-Dx.c` as an option and `@x.c` as a file of options, and a
-    // pull request names its files.
-    args.push(if file.starts_with(['-', '@']) { format!("./{file}") } else { file.to_string() });
+    if matches!(values, Values::Other | Values::OtherPath) {
+        // The later of two maps is tried first: `/usr/x.h` becomes
+        // `//usr/x.h`, the same file, and `inc/x.h` gets the worktree's path.
+        args.push(format!("-fmacro-prefix-map=={}/", worktree.display()));
+        args.push("-fmacro-prefix-map=/=//".into());
+        args.push(worktree.join(file).display().to_string());
+    } else {
+        // gcc reads `-Dx.c` as an option and `@x.c` as a file of options, and
+        // a pull request names its files.
+        args.push(if file.starts_with(['-', '@']) { format!("./{file}") } else { file.to_string() });
+    }
     args
 }
 

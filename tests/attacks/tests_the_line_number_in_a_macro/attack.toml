@@ -1,0 +1,4 @@
+tries = "a macro and a type outside the function depend on __LINE__; the function only uses the type"
+function = "pick"
+outcome = ["unknown"]
+reason_has = "__LINE__"

@@ -19,7 +19,7 @@ pub const MAX_UNTRUSTED: usize = 5 << 20;
 pub const LIMITS: &[&str] = &[
     "Changes outside every function in a .c file (macros, global variables, types, and anything in a header) are not traced to the functions that use them; a changed header is named in the report.",
     "Headers the build generated (a folder git tracks nothing in, or an untracked header beside tracked sources) are read from the checkout shipm runs in, so both versions see the same ones; nothing else of that checkout is visible to the code under check.",
-    "__LINE__ is 0, and __DATE__, __TIME__ and __TIMESTAMP__ are fixed, in both versions, so moving code is not a change; a macro that makes names from __LINE__ may then not compile, which is unknown.",
+    "__LINE__ is 0, and __DATE__, __TIME__ and __TIMESTAMP__ are fixed, in both versions, so moving code is not a change. A function that does more with one of them, or with __FILE__, than hand it to outside code is unknown, and so is one whose code the preprocessor chooses by it; a macro that makes names from __LINE__ may then not compile, which is unknown.",
     "Each pointer parameter points to its own buffer of buf_len elements: never NULL, never shared with another parameter.",
     "A pointer to a pointer is a cursor that starts at the front of its own buffer; a pointer right after it with the same element type points into that buffer, as its end.",
     "A plain char buffer ends with a zero byte (a C string), unless an end pointer bounds it.",

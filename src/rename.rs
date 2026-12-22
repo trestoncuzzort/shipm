@@ -88,6 +88,18 @@ impl Unit {
         Unit { text, idents, functions: index.functions, variables, defined, linkage: index.linkage }
     }
 
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// How often `name` is written as an identifier in the definition of
+    /// `function`, the name it defines aside.
+    pub fn mentions(&self, function: &str, name: &str) -> usize {
+        let defs = self.functions.iter().filter(|f| f.name == function);
+        let written = defs.flat_map(|f| self.idents_in(f.span)).filter(|i| &self.text[i.start..i.end] == name).count();
+        written.saturating_sub(usize::from(function == name))
+    }
+
     /// File-scope variables this unit defines. The old copy renames these
     /// (or they would clash with the new unit's definitions) and leaves
     /// `extern`-only ones alone unless they are tracked: those are defined

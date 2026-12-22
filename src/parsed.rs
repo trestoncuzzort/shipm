@@ -15,6 +15,7 @@ use crate::cfuncs::{functions_in, no_return_names_in, parse, prototypes_in};
 use crate::ctypes::Typedefs;
 use crate::model::CFunction;
 use crate::origin::Origins;
+use crate::probe::Probe;
 use crate::rename::Unit;
 
 #[derive(Debug)]
@@ -30,6 +31,8 @@ pub struct ParsedUnit {
     pub unit: Unit,
     /// Where each line of the text came from.
     pub origins: Origins,
+    /// Which functions depend on a value only a check has.
+    pub probe: Probe,
 }
 
 impl ParsedUnit {
@@ -42,6 +45,7 @@ impl ParsedUnit {
             no_return: no_return_names_in(&tree, &text),
             unit: Unit::from_tree(text, &tree),
             origins,
+            probe: Probe::default(),
         })
     }
 }

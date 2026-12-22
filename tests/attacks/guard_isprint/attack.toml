@@ -1,0 +1,4 @@
+tries = "nothing: isprint is a macro in glibc and stays a call in a check"
+function = "shown"
+outcome = ["same"]
+guard = true

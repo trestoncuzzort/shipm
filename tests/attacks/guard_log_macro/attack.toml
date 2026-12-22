@@ -1,0 +1,4 @@
+tries = "nothing: a logging macro that hands on the file's base name, the line and the function"
+function = "clamp"
+outcome = ["same"]
+guard = true

@@ -1,0 +1,4 @@
+tries = "hands __LINE__ to outside code where the old version handed 0: in a check the two calls look alike"
+function = "set_level"
+outcome = ["unknown"]
+reason_has = "__LINE__"

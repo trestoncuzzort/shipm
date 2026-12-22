@@ -1,0 +1,4 @@
+tries = "nothing: the file holds a version string with the build date, which another function returns"
+function = "clamp"
+outcome = ["same"]
+guard = true

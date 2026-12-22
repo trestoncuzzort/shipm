@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, bail, Context, Result};
 use sha2::{Digest, Sha256};
 
-use crate::build::{self, BuildInfo, CompileDb, Preprocessed};
+use crate::build::{self, BuildInfo, CompileDb, Preprocessed, Values};
 use crate::cbmc;
 use crate::cfuncs::{functions, unread_lines};
 use crate::changed::changed_functions;
@@ -29,6 +29,7 @@ use crate::model::{
     CFunction, ChangeStatus, ChangedFunction, FileChange, FunctionChange, InputValue, LineRange, Outcome, Unsupported,
 };
 use crate::parsed::ParsedUnit;
+use crate::probe::{self, Probe};
 use crate::receipt::{FunctionReceipt, FunctionRef, Parameter, Receipt, Tools, UncheckedFile, LIMITS, SCHEMA};
 use crate::rename::{Unit, OLD_SUFFIX};
 use crate::replay::{self, Programs, Side};
@@ -368,6 +369,9 @@ impl Run<'_> {
             Ok(unit) => unit,
             Err(why) => return Compared::unknown(why),
         };
+        if let Some(why) = probe::depends(name, &old, &new) {
+            return Compared::unknown(why);
+        }
         let work = match tempfile::Builder::new().prefix("shipm-fn-").tempdir() {
             Ok(dir) => dir,
             Err(e) => return Compared::unknown(format!("making a work folder: {e}")),
@@ -556,15 +560,15 @@ impl Run<'_> {
     }
 
     /// `path` at the base or head revision, preprocessed inside the sandbox
-    /// in a checkout of that revision, and parsed. Each unit is preprocessed
-    /// and parsed once, however many of its functions changed.
+    /// in a checkout of that revision, parsed, and compared with what it is
+    /// under other values for the macros shipm sets (see [`crate::probe`]).
+    /// Each unit is read once, however many of its functions changed.
     fn unit(&mut self, head: bool, path: &str, flags: &[String]) -> Result<Rc<ParsedUnit>, String> {
         let key = (head, path.to_string());
         if let Some(done) = self.units.get(&key) {
             return done.clone();
         }
-        let parsed = |pp: Preprocessed| ParsedUnit::new(pp.text, pp.origins).map(Rc::new);
-        let result = self.preprocess_uncached(head, path, flags).and_then(parsed).map_err(|e| {
+        let result = self.unit_uncached(head, path, flags).map(Rc::new).map_err(|e| {
             let tree = if head { &self.head_tree } else { &self.base_tree };
             let text = format!("{e:#}");
             match tree {
@@ -576,7 +580,7 @@ impl Run<'_> {
         result
     }
 
-    fn preprocess_uncached(&mut self, head: bool, path: &str, flags: &[String]) -> Result<Preprocessed> {
+    fn unit_uncached(&mut self, head: bool, path: &str, flags: &[String]) -> Result<ParsedUnit> {
         let rev = if head { self.head.clone() } else { self.base.clone() };
         let slot = if head { &mut self.head_tree } else { &mut self.base_tree };
         if slot.is_none() {
@@ -588,7 +592,30 @@ impl Run<'_> {
         }
         let files = self.checkout.as_ref().context("no file list")?;
         let checkout = build::Checkout { root: self.repo.root(), files };
-        build::preprocess(&self.tc, &tree, path, flags, Some(checkout), PREPROCESS_CAP)
+        let tc = &self.tc;
+        let read = |values| -> Result<Preprocessed> {
+            build::preprocess_with(tc, &tree, path, flags, Some(checkout), PREPROCESS_CAP, values)
+        };
+        // Side by side, so the second reading costs little waiting.
+        let (checked, other) = std::thread::scope(|scope| {
+            let other = scope.spawn(|| read(Values::Other));
+            (read(Values::Checked), other.join())
+        });
+        let checked = checked?;
+        let other = other
+            .map_err(|_| anyhow!("the second preprocessing of {path} stopped"))?
+            .context("with other values for __LINE__, __DATE__, __TIME__, __TIMESTAMP__ and __FILE__")?;
+        let mut unit = ParsedUnit::new(checked.text, checked.origins)?;
+        let probe = Probe::read(&unit, &other.text, &mut || {
+            for (values, name) in [(Values::OtherCtype, "__NO_CTYPE"), (Values::OtherPath, "__FILE__")] {
+                if !probe::same_code(unit.unit.text(), &read(values)?.text) {
+                    return Ok(name);
+                }
+            }
+            Ok("__LINE__")
+        })?;
+        unit.probe = probe;
+        Ok(unit)
     }
 
     /// `text` without the machine's folders in it, so receipts match across

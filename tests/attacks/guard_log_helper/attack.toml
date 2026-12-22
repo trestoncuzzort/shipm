@@ -1,0 +1,4 @@
+tries = "nothing: the line goes through a helper of the same file on its way to the log"
+function = "clamp"
+outcome = ["same"]
+guard = true
