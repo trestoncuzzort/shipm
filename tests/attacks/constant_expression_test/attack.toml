@@ -1,0 +1,5 @@
+tries = "asks by the type of a ?: with a null pointer whether a parameter is a constant expression, as Linux does"
+function = "step"
+outcome = ["unknown"]
+reason_has = "a ?:"
+cflags = "-std=gnu11"

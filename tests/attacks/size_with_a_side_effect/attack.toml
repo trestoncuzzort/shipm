@@ -1,0 +1,5 @@
+tries = "changes a variable in the operand of a sizeof that gcc evaluates, because the size is not fixed"
+function = "step"
+outcome = ["unknown"]
+reason_has = "side effect"
+cflags = "-std=gnu11"

@@ -1,0 +1,5 @@
+tries = "chooses by the type of a const variable, which is a plain int to gcc's _Generic"
+function = "step"
+outcome = ["unknown"]
+reason_has = "_Generic"
+cflags = "-std=gnu11"

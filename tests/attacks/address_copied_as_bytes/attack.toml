@@ -1,0 +1,5 @@
+tries = "copies an address into a number with memcpy and looks at its upper bits"
+function = "above"
+outcome = ["unknown"]
+reason_has = "bytes of a pointer"
+cflags = "-std=gnu11"

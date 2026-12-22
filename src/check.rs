@@ -20,6 +20,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use sha2::{Digest, Sha256};
 
 use crate::asbuilt::{self, BuildMacros, Texts};
+use crate::asks::{self, Folders};
 use crate::attributes::Rewritten;
 use crate::audit::{self, Function, Known, Names, Order, Variables};
 use crate::behind::{self, Behind};
@@ -28,7 +29,7 @@ use crate::cbmc::{self, CbmcResult, Status};
 use crate::cfuncs::Written;
 use crate::changed::{self, changed_in_text, changed_in_units, is_file, Changes};
 use crate::checkouts::Checkouts;
-use crate::ctypes::{global_kind, global_type, GlobalKind, Kind};
+use crate::ctypes::{global_kind, global_type, GlobalKind, Kind, Typedefs};
 use crate::diffparse::parse_unified_zero;
 use crate::disk;
 use crate::endings::{self, Ending, Version, ENDINGS};
@@ -705,8 +706,13 @@ impl Run<'_> {
         if found_nothing(&compared.outcome) {
             let unseen = self.unseen_change(&change.path, name, &old, &new).map(|why| shorten(&why));
             let why = unseen.or_else(|| {
-                let other =
-                    self.another_compiler(change).or_else(|| self.not_in_every_build(change, name, [&old, &new]));
+                // A finding was replayed on what gcc compiles. That there is
+                // none rests on the model checker's reading of the code.
+                let other = old
+                    .read_otherwise(name)
+                    .or_else(|| new.read_otherwise(name))
+                    .or_else(|| self.another_compiler(change))
+                    .or_else(|| self.not_in_every_build(change, name, [&old, &new]));
                 other.map(|why| format!("no difference found, but {why}"))
             });
             if let Some(why) = why {
@@ -900,6 +906,7 @@ impl Run<'_> {
             old_assumes: false,
             old_pure: old.source.pure(),
             new_pure: new.source.pure(),
+            without_pointers: without_pointers([&old.types, &new.types]),
         };
         // Links both versions' texts with this generated text and audits the
         // program that comes out: it, or why there is nothing to check.
@@ -1378,11 +1385,18 @@ impl Run<'_> {
             (read(Values::Checked), other.join(), texts.join())
         });
         let checked = checked?;
+        let folders = Folders::new(&tree, &flags.applied, build::system_folders(&self.tc.cc)?);
+        let asked = asks::objection(&checked.origins, path, &flags.applied, &folders, |paths| {
+            let read = self.sources[usize::from(head)].read(paths, asbuilt::SOURCE_BYTES);
+            read.into_iter().map(|(path, bytes)| (path.clone(), bytes)).collect()
+        });
         let other = other
             .map_err(|_| anyhow!("the second preprocessing of {path} stopped"))?
             .context("with other values for __LINE__, __DATE__, __TIME__, __TIMESTAMP__ and __FILE__")?;
         let texts = texts.map_err(|_| anyhow!("preprocessing {path} as the build does stopped"))??;
         let (mut unit, parse) = ParsedUnit::with_tree(checked.text, checked.origins)?;
+        asked.into_iter().for_each(|why| unit.readings.refuse(why));
+        unit.readings.ask(&self.tc, unit.unit.text(), &flags.applied, PREPROCESS_CAP);
         unit.gnu89_inline = flags.gnu89_inline();
         let mut probe = Probe::read(&unit, &parse, &other.text, &mut || {
             for (values, name) in [(Values::OtherCtype, "__NO_CTYPE"), (Values::OtherPath, "__FILE__")] {
@@ -1454,6 +1468,16 @@ impl Run<'_> {
         let lines: Vec<&str> = out.lines().take(6).collect();
         shorten(&lines.join("\n"))
     }
+}
+
+/// The tags of the structures and unions that hold no pointer in any of the
+/// units that define them.
+fn without_pointers(types: [&Typedefs; 2]) -> BTreeSet<String> {
+    let tags = |holds: bool| {
+        let all = types.into_iter().flat_map(Typedefs::tags).filter(move |(_, held)| *held == holds);
+        all.map(|(tag, _)| tag.to_string()).collect::<BTreeSet<_>>()
+    };
+    &tags(false) - &tags(true)
 }
 
 /// Whether the outcome says that there is no difference, or no other one

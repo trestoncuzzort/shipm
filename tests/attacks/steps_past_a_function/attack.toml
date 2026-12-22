@@ -1,0 +1,5 @@
+tries = "adds one to the address of a function, one byte to gcc and none to the model checker"
+function = "skip"
+outcome = ["unknown"]
+reason_has = "pointer to a function"
+cflags = "-std=gnu11"

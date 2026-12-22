@@ -1,0 +1,4 @@
+tries = "looks at the address of its buffer, which is always a round one to the model checker"
+function = "clear"
+outcome = ["changed", "unknown"]
+cflags = "-std=gnu11"

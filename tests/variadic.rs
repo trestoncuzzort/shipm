@@ -38,6 +38,8 @@ fn caller(calls: &[(&str, &[Handed])]) -> Function {
         sets_to_anything: BTreeSet::new(),
         addresses: BTreeSet::new(),
         stores: false,
+        misreads: BTreeSet::new(),
+        halves: BTreeSet::new(),
         hands_more_to: calls.iter().filter(|(_, more)| !more.is_empty()).map(handed).collect(),
     }
 }

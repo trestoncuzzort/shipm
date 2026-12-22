@@ -1,0 +1,5 @@
+tries = "asks with __has_include for a file of the machine, which the sandbox does not show"
+function = "fee"
+outcome = ["unknown"]
+reason_has = "__has_include"
+cflags = "-std=gnu11"

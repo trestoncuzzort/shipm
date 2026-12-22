@@ -119,6 +119,46 @@ pub const SENTENCES: &[&str] = &[
      name: end it with return 0;",
     "a constructor in the code, which runs before main, ends the program or loops past the unwind bound, so the model \
      checker never reaches the function",
+    // Expressions the two read differently, and what a file asks about others.
+    "the code sets a range of elements at once ([0 ... 3] = 6), and the model checker sets the first one only",
+    "a string or character holds an escape that is not ISO C, or an octal one with a digit behind it, which the model \
+     checker reads as other characters",
+    "the code holds a wide or Unicode string or character that the model checker reads as other characters or gives \
+     another type",
+    "a number in the code has a suffix or a digit separator that the model checker does not read",
+    "the code chooses by a type with _Generic, and the compiler and the model checker give some expressions different \
+     types",
+    "the code takes the size or the type of an expression that holds a ?:, a comma or a side effect, which the \
+     compiler and the model checker read differently",
+    "the code compares the types of functions or of computed values (__builtin_types_compatible_p), which the \
+     compiler and the model checker do differently",
+    "the code asks the compiler how large an object is (__builtin_object_size), which the model checker does not know",
+    "the code asks the compiler what is a constant (__builtin_constant_p), which the model checker answers \
+     differently",
+    "the code computes with complex numbers, which the model checker does differently",
+    "the length of an array parameter has a side effect, which the model checker leaves out",
+    "the code takes the size or the alignment of a function, 1 to the compiler and 8 to the model checker",
+    "the initial value of a variable uses a pointer as a number, which depends on where the machine puts things and \
+     not on the inputs alone",
+    "the initial value of a variable reads the bytes of a pointer, which depend on where the machine puts things and \
+     not on the inputs alone",
+    "the initial value of a variable computes with a pointer to a function, which the compiler and the model checker \
+     do differently",
+    "the initial value of a variable casts a vector to a type of another shape, which the compiler and the model \
+     checker do differently",
+    "the code nests sizeof, typeof and the like deeper than shipm reads",
+    "the code asks with __has_include for a file by a name shipm cannot read, so a real build may find what the check \
+     does not",
+    "the code asks with __has_include for {}, which is neither in the commit nor a system header here, so a real \
+     build may find what the check does not",
+    "the compiler does not accept the preprocessed code: {}",
+    "the compiler took longer than {n} s to read the code",
+    "the compiler has more to say about the code than shipm reads",
+    "the compiler names a place in the code that shipm cannot find",
+    "{} uses a pointer as a number, which depends on where the machine puts things and not on the inputs alone",
+    "{} reads the bytes of a pointer, which depend on where the machine puts things and not on the inputs alone",
+    "{} computes with a pointer to a function, which the compiler and the model checker do differently",
+    "{} casts a vector to a type of another shape, which the compiler and the model checker do differently",
     // An expression whose parts C does not order.
     "{} uses what a pointer leads to beside a call of {}, which can change it, and C leaves open which comes first",
     "{} changes what a pointer leads to beside a call of {}, which can use it, and C leaves open which comes first",

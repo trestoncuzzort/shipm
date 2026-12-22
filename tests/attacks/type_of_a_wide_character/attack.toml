@@ -1,0 +1,5 @@
+tries = "takes the size of a char16_t constant, 2 to gcc and 4 to the model checker"
+function = "step"
+outcome = ["unknown"]
+reason_has = "wide or Unicode"
+cflags = "-std=gnu11"

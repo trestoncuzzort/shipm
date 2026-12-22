@@ -1,0 +1,5 @@
+tries = "uses the escapes of ISO C, octal and hexadecimal ones too"
+function = "is_special"
+outcome = ["same"]
+cflags = "-std=gnu11"
+guard = true

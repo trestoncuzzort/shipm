@@ -1,0 +1,5 @@
+tries = "takes the sizes of types, arrays, elements and members, and declares by typeof"
+function = "total"
+outcome = ["same"]
+cflags = "-std=gnu11"
+guard = true

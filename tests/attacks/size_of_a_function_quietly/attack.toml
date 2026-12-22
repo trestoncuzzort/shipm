@@ -1,0 +1,5 @@
+tries = "takes the size of a function where gcc is told not to warn about it"
+function = "skip"
+outcome = ["unknown"]
+reason_has = "size or the alignment of a function"
+cflags = "-std=gnu11"

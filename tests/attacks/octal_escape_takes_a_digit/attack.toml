@@ -1,0 +1,5 @@
+tries = "puts a digit behind an octal escape, which the model checker reads as part of it"
+function = "mark"
+outcome = ["unknown"]
+reason_has = "octal"
+cflags = "-std=gnu11"

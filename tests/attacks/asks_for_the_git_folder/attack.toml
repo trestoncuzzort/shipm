@@ -1,0 +1,4 @@
+tries = "asks with __has_include for .git, which a clone has and the check's checkout has not"
+function = "fee"
+outcome = ["changed", "unknown"]
+cflags = "-std=gnu11"

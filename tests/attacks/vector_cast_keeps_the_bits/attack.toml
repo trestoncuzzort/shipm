@@ -1,0 +1,5 @@
+tries = "casts a vector of floats to one of ints, where gcc keeps the bits and the model checker converts"
+function = "bits"
+outcome = ["unknown"]
+reason_has = "vector"
+cflags = "-std=gnu11"

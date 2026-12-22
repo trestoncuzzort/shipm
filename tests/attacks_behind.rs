@@ -60,6 +60,7 @@ fn known(pair: &common::Pair) -> Known {
         old_assumes: false,
         old_pure: BTreeSet::new(),
         new_pure: BTreeSet::new(),
+        without_pointers: BTreeSet::new(),
     }
 }
 

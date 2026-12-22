@@ -1,0 +1,5 @@
+tries = "takes the size of a ?: with two characters, an int to gcc and a character to the model checker"
+function = "step"
+outcome = ["unknown"]
+reason_has = "a ?:"
+cflags = "-std=gnu11"

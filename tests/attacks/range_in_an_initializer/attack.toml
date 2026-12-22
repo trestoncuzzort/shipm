@@ -1,0 +1,4 @@
+tries = "fills an array with [0 ... 3], where the model checker sets the first element only"
+function = "fee"
+outcome = ["changed", "unknown"]
+cflags = "-std=gnu11"

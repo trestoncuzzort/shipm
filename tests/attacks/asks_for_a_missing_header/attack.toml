@@ -1,0 +1,5 @@
+tries = "asks for a library's header that is not on the machine of the check"
+function = "fee"
+outcome = ["unknown"]
+reason_has = "__has_include"
+cflags = "-std=gnu11"

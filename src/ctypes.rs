@@ -152,12 +152,41 @@ impl Typedefs {
             match self.holds.get(&key) {
                 Some(held) if held.pointer => return true,
                 Some(held) => open.extend(held.inner.iter().cloned()),
-                None if !(KNOWN_INT_NAMES.contains(&key.as_str()) || is_stdint(&key)) => return true,
+                None if !self.is_known_number(&key) => return true,
                 None => {}
             }
             seen.insert(key);
         }
         false
+    }
+
+    /// The tag of each structure and union the unit defines, and whether a
+    /// value of it holds a pointer, as [`Typedefs::holds_pointer`] has it.
+    pub fn tags(&self) -> Vec<(&str, bool)> {
+        let mut inside: HashMap<&str, Vec<&str>> = HashMap::new();
+        let mut holding: HashSet<&str> = HashSet::new();
+        let mut open: Vec<&str> = Vec::new();
+        for (key, held) in &self.holds {
+            let known = |name: &String| self.holds.contains_key(name) || self.is_known_number(name);
+            if held.pointer || !held.inner.iter().all(known) {
+                open.push(key);
+            }
+            for name in &held.inner {
+                inside.entry(name).or_default().push(key);
+            }
+        }
+        while let Some(key) = open.pop() {
+            if holding.insert(key) {
+                open.extend(inside.get(key).into_iter().flatten());
+            }
+        }
+        let tag = |key: &'_ str| key.split_once(' ').filter(|(word, _)| ["struct", "union"].contains(word)).is_some();
+        let keys = self.holds.keys().map(String::as_str).filter(|key| tag(key));
+        keys.map(|key| (&key[key.find(' ').map_or(0, |at| at + 1)..], holding.contains(key))).collect()
+    }
+
+    fn is_known_number(&self, name: &str) -> bool {
+        KNOWN_INT_NAMES.contains(&name) || is_stdint(name)
     }
 
     pub fn classify(&self, type_text: &str) -> Kind {

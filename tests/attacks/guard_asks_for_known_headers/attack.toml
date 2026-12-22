@@ -1,0 +1,5 @@
+tries = "asks with __has_include for a system header, once the compiler is known to have it"
+function = "fee"
+outcome = ["same"]
+cflags = "-std=gnu11"
+guard = true

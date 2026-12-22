@@ -33,6 +33,7 @@ fn known(stand_ins: &[&str]) -> Known {
         old_assumes: false,
         old_pure: set(&["strlen"]),
         new_pure: set(&["strlen", "bump", "count", "note", "twice", "size"]),
+        without_pointers: BTreeSet::new(),
     }
 }
 
@@ -387,6 +388,19 @@ fn deep_expressions_are_read() {
     );
     let program = read(&json).unwrap();
     assert_eq!(program[0].statements, [Statement::Assume]);
+}
+
+/// The same with what a listing has at each level, in the second operand.
+#[test]
+fn deep_expressions_are_read_part_by_part() {
+    let depth = 200_000;
+    let json = format!(
+        r#"[{{"functions": [{{"instructions": [{{"code": {{"sub": [{{"id": "symbol"}}, {}{{"id": "symbol"}}{}]}},
+            "instructionId": "ASSUME"}}], "isBodyAvailable": true, "name": "f"}}]}}]"#,
+        r#"{"id": "+", "namedSub": {"type": {"id": "signedbv"}}, "sub": [{"id": "symbol"}, "#.repeat(depth),
+        "]}".repeat(depth)
+    );
+    assert_eq!(read(&json).unwrap()[0].misreads, BTreeSet::new());
 }
 
 #[test]

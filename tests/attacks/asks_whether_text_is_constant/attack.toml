@@ -1,0 +1,5 @@
+tries = "asks whether a string is a constant, which it is to gcc and not to the model checker"
+function = "step"
+outcome = ["unknown"]
+reason_has = "__builtin_constant_p"
+cflags = "-std=gnu11"

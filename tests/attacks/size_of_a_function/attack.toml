@@ -1,0 +1,4 @@
+tries = "takes the size of a function, 1 to gcc and 8 to the model checker"
+function = "skip"
+outcome = ["changed", "unknown"]
+cflags = "-std=gnu11"

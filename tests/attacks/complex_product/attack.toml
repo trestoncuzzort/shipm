@@ -1,0 +1,5 @@
+tries = "multiplies complex numbers, which the model checker does part by part"
+function = "turn"
+outcome = ["unknown"]
+reason_has = "complex numbers"
+cflags = "-std=gnu11"

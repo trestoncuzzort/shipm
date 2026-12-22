@@ -13,7 +13,7 @@ use std::sync::OnceLock;
 use anyhow::Result;
 use tree_sitter::Tree;
 
-use crate::audit::{Order, Source};
+use crate::audit::{Order, Readings, Source};
 use crate::cfuncs::{functions_in, no_return_names_in, parse, prototypes_in};
 use crate::ctypes::Typedefs;
 use crate::definitions::{definitions, Definition};
@@ -21,7 +21,7 @@ use crate::model::CFunction;
 use crate::origin::Origins;
 use crate::probe::Probe;
 use crate::rename::Unit;
-use crate::uses::{items, Item};
+use crate::uses::{items, reached_by, Item};
 
 #[derive(Debug)]
 pub struct ParsedUnit {
@@ -45,6 +45,8 @@ pub struct ParsedUnit {
     pub probe: Probe,
     /// What the text says that the linked program does not show.
     pub source: Source,
+    /// Where it holds an expression that the model checker reads otherwise.
+    pub readings: Readings,
     /// `inline` has gcc's old meaning, the opposite of C's (`-std=gnu89`).
     pub gnu89_inline: bool,
     /// What each part of an expression reads and writes: filled when the
@@ -70,6 +72,7 @@ impl ParsedUnit {
             types: Typedefs::from_tree(&tree, &text),
             no_return: no_return_names_in(&tree, &text),
             source: Source::read(&text),
+            readings: Readings::read(&text),
             gnu89_inline: false,
             unit: Unit::from_tree(text, &tree),
             origins,
@@ -77,6 +80,12 @@ impl ParsedUnit {
             order: OnceLock::new(),
         };
         Ok((unit, tree))
+    }
+
+    /// Why what `name` computes is not what the model checker computes, or
+    /// `None`.
+    pub fn read_otherwise(&self, name: &str) -> Option<String> {
+        self.readings.objection(|| reached_by(self, name))
     }
 
     /// The function that keeps `name` from being compared: `name` or one it

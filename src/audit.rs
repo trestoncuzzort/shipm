@@ -14,7 +14,9 @@
 //! a result into `same`.
 
 mod attributes;
+mod expressions;
 mod order;
+mod readings;
 mod source;
 mod unseen;
 
@@ -26,7 +28,9 @@ use crate::behind::ASSUMING;
 use crate::names::{Tag, NEW_SUFFIX, OLD_SUFFIX};
 
 pub use attributes::{attribute_objection, inline_definitions};
+pub use expressions::{Half, Held, Misread};
 pub use order::Order;
+pub use readings::Readings;
 pub use source::{link_objection, Names, Source};
 pub use unseen::{undeclared_arguments, unseen, Variables};
 
@@ -54,6 +58,10 @@ pub struct Function {
     pub addresses: BTreeSet<String>,
     /// It writes through a pointer.
     pub stores: bool,
+    /// What it does that gcc's program does otherwise.
+    pub misreads: BTreeSet<Misread>,
+    /// What together with another part of the program does.
+    pub halves: BTreeSet<Half>,
     /// What it hands more arguments than the callee's declaration names:
     /// those after `...`, and all of them where the declaration is `f()`.
     /// `None` is a call through a pointer. Each with these arguments alone.
@@ -119,6 +127,8 @@ pub struct Known {
     /// [`Source::pure`]).
     pub old_pure: BTreeSet<String>,
     pub new_pure: BTreeSet<String>,
+    /// The tags of the structures and unions that hold no pointer.
+    pub without_pointers: BTreeSet<String>,
 }
 
 impl Known {
@@ -276,7 +286,19 @@ pub fn objection(program: &[Function], known: &Known) -> Option<String> {
     let calls = |version: Version, callee: &String| {
         by_name.values().any(|f| f.name.ends_with(names.suffix(version)) && f.calls.contains(callee))
     };
+    if let Some(why) = initialize.and_then(|f| misread(f, known)) {
+        return Some(format!("the initial value of a variable {why}"));
+    }
     let reached = reached(&by_name, &entry);
+    for version in [Version::Old, Version::New] {
+        let of_version = |f: &&&Function| names.version(&f.name).is_some_and(|(v, _)| v == version);
+        let all: Vec<&Function> =
+            reached.iter().filter_map(|name| by_name.get(name)).filter(of_version).copied().collect();
+        let initial = initialize.into_iter().copied();
+        if let Some(f) = reads_a_pointer_as_number(&all, initial.chain(all.iter().copied()), &by_name, known) {
+            return Some(format!("{} {POINTER_BYTES}", shown(names.source(&f.name))));
+        }
+    }
     for f in reached.iter().filter_map(|name| by_name.get(name)) {
         let Some((version, source)) = names.version(&f.name) else { continue };
         if f.statements.contains(&Statement::Assembly { barrier: false }) {
@@ -285,6 +307,9 @@ pub fn objection(program: &[Function], known: &Known) -> Option<String> {
                 shown(source),
                 version.word()
             ));
+        }
+        if let Some(why) = misread(f, known) {
+            return Some(format!("{} {why}", shown(source)));
         }
         let other = version.other();
         let moved = |name: &&String| by_name.contains_key(format!("{name}{}", names.suffix(other)).as_str());
@@ -330,6 +355,72 @@ pub fn objection(program: &[Function], known: &Known) -> Option<String> {
         }
     }
     None
+}
+
+const POINTER_BYTES: &str =
+    "reads the bytes of a pointer, which depend on where the machine puts things and not on the inputs alone";
+
+/// The first of `readers` that may read a pointer as a number, by a union or
+/// a `void *`, after one of `writers` put it there or lent it.
+fn reads_a_pointer_as_number<'a>(
+    readers: &[&'a Function],
+    writers: impl Iterator<Item = &'a Function>,
+    by_name: &BTreeMap<&str, &Function>,
+    known: &Known,
+) -> Option<&'a Function> {
+    let is_pointer = |held: &Held| match held {
+        Held::Pointer => true,
+        Held::Number => false,
+        Held::In(tag) => holds_pointer(tag, known),
+    };
+    let (mut unions, mut lent) = (BTreeSet::new(), false);
+    for half in writers.flat_map(|f| &f.halves) {
+        match half {
+            Half::Puts(tag, held) if is_pointer(held) => {
+                unions.insert(tag);
+            }
+            // What a function outside does with it is not in the model.
+            Half::Lends(held, to) if to.as_ref().is_none_or(|to| by_name.contains_key(to.as_str())) => {
+                lent |= is_pointer(held);
+            }
+            _ => {}
+        }
+    }
+    readers.iter().copied().find(|f| {
+        f.halves.iter().any(|half| match half {
+            Half::Reads(tag, held) => unions.contains(tag) && !is_pointer(held),
+            Half::Views => lent,
+            _ => false,
+        })
+    })
+}
+
+/// What `f` does that gcc's program does otherwise, or `None`.
+fn misread(f: &Function, known: &Known) -> Option<&'static str> {
+    f.misreads.iter().find_map(|m| match m {
+        Misread::Address => Some(
+            "uses a pointer as a number, which depends on where the machine puts things and not on the inputs alone",
+        ),
+        Misread::BytesOf(tag) if !holds_pointer(tag, known) => None,
+        Misread::Bytes | Misread::BytesOf(_) => Some(POINTER_BYTES),
+        Misread::FunctionStep => {
+            Some("computes with a pointer to a function, which the compiler and the model checker do differently")
+        }
+        Misread::Vector => {
+            Some("casts a vector to a type of another shape, which the compiler and the model checker do differently")
+        }
+    })
+}
+
+/// Whether a value of the structure or union with this tag holds a pointer.
+/// goto-cc spells out one that has no tag in the source: `#anon#ST[*{S32}'p']`.
+/// It numbers a second type of one name (`s$link1`).
+fn holds_pointer(tag: &str, known: &Known) -> bool {
+    let tag = tag.strip_prefix("tag-").unwrap_or(tag);
+    match tag.starts_with("#anon") {
+        true => tag.contains("*{"),
+        false => !known.without_pointers.contains(tag.split("$link").next().unwrap_or(tag)),
+    }
 }
 
 /// Whether a call to `start` can change anything but its own variables, or
@@ -506,6 +597,7 @@ struct Draft {
     has_body: Option<bool>,
     instructions: Vec<Instruction>,
     symbols: BTreeSet<String>,
+    expressions: expressions::Reader,
     addresses: BTreeSet<String>,
 }
 
@@ -616,6 +708,7 @@ impl Draft {
             ([Key("name")], Event::Text(name)) => self.name = Some(name),
             ([Key("isBodyAvailable")], Event::Word(word)) => self.has_body = Some(word == "true"),
             ([Key("instructions"), Index(i), rest @ ..], event) => {
+                let in_part = self.expressions.take(rest, &event);
                 if self.instructions.len() <= *i {
                     self.instructions.resize_with(i + 1, Instruction::default);
                 }
@@ -661,9 +754,7 @@ impl Draft {
                     };
                     match rest {
                         // Not the parts of a type, which stand in a `namedSub`.
-                        [operand @ .., Key("id")]
-                            if matches!(operand, [.., Index(_)]) && !operand.contains(&Key("namedSub")) =>
-                        {
+                        [operand @ .., Key("id")] if in_part && matches!(operand, [.., Index(_)]) => {
                             if id == "address_of" {
                                 instruction.address_at = Some(operand.len());
                             } else if instruction.address_at.is_some_and(|from| {
@@ -708,6 +799,7 @@ impl Draft {
 
     fn finish(self) -> Result<Function> {
         let name = self.name.ok_or_else(|| anyhow!("goto-instrument listed a function without a name"))?;
+        let (misreads, halves) = self.expressions.finish();
         let mut f = Function {
             has_body: self.has_body.with_context(|| format!("no word on whether {name} has a body"))?,
             name,
@@ -720,6 +812,8 @@ impl Draft {
             sets_to_anything: BTreeSet::new(),
             addresses: self.addresses,
             stores: false,
+            misreads,
+            halves,
             hands_more_to: BTreeSet::new(),
         };
         for i in self.instructions {

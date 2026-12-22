@@ -1,0 +1,254 @@
+//! What a file asks about other files while it is preprocessed.
+//!
+//! `#if __has_include("../.git/HEAD")` is true in a clone and false in the
+//! folder a check reads, which holds the commit's files and nothing else. So
+//! a pull request can have a check read other code than a build compiles.
+//! Nothing gcc prints shows that the question was put, so the files it read
+//! are gone over again here, and every question must have an answer that is
+//! the same everywhere: the file is in the commit, or it is a system header.
+//!
+//! Those files are named by line markers, which a pull request can write, so
+//! none is opened by its name: their contents come from git's objects.
+//!
+//! A name can be put together (`P(__has_, include)`) or stand behind a macro.
+//! Where that is possible the answer is a refusal, not a guess.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+use crate::flags::DIR_FLAGS;
+use crate::origin::Origins;
+
+const QUESTIONS: &[&str] = &["__has_include", "__has_include_next", "__has_embed"];
+
+const HIDDEN: &str =
+    "the code asks with __has_include for a file by a name shipm cannot read, so a real build may find \
+                      what the check does not";
+
+/// Where a question is looked up.
+pub struct Folders<'a> {
+    /// The checkout of the revision, which holds what git tracks.
+    pub tree: &'a Path,
+    /// Header folders of the build's flags, relative ones inside the tree.
+    pub flags: Vec<String>,
+    /// The compiler's own.
+    pub system: Vec<String>,
+}
+
+impl<'a> Folders<'a> {
+    pub fn new(tree: &'a Path, flags: &[String], system: Vec<String>) -> Folders<'a> {
+        let mut folders = Vec::new();
+        let mut args = flags.iter();
+        while let Some(arg) = args.next() {
+            if DIR_FLAGS.contains(&arg.as_str()) {
+                folders.extend(args.next().cloned());
+            } else if let Some(folder) = arg.strip_prefix("-I") {
+                folders.push(folder.to_string());
+            }
+        }
+        Folders { tree, flags: folders, system }
+    }
+}
+
+/// Why the preprocessed code may not be the code of a real build, or `None`.
+/// `origins` names the files that were read, `flags` can hold `-D`. `read`
+/// gives what those of the paths hold that git tracks, as far as its size
+/// limit goes.
+pub fn objection(
+    origins: &Origins,
+    main: &str,
+    flags: &[String],
+    folders: &Folders,
+    read: impl FnOnce(&BTreeSet<String>) -> BTreeMap<String, Vec<u8>>,
+) -> Option<String> {
+    let mut names: BTreeSet<&str> =
+        origins.files().iter().map(String::as_str).filter(|f| !f.starts_with('<')).collect();
+    names.insert(main);
+    let mut words: BTreeSet<String> = BTreeSet::new();
+    let mut pastes = false;
+    for flag in flags.iter().filter(|f| f.starts_with("-D")) {
+        if QUESTIONS.iter().any(|q| flag.contains(q)) {
+            return Some(HIDDEN.into());
+        }
+        pastes |= flag.contains("##");
+        words.extend(tokens(flag).into_iter().filter(|t| is_word(t)).map(String::from));
+    }
+    // Outside the tree are the system's headers. A name that a `#line` made
+    // up is no file here. Links are followed: git has the contents under the
+    // name at their end.
+    let mut files: Vec<(&str, String)> = Vec::new();
+    for name in names {
+        let Some(path) = tracked(folders.tree, name) else { continue };
+        let Some(path) = path.to_str() else { return Some(HIDDEN.into()) };
+        files.push((name, path.to_string()));
+    }
+    let contents = read(&files.iter().map(|(_, path)| path.clone()).collect());
+    for (name, path) in &files {
+        let Some(bytes) = contents.get(path) else { return Some(HIDDEN.into()) };
+        let text = String::from_utf8_lossy(bytes);
+        for line in directives(&text) {
+            let tokens = tokens(&line);
+            pastes |= line.contains("##") || line.contains("%:%:");
+            words.extend(tokens.iter().skip(1).filter(|t| is_word(t)).map(|t| t.to_string()));
+            for at in (0..tokens.len()).filter(|at| QUESTIONS.contains(&tokens[*at])) {
+                if let Some(why) = question(&tokens, at, name, folders) {
+                    return Some(why);
+                }
+            }
+        }
+    }
+    let made = |name: &&&str| pastes && in_parts(name, &words);
+    QUESTIONS.iter().find(made).map(|_| HIDDEN.into())
+}
+
+/// What is wrong with the question at `at` in a directive.
+fn question(tokens: &[&str], at: usize, file: &str, folders: &Folders) -> Option<String> {
+    let before = |n: usize| at.checked_sub(n).map_or("", |k| tokens[k]);
+    // `#ifdef __has_include`, `defined(__has_include)`, and a definition for
+    // compilers that have none, which gcc does not get to.
+    if at == 1 && matches!(tokens[0], "ifdef" | "ifndef" | "elifdef" | "elifndef" | "undef" | "define")
+        || before(1) == "defined"
+        || before(1) == "(" && before(2) == "defined"
+    {
+        return None;
+    }
+    let asked = tokens.get(at + 2).filter(|_| tokens.get(at + 1) == Some(&"("));
+    let quoted = asked.and_then(|a| a.strip_prefix('"')).and_then(|a| a.strip_suffix('"'));
+    let angled = asked.and_then(|a| a.strip_prefix('<')).and_then(|a| a.strip_suffix('>'));
+    let Some(path) = quoted.or(angled).filter(|_| tokens[at] == "__has_include" && tokens.get(at + 3) == Some(&")"))
+    else {
+        return Some(HIDDEN.into());
+    };
+    let beside = quoted.map(|_| file.rsplit_once('/').map_or("", |(dir, _)| dir).to_string());
+    let has_steps = path.split('/').any(|part| part == "..");
+    let in_tree = |dir: &String| {
+        !path.starts_with('/') && !dir.starts_with('/') && tracked(folders.tree, &format!("./{dir}/{path}")).is_some()
+    };
+    let in_system = |dir: &String| dir.starts_with('/') && Path::new(dir).join(path).is_file();
+    let known = beside.iter().chain(&folders.flags).any(in_tree)
+        || !path.starts_with('/') && !has_steps && folders.flags.iter().chain(&folders.system).any(in_system);
+    (!known).then(|| {
+        format!(
+            "the code asks with __has_include for {path}, which is neither in the commit nor a system header here, so \
+             a real build may find what the check does not"
+        )
+    })
+}
+
+/// The path in the repository of the commit's file `name`, once links are
+/// followed. It is not opened. Git's own folder holds none, and neither does
+/// what a link leads to outside.
+fn tracked(tree: &Path, name: &str) -> Option<PathBuf> {
+    let relative = Path::new(name);
+    let relative = relative.strip_prefix(tree).unwrap_or(relative);
+    if relative.is_absolute() {
+        return None;
+    }
+    let (root, path) = (tree.canonicalize().ok()?, tree.join(relative).canonicalize().ok()?);
+    let inside = path.strip_prefix(root).ok()?.to_path_buf();
+    let is_git = inside.components().any(|part| part.as_os_str().eq_ignore_ascii_case(".git"));
+    (path.is_file() && !is_git).then_some(inside)
+}
+
+/// Whether `name` is two or more of `words` in a row.
+fn in_parts(name: &str, words: &BTreeSet<String>) -> bool {
+    let mut ends = vec![false; name.len() + 1];
+    ends[0] = true;
+    for end in 1..=name.len() {
+        ends[end] = (0..end)
+            .any(|start| ends[start] && !(start == 0 && end == name.len()) && words.contains(&name[start..end]));
+    }
+    ends[name.len()]
+}
+
+/// The directives of a file, each on one line, without the `#`. Comments
+/// are left out, but for a file with raw strings: in one, what looks like the
+/// start of a comment is none.
+fn directives(text: &str) -> Vec<String> {
+    let mut joined = String::with_capacity(text.len());
+    // gcc knows `??/` for a backslash in ISO C, and lets blanks stand
+    // between a backslash and the end of its line.
+    for line in text.replace("??/", "\\").replace("??=", "#").replace("\r\n", "\n").split('\n') {
+        match line.trim_end().strip_suffix('\\') {
+            Some(start) => joined.push_str(start),
+            None => {
+                joined.push_str(line);
+                joined.push('\n');
+            }
+        }
+    }
+    let raw_strings = joined.match_indices("R\"").next().is_some();
+    let plain = if raw_strings { joined } else { without_comments(&joined) };
+    let directive = |line: &str| {
+        let line = line.trim_start();
+        line.strip_prefix('#').or_else(|| line.strip_prefix("%:")).map(|rest| rest.trim_start().to_string())
+    };
+    plain.split(['\n', '\r']).filter_map(directive).collect()
+}
+
+fn without_comments(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(['/', '"', '\'']) {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let len = if let Some(comment) = rest.strip_prefix("/*") {
+            out.push(' ');
+            comment.find("*/").map_or(rest.len(), |end| end + 4)
+        } else if rest.starts_with("//") {
+            rest.find('\n').unwrap_or(rest.len())
+        } else {
+            let len = if rest.starts_with('/') { 1 } else { literal_len(rest) };
+            out.push_str(&rest[..len]);
+            len
+        };
+        rest = &rest[len..];
+    }
+    out + rest
+}
+
+/// The length of the literal at the start of `rest`; one that nothing closes
+/// ends with its line.
+fn literal_len(rest: &str) -> usize {
+    let quote = rest.as_bytes()[0];
+    let mut escaped = false;
+    for (at, b) in rest.bytes().enumerate().skip(1) {
+        match b {
+            b'\n' => return at,
+            _ if escaped => escaped = false,
+            b'\\' => escaped = true,
+            _ if b == quote => return at + 1,
+            _ => {}
+        }
+    }
+    rest.len()
+}
+
+/// Words, strings, `<...>` behind a parenthesis, and single characters.
+fn tokens(line: &str) -> Vec<&str> {
+    let mut out: Vec<&str> = Vec::new();
+    let mut rest = line.trim_start();
+    while let Some(first) = rest.chars().next() {
+        let len = if is_word_char(first) {
+            rest.find(|c: char| !is_word_char(c)).unwrap_or(rest.len())
+        } else if first == '"' {
+            // A path in quotes knows no escapes.
+            rest[1..].find('"').map_or(rest.len(), |end| end + 2)
+        } else if first == '<' && out.last() == Some(&"(") {
+            rest.find('>').map_or(rest.len(), |end| end + 1)
+        } else {
+            first.len_utf8()
+        };
+        out.push(&rest[..len]);
+        rest = rest[len..].trim_start();
+    }
+    out
+}
+
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_' || c == '$'
+}
+
+fn is_word(token: &str) -> bool {
+    token.starts_with(is_word_char)
+}

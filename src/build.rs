@@ -543,7 +543,7 @@ impl Preprocessor<'_> {
 
 /// The folders `cc` searches for `#include <...>` when no flag names one, in
 /// order. Asked once for each compiler.
-fn system_folders(cc: &Path) -> Result<Vec<String>> {
+pub(crate) fn system_folders(cc: &Path) -> Result<Vec<String>> {
     static KNOWN: Mutex<BTreeMap<PathBuf, Vec<String>>> = Mutex::new(BTreeMap::new());
     let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(folders) = known.get(cc) {

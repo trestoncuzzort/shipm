@@ -1,0 +1,5 @@
+tries = "compares pointers for equality as numbers, and casts one there and back"
+function = "find"
+outcome = ["same"]
+cflags = "-std=gnu11"
+guard = true

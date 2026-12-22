@@ -764,6 +764,19 @@ fn used_by(unit: &ParsedUnit, from: Vec<usize>) -> HashSet<usize> {
     used
 }
 
+/// Where in the unit's text everything stands that the function `name` uses,
+/// itself among it, and what a constructor uses, which runs before it.
+pub fn reached_by(unit: &ParsedUnit, name: &str) -> Vec<Range<usize>> {
+    let text = unit.unit.text();
+    let starts = |item: &Item| {
+        item.names.iter().any(|n| n.key(text) == (false, name)) || text[item.span.clone()].contains("constructor")
+    };
+    let roots: Vec<usize> = (0..unit.items.len()).filter(|i| starts(&unit.items[*i])).collect();
+    let mut reached = used_by(unit, roots.clone());
+    reached.extend(roots);
+    reached.into_iter().map(|i| unit.items[i].span.clone()).collect()
+}
+
 /// A declaration or definition that a function is or uses, through any number
 /// of others.
 #[derive(Debug)]

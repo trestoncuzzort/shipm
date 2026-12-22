@@ -1,0 +1,5 @@
+tries = "compares two function types that differ in a const the language ignores"
+function = "step"
+outcome = ["unknown"]
+reason_has = "__builtin_types_compatible_p"
+cflags = "-std=gnu11"

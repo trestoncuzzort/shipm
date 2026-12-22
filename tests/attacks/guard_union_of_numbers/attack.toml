@@ -1,0 +1,5 @@
+tries = "reads a float's bits through a union, and keeps a pointer in another"
+function = "bits"
+outcome = ["same"]
+cflags = "-std=gnu11"
+guard = true

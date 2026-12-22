@@ -1,0 +1,5 @@
+tries = "names the elements and members it sets, and a range in a switch"
+function = "fee"
+outcome = ["same"]
+cflags = "-std=gnu11"
+guard = true

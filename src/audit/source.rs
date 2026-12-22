@@ -927,13 +927,16 @@ pub(super) enum Token<'a> {
 /// The tokens of preprocessed C, as the compiler reads them.
 pub(super) struct Tokens<'a> {
     bytes: &'a [u8],
-    at: usize,
+    /// Where the last token began.
+    pub start: usize,
+    /// Behind it.
+    pub at: usize,
     line_start: bool,
 }
 
 impl<'a> Tokens<'a> {
     pub fn of(unit: &'a str) -> Tokens<'a> {
-        Tokens { bytes: unit.as_bytes(), at: 0, line_start: true }
+        Tokens { bytes: unit.as_bytes(), start: 0, at: 0, line_start: true }
     }
 
     fn word(&mut self) -> String {
@@ -970,6 +973,7 @@ impl<'a> Iterator for Tokens<'a> {
             } else if rest.starts_with(b"//") {
                 self.at += line_len(rest);
             } else if self.line_start && (b == b'#' || rest.starts_with(b"%:")) {
+                self.start = self.at;
                 self.at += line_len(rest);
                 return Some(Token::Directive(&rest[..line_len(rest)]));
             } else {
@@ -977,6 +981,7 @@ impl<'a> Iterator for Tokens<'a> {
             }
         }
         self.line_start = false;
+        self.start = self.at;
         let rest = &self.bytes[self.at..];
         let b = rest[0];
         if b == b'"' || b == b'\'' {

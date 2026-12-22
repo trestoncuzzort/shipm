@@ -1,0 +1,4 @@
+tries = "writes the escape character as '\\e', which the model checker reads as the letter e"
+function = "mark"
+outcome = ["changed", "unknown"]
+cflags = "-std=gnu11"

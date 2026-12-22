@@ -477,7 +477,7 @@ const DECLARATIONS: &[&str] =
 
 /// The most that is read of a unit's source files, all of them together, to
 /// name a macro in them.
-const SOURCE_BYTES: u64 = 16 << 20;
+pub(crate) const SOURCE_BYTES: u64 = 16 << 20;
 
 /// A source file without its comments.
 struct Source {

@@ -1,0 +1,5 @@
+tries = "asks gcc how large a buffer is, which the model checker answers with -1"
+function = "step"
+outcome = ["unknown"]
+reason_has = "__builtin_object_size"
+cflags = "-std=gnu11"

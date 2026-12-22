@@ -1,0 +1,5 @@
+tries = "gives a constant the type _Float64x by a suffix the model checker reads as another"
+function = "step"
+outcome = ["unknown"]
+reason_has = "suffix"
+cflags = "-std=gnu11"

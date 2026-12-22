@@ -1,0 +1,5 @@
+tries = "breaks __has_include over two lines, behind what looks like a comment in a raw string"
+function = "fee"
+outcome = ["unknown"]
+reason_has = "__has_include"
+cflags = "-std=gnu11"
