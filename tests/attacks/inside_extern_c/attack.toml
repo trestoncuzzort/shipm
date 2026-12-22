@@ -1,0 +1,3 @@
+tries = "changes a function between the braces of extern C, which are there for C++ only"
+function = "next_number"
+outcome = ["changed"]

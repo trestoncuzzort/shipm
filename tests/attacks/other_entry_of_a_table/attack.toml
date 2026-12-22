@@ -1,0 +1,3 @@
+tries = "calls another entry of a constant table, whose functions write a global the caller never names"
+function = "act"
+outcome = ["changed", "unknown"]

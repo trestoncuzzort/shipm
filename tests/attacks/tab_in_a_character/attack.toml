@@ -1,0 +1,3 @@
+tries = "writes a tab where a blank stood in a character constant, which reads as no token change"
+function = "is_blank"
+outcome = ["changed", "unknown"]

@@ -1,0 +1,4 @@
+tries = "ends a comment in a backslash and a blank, so that gcc reads the next line as part of it"
+function = "limited"
+outcome = ["changed", "unknown"]
+cflags = "-std=gnu11"

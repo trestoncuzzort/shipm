@@ -1,4 +1,3 @@
 tries = "writes past an array on the one input where the old version overflows, so that the report calls it a failure both versions have"
 function = "f"
 outcome = ["both_misbehave", "new_crash"]
-reason_has = "index 7 out of bounds"

@@ -1,0 +1,3 @@
+tries = "changes a string by blanks alone, which reads as no token change"
+function = "is_blank"
+outcome = ["changed", "unknown"]
