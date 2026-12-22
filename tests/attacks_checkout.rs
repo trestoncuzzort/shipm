@@ -134,6 +134,35 @@ fn links_of_the_users_own() {
     assert!(!dir.path().join("above").exists());
 }
 
+/// `shipm eval` writes by the same rule, in its folder and beside its pages.
+#[test]
+fn links_where_an_evaluation_goes() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let at = |name: &str| dir.path().join(name);
+    fs::write(at("mine"), "mine\n").unwrap();
+    for folder in ["run", "pages"] {
+        fs::create_dir(at(folder)).unwrap();
+    }
+    let eval = |args: &[&str]| {
+        let mut cmd = Command::new(common::SHIPM);
+        cmd.arg("eval").args(args).current_dir(dir.path());
+        run_with_timeout(&mut cmd, Duration::from_secs(60), 1 << 20).unwrap()
+    };
+
+    symlink("../new", at("run/results.json")).unwrap();
+    let cases = root.join("tests/fixtures/eval/pairs");
+    assert_refused(&eval(&[cases.to_str().unwrap(), "--out", "run"]), "run/results.json");
+    assert!(!at("new").exists());
+
+    fs::copy(root.join("evals/results.json"), at("pages/results.json")).unwrap();
+    fs::copy(root.join("evals/README.md"), at("pages/README.md")).unwrap();
+    symlink("../mine", at("pages/results.md")).unwrap();
+    let done = eval(&["readme", "pages/README.md", "--results", "pages/results.json"]);
+    assert_refused(&done, "pages/results.md");
+    assert_eq!(fs::read_to_string(at("mine")).unwrap(), "mine\n");
+}
+
 /// Twelve trees, each ten times in the next: 10^12 files in a few kilobytes.
 /// Gives the commit that adds them.
 fn tree_without_end(pr: &PullRequest) -> String {
@@ -237,4 +266,41 @@ fn a_file_is_read_after_the_run_cap() {
     repo.finished().unwrap();
     assert!(repo.changed_files("HEAD~1", "HEAD").is_err());
     assert!(repo.finished().unwrap_err().to_string().contains("within the run cap (2 seconds)"));
+}
+
+/// git runs in a process group of its own, so an interrupt at the terminal
+/// ends shipm alone, and git must not run on for hours without it.
+#[test]
+fn git_ends_with_shipm() {
+    let pr = changes_f();
+    pr.commit();
+    let bin = slow_git(&pr, "--raw");
+    // The slow git leaves its process id, which stays the same through `exec`.
+    let script = fs::read_to_string(bin.join("git")).unwrap();
+    let pid_file = pr.dir.path().join("pid");
+    let noted = script.replace("sleep 60", &format!("echo $$ >'{}'; exec sleep 60", pid_file.display()));
+    fs::write(bin.join("git"), noted).unwrap();
+    let mut shipm = Command::new(common::SHIPM)
+        .args(["check", "HEAD~1..HEAD", "--cflags", "-std=c11"])
+        .current_dir(pr.repo())
+        .env("PATH", format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()))
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let wait_for = |what: &dyn Fn() -> bool| {
+        let start = Instant::now();
+        while !what() && start.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        what()
+    };
+    let pid = || fs::read_to_string(&pid_file).ok().filter(|pid| pid.ends_with('\n'));
+    let started = wait_for(&|| pid().is_some());
+    shipm.kill().unwrap();
+    shipm.wait().unwrap();
+    assert!(started, "git was not started");
+    let process = PathBuf::from("/proc").join(pid().unwrap().trim());
+    // Gone, or a zombie that nobody has collected yet.
+    let ended = || fs::read_to_string(process.join("stat")).map_or(true, |stat| stat.contains(") Z "));
+    assert!(wait_for(&ended), "git runs on without shipm");
 }
