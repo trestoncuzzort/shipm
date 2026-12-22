@@ -123,11 +123,11 @@ No false alarm on five refactors. Both time caps are on functions that multiply 
 | 1. Changed functions | `git diff -U0 -M` gives the changed lines. tree-sitter-c maps them to function definitions. Edits that only touch whitespace or comments are skipped, because shipm compares token hashes. | done |
 | 2. Build flags | Reads `compile_commands.json` and keeps only the flags that affect preprocessing. Each revision is preprocessed in its own git worktree with the same flags. glibc's `ctype.h` macros stay function calls (`__NO_CTYPE`), so CBMC uses its models of `isprint` and the like, and the replay uses the C library's own. | done |
 | 3. Two copies, one program | Every function and global the old unit defines is renamed with the `__shipm_old` suffix. The renaming works on source text, using the parse tree of the preprocessed unit. `__func__` keeps its original value, and the `static` functions and variables the harness needs are made linkable. | done |
-| 4. Differential harness | Generated C, appended to the new unit. The same source builds for CBMC, where its inputs can take any value, or for replay, where it reads concrete inputs. It reads the C idioms real parsers use: a cursor (`const char **p`) is compared by the buffer's contents and by where it stops, a pointer after it is the buffer's end, an integer named like a length stays within the buffer, and a structure passed by value is input bytes. | done |
+| 4. Differential harness | Generated C, appended to the new unit. For CBMC, it calls both versions on inputs that can take any value and asserts that they did the same. For a replay, it calls one version on concrete inputs and reports what that version did. It reads the C idioms real parsers use: a cursor (`const char **p`) is compared by the buffer's contents and by where it stops, a pointer after it is the buffer's end, an integer named like a length stays within the buffer, and a structure passed by value is input bytes. | done |
 | 5. Outside calls | Functions defined outside the unit become shared stand-ins. For its *k*-th call, the old and the new version get the same answer, so a difference can only come from the changed code. The calls themselves are compared in order, with their integer and floating-point arguments. C library functions that CBMC models exactly (memory, strings, allocation) keep CBMC's models. | done |
 | 6. Model checking | CBMC 6.11.0, refused at any other version, with flags fixed by a spike whose outputs are committed as test fixtures. CBMC runs with loops unwound 1, 2, 4 and 8 times, then at the full bound. A difference that replays at a small bound is reported at once. `same` needs the full bound. On msgpack-c's printer, the full bound runs out of memory, while one unwinding finds the bug in about a minute. A time cap stops CBMC and everything it started. The cap covers each function's whole comparison after preprocessing: the links, the model checking and the replays. Each counterexample becomes named input bytes, ready for replay. | done |
-| 7. Replay | Each counterexample is compiled with gcc `-fsanitize=address,undefined` and run inside bubblewrap. The linker drops the functions the harness never reaches, so the rest of a real file may call code from other files. gcc also preprocesses both revisions, in the same sandbox: clang cannot compile gcc-preprocessed glibc headers, and CBMC cannot read clang-preprocessed ones. The sandbox has no network. It holds one work folder, the only place it can write. Everything else in it is read-only: the system's program folders, header folders the build names outside the repository, and the headers the build generated in your checkout (a build folder, or an untracked header such as `config.h` beside the sources). The checkout itself, its `.git`, its other untracked files, home folders and keys are not there to read. CBMC runs in the same sandbox. Every tool that reads the pull request's code has its memory capped: the preprocessor, goto-cc and CBMC at 4 GiB of address space, and each replay at 4 GiB of resident memory through the sanitizer's own limit. | done |
-| 8. Verdict | Failed harness checks are replayed with both copies. Failed safety checks are replayed with each copy alone, which tells whether the change adds a crash, fixes one, or leaves one in place. A difference that does not replay is never reported as `changed`. Each finding is replayed first against the real C library with no stand-ins, when the code links without them, so a difference that holds with the real `snprintf` is `changed`, not `conditional`. | done |
+| 7. Replay | The old and the new version become two programs, each compiled from its own unit alone with gcc `-fsanitize=address,undefined`, and each runs on the counterexample's inputs inside bubblewrap. The linker drops the functions a program never reaches, so the rest of a real file may call code from other files. gcc also preprocesses both revisions, in the same sandbox: clang cannot compile gcc-preprocessed glibc headers, and CBMC cannot read clang-preprocessed ones. The sandbox has no network. A replayed program sees only its own binary and can write only to an in-memory `/tmp` that ends with it, so the new version cannot touch the old version's run or a file that a later step reads. The compiler and CBMC's tools get one work folder, the only place they can write. Everything else is read-only: the system's program folders, header folders the build names outside the repository, and the headers the build generated in your checkout (a build folder, or an untracked header such as `config.h` beside the sources). The checkout itself, its `.git`, its other untracked files, home folders and keys are not there to read. CBMC runs in the same sandbox. Every tool that reads the pull request's code has its memory capped: the preprocessor, goto-cc and CBMC at 4 GiB of address space, and each replay at 4 GiB of resident memory through the sanitizer's own limit. | done |
+| 8. Verdict | CBMC only proposes inputs. Whichever check it says can fail, the old and the new program run on that input, and what the two do is the finding: a result differs, the change adds a crash or fixes one, or both crash. The old program then runs once more and must do the same, so code that reads the clock shows no difference. A difference that does not replay is never reported as `changed`. Each finding is replayed first against the real C library with no stand-ins, when the code links without them, so a difference that holds with the real `snprintf` is `changed`, not `conditional`. | done |
 | 9. Report and receipt | `shipm check BASE..HEAD` runs steps 1 to 8 for each changed function. It writes a short Markdown report and a JSON receipt with sorted keys and no times or machine paths, so it is byte-identical across runs on the same commits. Thirteen fixture repositories, one or more per outcome, run end to end in CI. | done |
 | 10. Evaluation | `shipm eval` runs the check on real merged C commits: fixes, each with a known changed input, and refactors, where any finding counts as a false alarm. CI runs it on demand and weekly. See [Evaluation](#evaluation-on-real-merged-commits). | done |
 
@@ -138,27 +138,36 @@ This is real output from the generator (`tests/golden/harness_scalar.c`) for `in
 ```c
 void shipm_harness(void)
 {
-  SHIPM_INPUT(int, shipm_in_0);
-  SHIPM_INPUT(unsigned, shipm_in_1);
+  int shipm_in_0;
+  unsigned shipm_in_1;
   int shipm_out_old;
   int shipm_out_new;
   shipm_stubs_begin();
-  if (SHIPM_RUN_OLD) {
-    shipm_side = 0;
-    shipm_out_old = add__shipm_old(shipm_in_0, shipm_in_1);
-    SHIPM_VALUE("return.old", &shipm_out_old, sizeof shipm_out_old);
-  }
-  if (SHIPM_RUN_NEW) {
-    shipm_side = 1;
-    shipm_out_new = add(shipm_in_0, shipm_in_1);
-    SHIPM_VALUE("return.new", &shipm_out_new, sizeof shipm_out_new);
-  }
-  SHIPM_CHECK(shipm_out_old == shipm_out_new, "shipm.return");
-  SHIPM_CHECK(shipm_calls_equal(), "shipm.calls");
+  shipm_side = 0;
+  shipm_out_old = add__shipm_old(shipm_in_0, shipm_in_1);
+  shipm_side = 1;
+  shipm_out_new = add(shipm_in_0, shipm_in_1);
+  __CPROVER_assert(shipm_out_old == shipm_out_new, "shipm.return");
+  __CPROVER_assert(shipm_calls_equal(), "shipm.calls");
 }
 ```
 
-Under CBMC, `SHIPM_INPUT` declares an uninitialised local, which CBMC treats as any value, and `SHIPM_CHECK` is an assertion. Compiled with `-DSHIPM_REPLAY`, the same file reads each input by name from the command line (`shipm_in_0=05000000`) and prints every value and check as a line of JSON. A counterexample therefore becomes a replay with no translation step in between.
+CBMC treats a local that nothing assigns as any value, so this covers every input. The new version's replay program holds this instead (`tests/golden/replay_scalar.c`), and the old version's program has the same with `add__shipm_old`:
+
+```c
+void shipm_harness(void)
+{
+  int shipm_in_0;
+  shipm_read_input("shipm_in_0", &shipm_in_0, sizeof shipm_in_0);
+  unsigned shipm_in_1;
+  shipm_read_input("shipm_in_1", &shipm_in_1, sizeof shipm_in_1);
+  shipm_stubs_begin();
+  int shipm_out = add(shipm_in_0, shipm_in_1);
+  shipm_report_value("return", &shipm_out, sizeof shipm_out);
+}
+```
+
+It reads each input by name from the command line (`shipm_in_0=05000000`) and prints every result as a line of JSON, which shipm compares with the other program's. A counterexample therefore becomes a replay with no translation step in between.
 
 The test suite runs this end to end on Linux. Take a function that updates a global and change one expression in it, from `(a & 7)` to `(a & 7) + 1`. CBMC then fails exactly `shipm.global.counter` and `shipm.return`, and it proves the other checks.
 
@@ -168,7 +177,7 @@ The test suite runs this end to end on Linux. Take a function that updates a glo
 - **Renaming works on source text, not on CBMC's goto programs.** The harness then compiles with ordinary C compilers, so CBMC and the sanitizer replay build the very same text.
 - **Equality rules favour precision.** Memory is compared by contents, never by address. Floating-point values compare bit for bit, except that any NaN equals any NaN. Read-only globals keep their own initializers in each copy and are not compared.
 - **The toolchain is pinned.** CBMC is installed from its release package and checked against a SHA-256 hash. The CBMC flags are fixed by a spike whose JSON outputs are committed as test fixtures, so the parser is tested against real tool output.
-- **Untrusted code runs without network.** The command-line tool runs pull-request code only inside bubblewrap. The sandbox does not see the rest of the machine. It holds its own work folder, the one place it can write. Everything else in it is read-only: the system's program folders, header folders outside the repository, and the headers the build generated. The planned GitHub Action uses GitHub's two-workflow pattern, so code from a fork never runs near a write token or a secret.
+- **Untrusted code runs without network.** The command-line tool runs pull-request code only inside bubblewrap. The sandbox does not see the rest of the machine. The tools get one work folder to write in, and a replayed program gets none. Everything else is read-only: the system's program folders, header folders outside the repository, and the headers the build generated. The planned GitHub Action uses GitHub's two-workflow pattern, so code from a fork never runs near a write token or a secret.
 
 ## Current limits
 

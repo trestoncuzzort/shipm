@@ -257,3 +257,12 @@ fn large_unit_under_two_seconds() {
     assert!(out.contains("g4999__shipm_old + ext4999(x"));
     assert!(took.as_secs_f64() < 2.0, "took {took:?}");
 }
+
+#[test]
+fn rename_changes_identifiers_and_nothing_else() {
+    let unit = "void fail(const char *s);\nint f(int a) { if (!a) fail(\"fail\"); return failed(a); }\n";
+    assert_eq!(
+        Unit::parse(unit.to_string()).unwrap().rename("fail", "stand_in"),
+        "void stand_in(const char *s);\nint f(int a) { if (!a) stand_in(\"fail\"); return failed(a); }\n"
+    );
+}
