@@ -68,6 +68,9 @@ const MAIN_ENDS_OPEN: &str = "main may end without a return statement, which ret
 pub const NEVER_STARTED: &str =
     "a constructor in the code, which runs before main, ends the program or loops past the \
                              unwind bound, so the model checker never reaches the function";
+/// The search found no difference, and the run that asks whether any input
+/// was compared at all gave no answer.
+const NOT_ASKED: &str = "no difference was found, but whether any input gets to the comparison was not settled";
 /// The replay's memory cap, as CBMC's: a replay that reaches it is not a
 /// finding.
 const REPLAY_MEMORY_CAP_MB: u64 = 4096;
@@ -1077,10 +1080,12 @@ impl Run<'_> {
         let mut unreached_lines = None;
         if let Outcome::Same { bounded, .. } = outcome {
             // The same pair at the same bounds, with questions in place of
-            // the checks. What goes wrong here says nothing about the `same`,
-            // but for what the audit says of the program: `Err`. A
-            // constructor that never lets the harness start needs no check of
-            // its own: nothing is compared then, which is the first question.
+            // the checks. The search alone cannot tell "no difference" from
+            // "nothing was compared", so a `same` needs this run's answer:
+            // `None` when there is none, `Err` for what the audit says of the
+            // program. A constructor that never lets the harness start needs
+            // no check of its own: nothing is compared then, which is the
+            // first question.
             let ask = |questions: &Questions| -> Option<Result<reach::Answer, String>> {
                 fs::write(model_dir.join("reach.i"), asking(questions)).ok()?;
                 let files = [PathBuf::from("reach.i"), PathBuf::from("old.i")];
@@ -1103,7 +1108,10 @@ impl Run<'_> {
                     outcome = Outcome::Unknown { reason: hit.nothing_compared() };
                 }
                 Some(Ok(answer)) => unreached_lines = answer.unreached,
-                None => {}
+                None => {
+                    let cap = if left().is_zero() { "time cap; " } else { "" };
+                    outcome = Outcome::Unknown { reason: format!("{cap}{NOT_ASKED}") };
+                }
             }
         }
         let global = |g: &Global| {

@@ -21,6 +21,7 @@ pub const SENTENCES: &[&str] = &[
     "no build information",
     "no token change",
     "no difference up to unwind {n}",
+    "no difference was found, but whether any input gets to the comparison was not settled",
     "shipm failed on it (a bug in shipm)",
     // A type or a declaration.
     "unsupported type: parameter {}: {}",
