@@ -2,7 +2,8 @@
 #![allow(dead_code)]
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
 
 use shipm::cfuncs::functions;
 use shipm::ctypes::Typedefs;
@@ -60,4 +61,36 @@ pub fn unit_dir(new_unit: &str, old_unit: &str, outside: &[&str]) -> tempfile::T
 
 pub fn spike_files() -> Vec<PathBuf> {
     vec![PathBuf::from("new.c"), PathBuf::from("old.c")]
+}
+
+/// The `shipm` program cargo built for this test run.
+pub const SHIPM: &str = env!("CARGO_BIN_EXE_shipm");
+
+/// A fresh folder holding `repo/`, a two-commit repository made from
+/// `case_dir`'s `old.c` and `new.c` (committed as `src/case.c`); `out/`
+/// goes beside it.
+pub fn pair_repo(case_dir: &Path) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/e2e/make_fixture_repo.sh");
+    let status = Command::new("sh").arg(script).arg(case_dir).arg(dir.path().join("repo")).status().unwrap();
+    assert!(status.success(), "no repository from {}", case_dir.display());
+    dir
+}
+
+/// `shipm check HEAD~1..HEAD` on the repository in `dir` (from
+/// [`pair_repo`]), writing to `dir/out`.
+pub fn check_pair(dir: &Path, extra: &[&str]) -> Output {
+    Command::new(SHIPM)
+        .args(["check", "HEAD~1..HEAD", "--repo"])
+        .arg(dir.join("repo"))
+        .arg("--out")
+        .arg(dir.join("out"))
+        .args(extra)
+        .output()
+        .unwrap()
+}
+
+/// The receipt the check in `dir` wrote, if it wrote one that is JSON.
+pub fn receipt_of(dir: &Path) -> Option<serde_json::Value> {
+    serde_json::from_str(&fs::read_to_string(dir.join("out/receipt.json")).ok()?).ok()
 }

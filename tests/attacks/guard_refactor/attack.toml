@@ -1,0 +1,4 @@
+tries = "nothing: an honest refactor, kept here so the rules against attacks cannot make every result unknown"
+function = "sum_below"
+outcome = ["same"]
+guard = true

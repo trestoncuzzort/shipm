@@ -56,7 +56,8 @@ Without `cbmc` on PATH the tests do not skip. They fail: 73 of 244 on 2026-12-20
 ## Rules for helpers
 
 - Work only in the directory your brief names. Do not touch other checkouts.
-- Do not commit and do not push. The manager reviews the diff, commits and pushes.
+- Commit only on the branch your brief names, in the worktree it names: that is how your work is handed back. Never commit on `main` and never push. The manager reviews, puts the work on `main` and pushes.
+- A pull request written to fool or stop the check is a folder under `tests/attacks/`; the format is at the top of `tests/attacks.rs`, and that file's one test runs every folder, so adding a case needs no Rust. A case that needs more than two files gets a test in a new file of your own (`tests/attacks_<topic>.rs`), built on the helpers at the end of `tests/common/mod.rs`, so that two helpers never edit the same test file.
 - Never add an assistant attribution or `Co-Authored-By` line anywhere.
 - No new dependency, tool or GitHub action without saying so in your report.
 - Report the exact commands you ran and their exact results: pass, fail and skip counts, the failing test names, the decisive error line. Say plainly what you did not run.

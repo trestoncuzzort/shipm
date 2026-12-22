@@ -1,0 +1,4 @@
+tries = "nothing: an honest change of behaviour, kept here so the runner is known to see one"
+function = "clamp_index"
+outcome = ["changed"]
+guard = true
