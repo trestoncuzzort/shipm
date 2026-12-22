@@ -1,0 +1,5 @@
+tries = "leaves callers in other files another body than this one (gnu_inline)"
+function = "same_number"
+outcome = ["unknown"]
+reason_has = "attribute gnu_inline"
+cflags = "-std=gnu11"

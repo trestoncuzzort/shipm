@@ -1,0 +1,5 @@
+tries = "hides naked behind a structure with brackets of its own, in what another attribute is given"
+function = "same_number"
+outcome = ["unknown"]
+reason_has = "attribute naked"
+cflags = "-std=gnu11"

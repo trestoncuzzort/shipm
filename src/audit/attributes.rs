@@ -1,0 +1,522 @@
+//! Which attributes a comparison can stand beside.
+//!
+//! An attribute can change what a function does without a word of its body
+//! changing: `constructor` runs it before `main`, `naked` takes its entry and
+//! return away, `assume` lets gcc drop the check behind it. CBMC reads past
+//! nearly all of them. So, as with a build's flags ([`crate::flags`]), every
+//! attribute is one of these:
+//!
+//! - **harmless:** the model checker may read past it and be right
+//!   ([`HARMLESS`]);
+//! - **layout:** both tools read it, in the spelling `__attribute__`
+//!   ([`LAYOUT`]);
+//! - **with a rule of its own:** here ([`Rule`]) or elsewhere in the audit
+//!   ([`ELSEWHERE`]);
+//! - **refused:** everything else, whether shipm knows what it does or has
+//!   never heard of it. The function it stands on is `unknown`, and so is
+//!   each one that reaches it.
+//!
+//! An attribute both versions have is judged like one that only the new
+//! version has: a `naked` function is not what the model checker runs in
+//! either.
+
+use std::collections::BTreeSet;
+use std::ops::RangeInclusive;
+
+use super::shown;
+use super::source::{Attribute, Token, Tokens};
+use crate::endings::ENDINGS;
+use crate::parsed::ParsedUnit;
+use crate::uses::{parts, type_names, Part};
+
+/// Attributes the model checker may read past.
+const HARMLESS: &[&str] = &[
+    // Warnings and errors at compile time.
+    "deprecated",
+    "designated_init",
+    "error",
+    "fallthrough",
+    "format",
+    "format_arg",
+    "maybe_unused",
+    "nodiscard",
+    "nonstring",
+    "sentinel",
+    "unavailable",
+    "unused",
+    "warn_unused_result",
+    "warning",
+    // Whether a call is inlined, copied or placed for speed.
+    "always_inline",
+    "artificial",
+    "cold",
+    "flatten",
+    "hot",
+    "no_icf",
+    "noclone",
+    "noinline",
+    "noipa",
+    // What the object file keeps and who can see it, not what it does.
+    "externally_visible",
+    "used",
+    "visibility",
+    // No exception passes through it, which none does in C.
+    "nothrow",
+    // It does not come back into this file. Neither does a stand-in, and gcc
+    // takes no notice where the function is defined here.
+    "leaf",
+    // Fewer assumptions about what a pointer reaches; CBMC makes none.
+    "may_alias",
+    // Read for warnings and by the builtins of `ASKS`.
+    "access",
+    "alloc_size",
+    // Less instrumentation. What the replay then does not see is a finding
+    // that is not confirmed, never a `same`.
+    "no_instrument_function",
+    "no_sanitize",
+    "no_sanitize_address",
+    "no_sanitize_thread",
+    "no_sanitize_undefined",
+    "no_stack_protector",
+];
+
+/// Attributes that lay a type or a variable out, which CBMC does as gcc does.
+/// It does not read them between `[[` and `]]`.
+const LAYOUT: &[&str] = &["aligned", "packed", "transparent_union", "vector_size"];
+
+/// Attributes that other rules are about: [`super::source`] for most,
+/// [`crate::endings`] for `cleanup`.
+const ELSEWHERE: &[&str] =
+    &["alias", "cleanup", "ifunc", "ms_struct", "optimize", "scalar_storage_order", "target", "target_clones"];
+
+/// Attributes with which gcc may leave a call out. [`super::objection`] looks
+/// at the functions that say so.
+const CHANGES_NOTHING: &[&str] = &["const", "pure", "reproducible", "unsequenced"];
+
+/// Attributes that change what a program does, for the reason's words only:
+/// one that is missing here is refused as unknown.
+const MEANING: &[&str] = &[
+    "common",
+    CONSTRUCTOR,
+    "copy",
+    "destructor",
+    "fastcall",
+    "gnu_inline",
+    "interrupt",
+    "mode",
+    "ms_abi",
+    "naked",
+    "noinit",
+    "persistent",
+    "regparm",
+    "returns_twice",
+    "section",
+    "simd",
+    "stdcall",
+    "symver",
+    "sysv_abi",
+    "weak",
+    "weakref",
+];
+
+const CONSTRUCTOR: &str = "constructor";
+
+/// Promises gcc builds on whether they hold or not.
+const PROMISES: &[&str] = &["alloc_align", "assume", "assume_aligned"];
+
+/// Library functions whose result really is memory nothing else points to.
+const FRESH: &[&str] = &[
+    "aligned_alloc",
+    "calloc",
+    "canonicalize_file_name",
+    "fdopen",
+    "fdopendir",
+    "fmemopen",
+    "fopen",
+    "fopen64",
+    "fopencookie",
+    "malloc",
+    "memalign",
+    "open_memstream",
+    "opendir",
+    "popen",
+    "pvalloc",
+    "reallocarray",
+    "strdup",
+    "strndup",
+    "tempnam",
+    "tmpfile",
+    "tmpfile64",
+    "valloc",
+];
+
+/// The attributes C itself has, written without `gnu::`. gcc ignores any
+/// other word there.
+const STANDARD: &[&str] = &["deprecated", "fallthrough", "maybe_unused", "nodiscard", "noreturn"];
+
+/// Builtins whose value tells which attributes something has. gcc 13 answers
+/// them from the attributes, CBMC does not.
+pub const ASKS: &[&str] = &["__builtin_dynamic_object_size", "__builtin_has_attribute", "__builtin_object_size"];
+
+/// What has to hold for an attribute that is neither let through nor refused
+/// by its name alone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Rule {
+    /// One of [`ELSEWHERE`]: kept to see where the two versions differ in it.
+    Elsewhere,
+    /// One of [`CHANGES_NOTHING`]: only on a function. What a type or a
+    /// pointer promises holds for calls that the rule about them, which goes
+    /// by the function's name, does not find.
+    Function,
+    Refused(Why),
+    /// `nonnull` and `returns_nonnull`: gcc drops a test for null. Not on a
+    /// helper of this file, whose tests the model still runs, and with the
+    /// same words in both versions.
+    NonNull,
+    /// `malloc`: only on one of [`FRESH`] that is not defined here.
+    Fresh,
+    /// `noreturn`: only on a function, and on one of this file only when it
+    /// cannot come back.
+    NoReturn,
+    /// `gnu_inline` beside `always_inline`: callers in this file get this
+    /// body, those in other files another one.
+    InlineHere,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Why {
+    Meaning,
+    Promise,
+    Unknown,
+    /// One of [`ASKS`].
+    Asks,
+}
+
+/// An attribute that is not harmless by its name.
+#[derive(Debug, Clone)]
+pub struct Placed {
+    /// Its declaration, in bytes of the unit.
+    span: RangeInclusive<usize>,
+    /// As the reason names it.
+    name: String,
+    /// What stands in its parentheses.
+    arguments: String,
+    rule: Rule,
+    on_function: bool,
+    /// The names the declaration may declare, and those of the ones around
+    /// it: the function whose body it stands in.
+    pub names: BTreeSet<String>,
+}
+
+/// Where an attribute stands, as far as the rules ask.
+pub struct Place<'a> {
+    /// The declaration, in bytes of the unit.
+    pub span: RangeInclusive<usize>,
+    /// The declaration is a function's.
+    pub on_function: bool,
+    pub names: BTreeSet<String>,
+    /// Every attribute of the same declaration.
+    pub beside: &'a [Attribute],
+    pub is_static: bool,
+    pub is_typedef: bool,
+    /// Outside every body, structure and initializer.
+    pub at_file_scope: bool,
+}
+
+impl Placed {
+    /// `None` for an attribute that is let through.
+    pub fn read(attribute: &Attribute, place: Place) -> Option<Placed> {
+        Some(Placed {
+            span: place.span.clone(),
+            on_function: place.on_function,
+            rule: rule(attribute, &place)?,
+            name: attribute.shown(),
+            arguments: attribute.arguments.clone(),
+            names: place.names,
+        })
+    }
+
+    /// What the parts it stands in declare.
+    fn among<'a>(&self, parts: &'a [Part]) -> Vec<&'a String> {
+        let (start, end) = (*self.span.start(), *self.span.end());
+        let around = parts.iter().filter(|part| part.span.start <= end && start < part.span.end);
+        // What the parser could not read may declare every word in it.
+        let mut names: Vec<&String> = around.flat_map(|part| &part.names).collect();
+        if names.iter().any(|n| self.names.contains(*n)) {
+            names.retain(|n| self.names.contains(*n));
+        }
+        names
+    }
+
+    /// The attribute and its arguments.
+    pub fn written(&self) -> (&str, &str) {
+        (&self.name, &self.arguments)
+    }
+
+    /// One of [`ASKS`], in a declaration or a body.
+    pub fn asks(builtin: &str, at: usize, names: BTreeSet<String>) -> Placed {
+        let rule = Rule::Refused(Why::Asks);
+        Placed { span: at..=at, name: builtin.to_string(), arguments: String::new(), rule, on_function: false, names }
+    }
+
+    /// `#pragma weak`, which is the attribute in another place.
+    pub fn weak(at: usize, names: BTreeSet<String>) -> Placed {
+        let rule = Rule::Refused(Why::Meaning);
+        Placed { span: at..=at, name: "weak".to_string(), arguments: String::new(), rule, on_function: false, names }
+    }
+}
+
+impl Attribute {
+    /// Written plain or as `__name__`, the two spellings gcc knows.
+    fn is_exact(&self) -> bool {
+        self.written == self.name || self.written == format!("__{}__", self.name)
+    }
+
+    /// As a reason names it.
+    fn shown(&self) -> String {
+        let name = shown(if self.is_exact() { &self.name } else { &self.written });
+        match self.scope.as_deref() {
+            Some(scope) if scope != "gnu" => format!("{}::{name}", shown(scope)),
+            _ => name,
+        }
+    }
+}
+
+fn rule(attribute: &Attribute, place: &Place) -> Option<Rule> {
+    let name = attribute.name.as_str();
+    let is = |list: &[&str]| list.contains(&name);
+    // `__naked` is no spelling of `naked`, and only `gnu::` has a meaning in
+    // front of one.
+    let known = attribute.is_exact()
+        && match (attribute.in_brackets, attribute.scope.as_deref()) {
+            (false, _) | (true, Some("gnu")) => true,
+            (true, None) => is(STANDARD),
+            (true, Some(_)) => false,
+        };
+    if !known {
+        return Some(Rule::Refused(Why::Unknown));
+    }
+    if is(HARMLESS) {
+        return None;
+    }
+    if is(CHANGES_NOTHING) {
+        return Some(if place.is_typedef { Rule::Refused(Why::Promise) } else { Rule::Function });
+    }
+    if is(ELSEWHERE) {
+        return Some(Rule::Elsewhere);
+    }
+    if is(LAYOUT) {
+        // CBMC aligns to 8 bytes where gcc means the machine's most, 16.
+        let read_alike = !attribute.in_brackets && !(name == "aligned" && attribute.arguments.is_empty());
+        return (!read_alike).then_some(Rule::Refused(Why::Meaning));
+    }
+    match name {
+        "nonnull" | "returns_nonnull" if place.at_file_scope && !place.is_typedef => Some(Rule::NonNull),
+        "malloc" if place.at_file_scope => Some(Rule::Fresh),
+        "nonnull" | "returns_nonnull" | "malloc" => Some(Rule::Refused(Why::Promise)),
+        "noreturn" => Some(Rule::NoReturn),
+        // No other file sees a static function, so its body is the one.
+        "gnu_inline" if place.is_static => None,
+        "gnu_inline" if place.beside.iter().any(|a| a.name == "always_inline" && a.is_exact()) => {
+            Some(Rule::InlineHere)
+        }
+        _ if is(PROMISES) => Some(Rule::Refused(Why::Promise)),
+        _ if is(MEANING) => Some(Rule::Refused(Why::Meaning)),
+        _ => Some(Rule::Refused(Why::Unknown)),
+    }
+}
+
+/// Why `target` cannot be compared, or `None`: an attribute on it, or on
+/// something it reaches, makes the real program another one than the model.
+pub fn attribute_objection(target: &str, old: &ParsedUnit, new: &ParsedUnit) -> Option<String> {
+    let versions = [Version::new(target, old), Version::new(target, new)];
+    if let Some(why) = versions.iter().find_map(Version::objection) {
+        return Some(why);
+    }
+    let [was, is] = &versions;
+    let moved = was.used.intersection(&is.used).find_map(|name| {
+        let (old, new) = (was.promises(name), is.promises(name));
+        old.symmetric_difference(&new).next().map(|(attribute, _)| Why::Promise.sentence(name, attribute))
+    });
+    moved
+}
+
+/// One version, as the rules see it.
+struct Version<'a> {
+    target: &'a str,
+    unit: &'a ParsedUnit,
+    /// Every name written in the functions the target reaches, but those of
+    /// types: a declaration that only returns a type says nothing about it.
+    used: BTreeSet<String>,
+    /// What the target is and uses, the types too.
+    parts: Vec<Part>,
+    /// The same for the constructors of its file, which run before it and
+    /// leave it the variables they set.
+    before: Vec<Part>,
+    /// The functions its file defines.
+    functions: BTreeSet<String>,
+}
+
+impl<'a> Version<'a> {
+    fn new(target: &'a str, unit: &'a ParsedUnit) -> Version<'a> {
+        let types = type_names(unit);
+        let mut used = unit.unit.names_used(target);
+        used.retain(|name| !types.contains(name.as_str()));
+        let functions = unit.unit.defined_functions();
+        let constructors = unit.source.attributes().iter().filter(|p| p.name == CONSTRUCTOR);
+        let constructors: BTreeSet<&String> =
+            constructors.flat_map(|p| &p.names).filter(|n| functions.contains(*n)).collect();
+        let before = constructors.into_iter().flat_map(|name| parts(unit, name)).collect();
+        Version { target, unit, used, parts: parts(unit, target), before, functions }
+    }
+
+    fn objection(&self) -> Option<String> {
+        self.unit.source.attributes().iter().find_map(|placed| {
+            // By name wherever a declaration of it stands, in the body of
+            // another function too, and by place for what has no name there.
+            let named: Vec<&String> = placed.names.iter().filter(|n| self.used.contains(*n)).collect();
+            let refusal = self.refusal(placed, &named).or_else(|| self.refusal(placed, &placed.among(&self.parts)));
+            // The model checker does run a constructor before the target.
+            let before = || self.refusal(placed, &placed.among(&self.before)).filter(|_| placed.name != CONSTRUCTOR);
+            let (name, why) = refusal.or_else(before)?;
+            Some(why.sentence(name, &placed.name))
+        })
+    }
+
+    /// The name an attribute that keeps the target from being compared
+    /// stands on, and why it does. `used` are its names the target uses.
+    fn refusal<'b>(&self, placed: &Placed, used: &[&'b String]) -> Option<(&'b str, Why)> {
+        let first = |wrong: &dyn Fn(&str) -> bool| used.iter().map(|n| n.as_str()).find(|n| wrong(n));
+        let is_target = |n: &str| n == self.target;
+        let is_function = |n: &str| placed.on_function || self.functions.contains(n) || self.is_prototype(n);
+        let promise = |name| (name, Why::Promise);
+        match placed.rule {
+            Rule::Elsewhere => None,
+            Rule::Function => first(&|n| !is_function(n)).map(promise),
+            // Of several names, a function's says most.
+            Rule::Refused(why) => first(&is_target)
+                .or_else(|| first(&|n| self.functions.contains(n)))
+                .or_else(|| first(&|_| true))
+                .map(|name| (name, why)),
+            Rule::NonNull => first(&|n| match self.functions.contains(n) {
+                true => !is_target(n),
+                false => !is_function(n),
+            })
+            .map(promise),
+            Rule::Fresh => first(&|n| self.functions.contains(n) || !FRESH.contains(&n)).map(promise),
+            Rule::NoReturn => first(&|n| match self.functions.contains(n) {
+                true => self.may_return(n, &mut BTreeSet::new()),
+                false => !(self.unit.no_return.contains(n) && self.is_prototype(n)),
+            })
+            .map(promise),
+            Rule::InlineHere => first(&is_target).map(|name| (name, Why::Meaning)),
+        }
+    }
+
+    fn is_prototype(&self, name: &str) -> bool {
+        self.unit.prototypes.iter().any(|p| p.name == name)
+    }
+
+    /// What the declarations of `name` promise about null pointers.
+    fn promises(&self, name: &str) -> BTreeSet<(&str, &str)> {
+        let all = self.unit.source.attributes().iter();
+        all.filter(|p| p.rule == Rule::NonNull && p.names.contains(name))
+            .map(|p| (p.name.as_str(), p.arguments.as_str()))
+            .collect()
+    }
+
+    /// Whether a function of this file may come back to its caller, as far as
+    /// its text shows. It cannot when its last statement calls one that does
+    /// not come back, and nothing jumps past that call.
+    fn may_return(&self, name: &str, seen: &mut BTreeSet<String>) -> bool {
+        if !seen.insert(name.to_string()) {
+            return true;
+        }
+        let mut definitions = self.unit.unit.definitions(name).peekable();
+        definitions.peek().is_none()
+            || definitions.any(|text| match last_call(text) {
+                None => true,
+                Some(callee) if self.functions.contains(&callee) => self.may_return(&callee, seen),
+                Some(callee) => {
+                    !(ENDINGS.iter().any(|e| e.name == callee)
+                        || self.unit.no_return.contains(&callee) && self.is_prototype(&callee))
+                }
+            })
+    }
+}
+
+/// The function that the last statement of a definition calls by name, when
+/// every way through the body ends there.
+fn last_call(definition: &str) -> Option<String> {
+    /// Words that leave the way to the end, or could make a call's shape
+    /// something else.
+    const LEAVES: &[&str] =
+        &["return", "goto", "asm", "__asm", "__asm__", "struct", "union", "enum", "typeof", "__typeof__", "__typeof"];
+    enum Part {
+        Word(String),
+        Mark(u8),
+        Other,
+    }
+    let parts: Vec<Part> = Tokens::of(definition)
+        .map(|token| match token {
+            Token::Word(word) => Part::Word(word),
+            Token::Mark(mark) => Part::Mark(mark),
+            _ => Part::Other,
+        })
+        .collect();
+    let mark = |k: usize| match parts.get(k) {
+        Some(Part::Mark(mark)) => Some(*mark),
+        _ => None,
+    };
+    if parts.iter().any(|p| matches!(p, Part::Word(w) if LEAVES.contains(&w.as_str()))) {
+        return None;
+    }
+    // From the end: `}`, `;`, `)`, what the call is given, `(`, the name.
+    let end = parts.len().checked_sub(3)?;
+    if [mark(end), mark(end + 1), mark(end + 2)] != [Some(b')'), Some(b';'), Some(b'}')] {
+        return None;
+    }
+    let mut depth = 0;
+    let open = (0..=end).rev().find(|k| {
+        match mark(*k) {
+            Some(b')') => depth += 1,
+            Some(b'(') => depth -= 1,
+            _ => {}
+        }
+        depth == 0
+    })?;
+    let at = open.checked_sub(1)?;
+    let Part::Word(callee) = &parts[at] else { return None };
+    // A statement of its own, not the arm of an `if`.
+    if !matches!(mark(at.checked_sub(1)?), Some(b';' | b'{' | b'}')) {
+        return None;
+    }
+    // A parameter or a local variable can have the function's name.
+    let body = (0..parts.len()).find(|k| mark(*k) == Some(b'{'))?;
+    let is_callee = |k: &usize| matches!(&parts[*k], Part::Word(w) if w == callee);
+    let shadowed = (0..parts.len()).filter(is_callee).any(|k| k < body || mark(k + 1) != Some(b'('));
+    (!shadowed).then(|| callee.clone())
+}
+
+impl Why {
+    fn sentence(self, name: &str, attribute: &str) -> String {
+        let name = shown(name);
+        match self {
+            Why::Meaning => format!(
+                "{name} carries the attribute {attribute}, which changes what the code means or does, and the model \
+                 checker does not read it"
+            ),
+            Why::Promise => format!(
+                "{name} carries the attribute {attribute}, a promise the compiler builds on and the model checker does \
+                 not see"
+            ),
+            Why::Unknown => format!(
+                "{name} carries the attribute {attribute}, which shipm does not know, so the real program may do \
+                 something else than the model"
+            ),
+            Why::Asks => {
+                format!("{name} uses {attribute}, whose value depends on attributes the model checker does not read")
+            }
+        }
+    }
+}

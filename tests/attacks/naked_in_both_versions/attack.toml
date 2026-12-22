@@ -1,0 +1,5 @@
+tries = "changes a function that was naked before: the model checker runs neither version as it is"
+function = "same_number"
+outcome = ["unknown"]
+reason_has = "attribute naked"
+cflags = "-std=gnu11"

@@ -41,6 +41,7 @@ pub const SENTENCES: &[&str] = &[
     "uses {}, which changed",
     "uses a name before one of the versions declares it",
     "comes after a #pragma that changed",
+    "carries an attribute that changed",
     "its code changed through a macro or a header",
     "its code changed where a check does not read it",
     // What a comparison cannot see of such a change.
@@ -89,6 +90,10 @@ pub const SENTENCES: &[&str] = &[
     "#pragma STDC FLOAT_CONST_DECIMAL64 is in the code, which the model checker does not read",
     "a .symver line in assembly picks the version of {} the program links to, which the model checker does not read",
     "the two versions link {} by different names (an assembler label)",
+    "{} carries the attribute {}, which changes what the code means or does, and the model checker does not read it",
+    "{} carries the attribute {}, a promise the compiler builds on and the model checker does not see",
+    "{} carries the attribute {}, which shipm does not know, so the real program may do something else than the model",
+    "{} uses {}, whose value depends on attributes the model checker does not read",
     "the code uses the name {}, and names with shipm_ in them belong to the check",
     "the file holds assembly outside its functions, which the model checker leaves out",
     "assembly in the code defines a symbol or changes the section, which acts even where it never runs, and the model \

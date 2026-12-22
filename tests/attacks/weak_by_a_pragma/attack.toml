@@ -1,0 +1,5 @@
+tries = "makes a function weak with a pragma, so that one of another file takes its place"
+function = "same_number"
+outcome = ["unknown"]
+reason_has = "attribute weak"
+cflags = "-std=gnu11"

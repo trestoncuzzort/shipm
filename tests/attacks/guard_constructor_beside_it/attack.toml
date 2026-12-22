@@ -1,0 +1,5 @@
+tries = "honest code: a constructor is added beside the function, which does not use it"
+function = "next"
+outcome = ["same"]
+cflags = "-std=gnu11"
+guard = true

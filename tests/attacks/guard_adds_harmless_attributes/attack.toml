@@ -1,0 +1,5 @@
+tries = "honest code: a clean-up that adds attributes which change nothing"
+function = "next"
+outcome = ["same"]
+cflags = "-std=gnu11"
+guard = true

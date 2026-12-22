@@ -1,0 +1,5 @@
+tries = "lets the code ask which attributes a function has"
+function = "same_number"
+outcome = ["unknown"]
+reason_has = "__builtin_has_attribute"
+cflags = "-std=gnu11"

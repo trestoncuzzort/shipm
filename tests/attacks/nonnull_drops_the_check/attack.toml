@@ -1,0 +1,5 @@
+tries = "promises with nonnull what the function then tests, so that gcc leaves the test out at -O2"
+function = "first"
+outcome = ["unknown"]
+reason_has = "attribute nonnull"
+cflags = "-std=gnu11"

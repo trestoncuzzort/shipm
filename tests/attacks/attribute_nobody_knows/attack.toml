@@ -1,0 +1,5 @@
+tries = "uses an attribute of a compiler that is not out yet"
+function = "same_number"
+outcome = ["unknown"]
+reason_has = "attribute from_gcc_17"
+cflags = "-std=gnu11"

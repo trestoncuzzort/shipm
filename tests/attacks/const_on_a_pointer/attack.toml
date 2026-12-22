@@ -1,0 +1,5 @@
+tries = "says const of what a pointer calls, so that gcc leaves the call out"
+function = "record"
+outcome = ["unknown"]
+reason_has = "attribute const"
+cflags = "-std=gnu11"

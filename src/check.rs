@@ -820,6 +820,9 @@ impl Run<'_> {
         ) {
             return Ok(Compared::unknown(why));
         }
+        if let Some(why) = audit::attribute_objection(name, old, new) {
+            return Ok(Compared::unknown(why));
+        }
         let used: BTreeSet<String> = old_used.union(&new_used).cloned().collect();
         if used.contains("main") && (old_unit.main_ends_open() || new_unit.main_ends_open()) {
             return Ok(Compared::unknown(MAIN_ENDS_OPEN));

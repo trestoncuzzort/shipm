@@ -1,0 +1,5 @@
+tries = "honest code: the attributes of glibc and of most projects, on every kind of declaration"
+function = "measure"
+outcome = ["same"]
+cflags = "-std=gnu11"
+guard = true

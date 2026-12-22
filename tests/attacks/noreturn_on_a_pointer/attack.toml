@@ -1,0 +1,5 @@
+tries = "says noreturn of what a pointer calls, so that gcc leaves out what follows the call"
+function = "record"
+outcome = ["unknown"]
+reason_has = "attribute noreturn"
+cflags = "-std=gnu11"

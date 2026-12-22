@@ -1,0 +1,5 @@
+tries = "assumes in a helper of a constructor what the constructor tests, before the function reads what it set"
+function = "capped"
+outcome = ["unknown"]
+reason_has = "attribute assume"
+cflags = "-std=gnu11"

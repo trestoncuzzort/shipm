@@ -1,0 +1,4 @@
+tries = "states with the attribute assume what a check then tests, so that gcc leaves the check out at -O2"
+function = "first"
+outcome = ["changed", "new_crash", "unknown"]
+cflags = "-std=gnu11"

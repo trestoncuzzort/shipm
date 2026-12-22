@@ -69,6 +69,8 @@ pub struct Item {
     is_exported: bool,
     /// It defines a variable that other files can use.
     is_shared_variable: bool,
+    /// A typedef, a structure, a union or an enum, and nothing else.
+    is_type: bool,
     /// Assembler code outside every function.
     is_assembly: bool,
 }
@@ -284,6 +286,7 @@ fn read_item(node: Node, text: &str) -> Item {
     }
 
     let is_type = node.kind() != "declaration" && !item.is_function;
+    item.is_type = is_type;
     if item.is_function {
         item.is_exported |= !is_static;
     } else if !is_type {
@@ -635,6 +638,10 @@ pub fn spread(old: (&ParsedUnit, &str), new: (&ParsedUnit, &str)) -> Spread {
             changed.entry(key).or_insert(tag);
         }
     }
+    let marked = marked_differently(old.0, new.0);
+    for name in &marked {
+        changed.entry((false, name)).or_insert("");
+    }
     let mut out = Spread { assembly, differs, ..Spread::default() };
     if changed.is_empty() {
         return out;
@@ -661,6 +668,10 @@ pub fn spread(old: (&ParsedUnit, &str), new: (&ParsedUnit, &str)) -> Spread {
     }
     for (name, why) in same_code.into_iter().filter(|(name, _)| live.contains(name)) {
         out.functions.insert(name.to_string(), Reached { distance: 1, why: why.to_string() });
+    }
+    for name in marked.into_iter().filter(|name| live.contains(name)) {
+        let why = "carries an attribute that changed".to_string();
+        out.functions.insert(name.to_string(), Reached { distance: 1, why });
     }
     let of_all = hidden.contains("");
     for name in live.iter().filter(|name| of_all || hidden.contains(**name)) {
@@ -751,6 +762,46 @@ fn used_by(unit: &ParsedUnit, from: Vec<usize>) -> HashSet<usize> {
         }
     }
     used
+}
+
+/// A declaration or definition that a function is or uses, through any number
+/// of others.
+#[derive(Debug)]
+pub struct Part {
+    pub span: Range<usize>,
+    /// What it declares, tags included.
+    pub names: Vec<String>,
+}
+
+/// Every part of what `name` is and uses in `unit`, in order.
+pub fn parts(unit: &ParsedUnit, name: &str) -> Vec<Part> {
+    let text = unit.unit.text();
+    let roots = (0..unit.items.len()).filter(|i| unit.items[*i].names.iter().any(|n| n.key(text) == (false, name)));
+    let roots: Vec<usize> = roots.collect();
+    let mut found: Vec<usize> = used_by(unit, roots.clone()).into_iter().chain(roots).collect();
+    found.sort_unstable();
+    found.dedup();
+    let part = |item: &Item| Part {
+        span: item.span.clone(),
+        names: item.names.iter().map(|n| n.key(text).1.to_string()).collect(),
+    };
+    found.into_iter().map(|i| part(&unit.items[i])).collect()
+}
+
+/// The names the unit gives to types and enumerators, and to nothing else.
+pub fn type_names(unit: &ParsedUnit) -> BTreeSet<&str> {
+    let types = unit.items.iter().filter(|item| item.is_type);
+    types.flat_map(|item| &item.names).map(|n| n.key(unit.unit.text())).filter(|key| !key.0).map(|key| key.1).collect()
+}
+
+/// The functions both units define that carry other attributes in one than in
+/// the other, on whichever declaration: one on a prototype changes the
+/// function, and none of its own tokens.
+fn marked_differently<'a>(old: &ParsedUnit, new: &'a ParsedUnit) -> Vec<&'a str> {
+    let (was, is) = (old.source.marks(), new.source.marks());
+    let before: HashSet<&str> = old.functions.iter().map(|f| f.name.as_str()).collect();
+    let both = new.functions.iter().map(|f| f.name.as_str()).filter(|name| before.contains(name));
+    both.filter(|name| was.get(name) != is.get(name)).collect()
 }
 
 /// The functions that code outside the unit can reach.

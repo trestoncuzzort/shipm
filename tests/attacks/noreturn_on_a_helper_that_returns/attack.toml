@@ -1,0 +1,5 @@
+tries = "says noreturn of a helper that comes back, so that gcc leaves out what follows the call"
+function = "record"
+outcome = ["unknown"]
+reason_has = "attribute noreturn"
+cflags = "-std=gnu11"

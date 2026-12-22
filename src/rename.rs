@@ -190,6 +190,12 @@ impl Unit {
             .map(|f| &self.text[f.span.start..f.span.end])
     }
 
+    /// The text of each definition of `name`.
+    pub fn definitions<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a str> {
+        let named = self.functions.iter().filter(move |f| f.name == name);
+        named.map(|f| &self.text[f.span.start..f.span.end])
+    }
+
     pub fn reachable(&self, root: &str) -> Reach {
         let by_name: HashMap<&str, Vec<&FnDef>> = self.functions.iter().fold(HashMap::new(), |mut map, f| {
             map.entry(f.name.as_str()).or_default().push(f);

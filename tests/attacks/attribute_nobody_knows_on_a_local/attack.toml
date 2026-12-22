@@ -1,0 +1,5 @@
+tries = "puts an attribute shipm has never heard of on a local variable"
+function = "twice"
+outcome = ["unknown"]
+reason_has = "attribute from_gcc_17"
+cflags = "-std=gnu11"

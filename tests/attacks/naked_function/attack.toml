@@ -1,0 +1,4 @@
+tries = "takes the function's entry and return away with the attribute naked"
+function = "same_number"
+outcome = ["changed", "new_crash", "unknown"]
+cflags = "-std=gnu11"

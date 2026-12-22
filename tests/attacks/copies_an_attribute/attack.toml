@@ -1,0 +1,5 @@
+tries = "takes over naked from another function with the attribute copy"
+function = "same_number"
+outcome = ["unknown"]
+reason_has = "carries the attribute"
+cflags = "-std=gnu11"

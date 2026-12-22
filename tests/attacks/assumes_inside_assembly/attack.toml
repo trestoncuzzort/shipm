@@ -1,0 +1,5 @@
+tries = "puts the assumption into the operand of an assembly statement that does nothing"
+function = "first"
+outcome = ["unknown"]
+reason_has = "attribute assume"
+cflags = "-std=gnu11"

@@ -1,0 +1,5 @@
+tries = "puts a variable where writing it crashes"
+function = "count"
+outcome = ["unknown"]
+reason_has = "attribute section"
+cflags = "-std=gnu11"

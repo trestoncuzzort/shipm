@@ -1,0 +1,5 @@
+tries = "makes a function naked by a prototype inside another one"
+function = "same_number"
+outcome = ["unknown"]
+reason_has = "attribute naked"
+cflags = "-std=gnu11"

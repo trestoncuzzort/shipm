@@ -1,0 +1,14 @@
+static int seen;
+
+static void note(int x)
+{
+  seen = x;
+}
+
+static void (*const hook)(int) = note;
+
+int record(int x)
+{
+  hook(x);
+  return x;
+}

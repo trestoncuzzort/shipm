@@ -1,0 +1,5 @@
+tries = "lets the code ask how large a buffer is, which gcc reads from the attribute access"
+function = "length_of"
+outcome = ["unknown"]
+reason_has = "__builtin_dynamic_object_size"
+cflags = "-std=gnu11"

@@ -1,0 +1,5 @@
+tries = "packs a structure in the spelling of C23, which the model checker does not read"
+function = "size_of_it"
+outcome = ["unknown"]
+reason_has = "attribute packed"
+cflags = "-std=gnu11"

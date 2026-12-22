@@ -1,0 +1,5 @@
+tries = "makes a number wider with mode, two structures away from the function"
+function = "size_of_it"
+outcome = ["unknown"]
+reason_has = "attribute mode"
+cflags = "-std=gnu11"

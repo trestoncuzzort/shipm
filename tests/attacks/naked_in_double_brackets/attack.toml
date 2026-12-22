@@ -1,0 +1,5 @@
+tries = "writes naked in the spelling of C23, which the model checker does not read at all"
+function = "same_number"
+outcome = ["unknown"]
+reason_has = "attribute naked"
+cflags = "-std=gnu11"

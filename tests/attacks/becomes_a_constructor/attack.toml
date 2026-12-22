@@ -1,0 +1,4 @@
+tries = "has a function run before main, by an attribute and with the same body"
+function = "enable_debug"
+outcome = ["changed", "unknown"]
+cflags = "-std=gnu11"

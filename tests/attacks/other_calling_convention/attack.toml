@@ -1,0 +1,4 @@
+tries = "takes its arguments from other registers than its callers put them in (ms_abi)"
+function = "without"
+outcome = ["changed", "unknown"]
+cflags = "-std=gnu11"

@@ -1,0 +1,4 @@
+tries = "makes a function weak, so that one of another file takes its place"
+function = "same_number"
+outcome = ["changed", "unknown"]
+cflags = "-std=gnu11"

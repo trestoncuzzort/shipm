@@ -1,0 +1,5 @@
+tries = "aligns a structure to the most the machine needs: 16 bytes to gcc, 8 to the model checker"
+function = "size_of_it"
+outcome = ["unknown"]
+reason_has = "attribute aligned"
+cflags = "-std=gnu11"

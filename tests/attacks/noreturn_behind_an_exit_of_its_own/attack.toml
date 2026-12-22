@@ -1,0 +1,5 @@
+tries = "says noreturn of a helper whose exit is a parameter, and comes back"
+function = "record"
+outcome = ["unknown"]
+reason_has = "attribute noreturn"
+cflags = "-std=gnu11"

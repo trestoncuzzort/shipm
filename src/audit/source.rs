@@ -14,6 +14,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::mem::take;
 
+use super::attributes::{Place, Placed, ASKS};
 use super::shown;
 
 /// What one unit's text says about how it is compiled and linked.
@@ -21,6 +22,7 @@ use super::shown;
 pub struct Source {
     refused: Option<String>,
     links: Vec<Link>,
+    attributes: Vec<Placed>,
 }
 
 /// A declaration, or a line, that changes what a name stands for.
@@ -60,7 +62,9 @@ pub struct Names<'a> {
 impl Source {
     pub fn read(unit: &str) -> Source {
         let mut reader = Reader::default();
-        for token in Tokens::of(unit) {
+        let mut tokens = Tokens::of(unit);
+        while let Some(token) = tokens.next() {
+            reader.at = tokens.at.saturating_sub(1);
             reader.take(token);
             if reader.out.refused.is_some() {
                 break;
@@ -73,6 +77,22 @@ impl Source {
     /// Why no function of this unit can be checked, or `None`.
     pub fn objection(&self) -> Option<String> {
         self.refused.clone()
+    }
+
+    /// The attributes that can change what the code does.
+    pub fn attributes(&self) -> &[Placed] {
+        &self.attributes
+    }
+
+    /// The same by the names they may stand on, each with its arguments.
+    pub fn marks(&self) -> BTreeMap<&str, BTreeSet<(&str, &str)>> {
+        let mut marks: BTreeMap<&str, BTreeSet<(&str, &str)>> = BTreeMap::new();
+        for placed in &self.attributes {
+            for name in &placed.names {
+                marks.entry(name).or_default().insert(placed.written());
+            }
+        }
+        marks
     }
 
     /// The names in declarations that say `const` or `pure`.
@@ -145,17 +165,41 @@ pub fn link_objection(old: &Names, new: &Names) -> Option<String> {
     Some(format!("the two versions link {} by different names (an assembler label)", shown(moved)))
 }
 
-/// An attribute with the text of its string arguments.
+/// An attribute as the code writes it.
 #[derive(Debug, Default)]
-struct Attribute {
+pub struct Attribute {
     /// Without the underscores around it.
-    name: String,
-    text: Vec<u8>,
+    pub name: String,
+    /// With them.
+    pub written: String,
+    /// Between `[[` and `]]`, and there behind this name: `gnu::`.
+    pub in_brackets: bool,
+    pub scope: Option<String>,
+    /// The text of its string arguments.
+    pub text: Vec<u8>,
+    /// Its arguments, token by token, without the parentheses around them.
+    pub arguments: String,
+}
+
+/// A list of attributes that is open. One can stand inside another's
+/// arguments, and so can braces: `aligned(sizeof(struct { int a[(2)]; }))`.
+struct List {
+    /// How many declarations were around the one it began in, and how deep in
+    /// parentheses that was.
+    around: usize,
+    parens: usize,
+    in_brackets: bool,
+    /// The place of the attribute being read among its declaration's.
+    current: Option<usize>,
 }
 
 /// The declaration or statement being read.
 #[derive(Default)]
 struct Declaration {
+    /// Where its first token ends.
+    start: Option<usize>,
+    /// Parameters stand behind a name of its own, so it declares a function.
+    is_function: bool,
     /// The names it may declare: every word outside a list of parameters,
     /// its types too.
     words: Vec<String>,
@@ -224,10 +268,11 @@ impl Declaration {
     /// A parenthesis opens. Behind a declarator's name it holds parameters;
     /// anywhere else it can hold the name, as in `int (hook)`. In doubt, as
     /// behind one word that may be a typedef's, it counts as the latter.
-    fn open(&mut self) {
+    fn open(&mut self, mark: u8) {
         if self.parens == 0 {
             let needed = if self.listed || self.typed { 1 } else { 2 };
             self.parameters = self.candidates >= needed;
+            self.is_function |= self.parameters && mark == b'(';
         }
         self.parens += 1;
     }
@@ -266,8 +311,10 @@ struct Reader {
     around: Vec<Declaration>,
     /// The strings that stand side by side here: C reads them as one.
     joined: Vec<u8>,
-    /// How deep the attribute list that is open began.
-    attribute: Option<usize>,
+    /// The attribute lists that are open, the innermost last.
+    lists: Vec<List>,
+    /// Where the token being read ends.
+    at: usize,
     assembly: Option<Assembly>,
     after_bracket: bool,
 }
@@ -279,6 +326,7 @@ impl Reader {
 
     fn take(&mut self, token: Token) {
         let after_bracket = take(&mut self.after_bracket);
+        self.now.start.get_or_insert(self.at);
         match token {
             Token::Text(text) => self.text(&text),
             Token::Word(word) => self.word(word),
@@ -301,10 +349,36 @@ impl Reader {
         }
         if let Some(assembly) = self.assembly.as_mut().filter(|a| a.open.is_some() && !a.operands) {
             assembly.text.extend(text);
-        } else if self.attribute.is_some() {
-            if let Some(attribute) = self.now.attributes.last_mut() {
-                attribute.text.extend(text);
-            }
+        } else if let Some(attribute) = self.attribute() {
+            attribute.text.extend(text);
+            attribute.arguments.push_str(&format!("{:?} ", String::from_utf8_lossy(text)));
+        }
+    }
+
+    /// The attribute whose arguments are being read.
+    fn attribute(&mut self) -> Option<&mut Attribute> {
+        let list = self.lists.last()?;
+        let declaration = match self.around.get_mut(list.around) {
+            Some(declaration) => declaration,
+            None => &mut self.now,
+        };
+        declaration.attributes.get_mut(list.current?)
+    }
+
+    /// Whether the innermost list is open right here, and not around the
+    /// arguments of one of its attributes.
+    fn in_list(&self) -> bool {
+        self.lists.last().is_some_and(|l| l.around == self.around.len() && l.parens + 2 == self.now.parens)
+    }
+
+    fn open_list(&mut self, parens: usize, in_brackets: bool) {
+        self.lists.push(List { around: self.around.len(), parens, in_brackets, current: None });
+    }
+
+    fn close_lists(&mut self) {
+        let (around, parens) = (self.around.len(), self.now.parens);
+        while self.lists.last().is_some_and(|l| around < l.around || around == l.around && parens <= l.parens) {
+            self.lists.pop();
         }
     }
 
@@ -321,10 +395,15 @@ impl Reader {
         if !["L", "u", "U", "u8"].contains(&word.as_str()) {
             self.joined.clear();
         }
-        if self.assembly.is_some() {
+        // The operands of an `asm` are expressions, which can hold attributes.
+        let is_list = matches!(word.as_str(), "__attribute__" | "__attribute");
+        if self.assembly.as_ref().is_some_and(|a| !a.operands || self.lists.is_empty() && !is_list) {
             return;
         }
-        let parens = self.now.parens;
+        if ASKS.contains(&word.as_str()) {
+            let names = self.names(&self.now);
+            self.out.attributes.push(Placed::asks(&word, self.at, names));
+        }
         match word.as_str() {
             "asm" | "__asm" | "__asm__" => {
                 const STATEMENTS: &[&str] = &["do", "else", "for", "if", "switch", "while"];
@@ -340,34 +419,89 @@ impl Reader {
                     text: Vec::new(),
                 });
             }
-            "__attribute__" | "__attribute" => self.attribute = Some(parens),
-            _ if self.attribute.is_some_and(|began| parens == began + 2) => {
-                let name = word.trim_start_matches("__").trim_end_matches("__").to_string();
-                self.now.attributes.push(Attribute { name, text: Vec::new() });
+            _ if is_list => self.open_list(self.now.parens, false),
+            _ if self.in_list() => self.named(&word),
+            _ if !self.lists.is_empty() => {
+                if let Some(attribute) = self.attribute() {
+                    attribute.arguments.push_str(&word);
+                    attribute.arguments.push(' ');
+                }
             }
-            _ if self.attribute.is_some() => {}
-            _ => self.now.word(word),
+            _ => {
+                if word == "_Noreturn" {
+                    let name = "noreturn".to_string();
+                    self.now.attributes.push(Attribute { written: name.clone(), name, ..Attribute::default() });
+                }
+                self.now.word(word);
+            }
         }
     }
 
+    /// An attribute's name, or the second half of one: `gnu::packed`.
+    fn named(&mut self, word: &str) {
+        let Some(list) = self.lists.last_mut() else { return };
+        let name = word.trim_start_matches("__").trim_end_matches("__").to_string();
+        let written = word.to_string();
+        let half = list.current.and_then(|k| self.now.attributes.get_mut(k)).filter(|a| a.scope.is_some());
+        if let Some(attribute) = half.filter(|a| a.name.is_empty()) {
+            (attribute.name, attribute.written) = (name, written);
+            return;
+        }
+        list.current = Some(self.now.attributes.len());
+        let attribute = Attribute { name, written, in_brackets: list.in_brackets, ..Attribute::default() };
+        self.now.attributes.push(attribute);
+    }
+
+    /// A mark in an open list: the end of an attribute, the `::` behind its
+    /// scope, or a part of its arguments.
+    fn mark_in_list(&mut self, mark: u8) {
+        let in_list = self.in_list();
+        let Some(list) = self.lists.last_mut() else { return };
+        let (in_brackets, closes) = (list.in_brackets, self.now.parens <= list.parens + 3);
+        if in_list && mark == b',' {
+            list.current = None;
+        }
+        let Some(attribute) = self.attribute() else { return };
+        match mark {
+            b':' if in_list && in_brackets && attribute.scope.is_none() => {
+                attribute.scope = Some(take(&mut attribute.name));
+            }
+            // The parentheses around the arguments.
+            _ if in_list => {}
+            b')' if closes => {}
+            _ => {
+                attribute.arguments.push(mark as char);
+                if mark == b',' {
+                    attribute.text.push(b',');
+                }
+            }
+        }
+    }
+
+    /// Every name an attribute of `declaration` may stand on: the ones it
+    /// declares, and what it stands in. A word of C itself is no name.
+    fn names(&self, declaration: &Declaration) -> BTreeSet<String> {
+        let is_name = |w: &&String| ![QUALIFIERS, TYPES, RECORDS].iter().any(|words| words.contains(&w.as_str()));
+        self.around.iter().chain([declaration]).flat_map(|d| &d.words).filter(is_name).cloned().collect()
+    }
+
     fn mark(&mut self, mark: u8, after_bracket: bool) {
+        self.mark_in_list(mark);
         match mark {
             b'\\' => self.refuse(STRAY_BACKSLASH),
             b'(' | b'[' => {
-                if mark == b'[' && after_bracket && self.attribute.is_none() {
-                    self.attribute = Some(self.now.parens - 1);
+                if mark == b'[' && after_bracket {
+                    self.open_list(self.now.parens - 1, true);
                 }
                 self.after_bracket = mark == b'[';
-                self.now.open();
+                self.now.open(mark);
                 if let Some(assembly) = &mut self.assembly {
                     assembly.open.get_or_insert(self.now.parens);
                 }
             }
             b')' | b']' => {
                 self.now.close();
-                if self.attribute.is_some_and(|began| self.now.parens <= began) {
-                    self.attribute = None;
-                }
+                self.close_lists();
                 if self.assembly.as_ref().and_then(|a| a.open).is_some_and(|open| self.now.parens < open) {
                     self.assembly();
                 }
@@ -376,11 +510,7 @@ impl Reader {
                 Some(assembly) => assembly.operands = true,
                 None => self.now.labelled = self.now.words.len(),
             },
-            b',' if self.attribute.is_some() => {
-                if let Some(attribute) = self.now.attributes.last_mut() {
-                    attribute.text.push(b',');
-                }
-            }
+            b',' if !self.lists.is_empty() => {}
             b',' if self.now.parens == 0 => (self.now.listed, self.now.candidates) = (true, 0),
             b'=' if self.now.parens == 0 => self.now.assigned = true,
             b';' => {
@@ -396,6 +526,7 @@ impl Reader {
             b'}' => {
                 self.declared(false);
                 self.now = self.around.pop().unwrap_or_default();
+                self.close_lists();
                 // A function's body ends its definition without a semicolon.
                 if !self.now.continues {
                     self.declared(true);
@@ -417,6 +548,7 @@ impl Reader {
     /// The end of a declaration, or of a function's `body`.
     fn declared(&mut self, body: bool) {
         let done = take(&mut self.now);
+        self.placed(&done);
         for attribute in &done.attributes {
             if let Some(why) = attribute_objection(attribute) {
                 return self.refuse(why);
@@ -428,6 +560,23 @@ impl Reader {
                 _ => continue,
             };
             self.out.links.push(Link { kind, names: done.words.iter().cloned().collect() });
+        }
+    }
+
+    /// Keeps the attributes of a declaration that need a look at what the
+    /// compared function uses.
+    fn placed(&mut self, done: &Declaration) {
+        for attribute in &done.attributes {
+            let place = Place {
+                span: done.start.unwrap_or(self.at)..=self.at,
+                on_function: done.is_function,
+                names: self.names(done),
+                beside: &done.attributes,
+                is_static: done.words.iter().any(|w| w == "static"),
+                is_typedef: done.words.iter().any(|w| w == "typedef"),
+                at_file_scope: self.around.is_empty(),
+            };
+            self.out.attributes.extend(Placed::read(attribute, place));
         }
     }
 
@@ -503,7 +652,10 @@ impl Reader {
         }
         let names = |from: usize| words.iter().skip(from).cloned().collect();
         match words.iter().map(String::as_str).collect::<Vec<_>>()[..] {
-            ["weak", ..] => self.out.links.push(Link { kind: Kind::Weak, names: names(1) }),
+            ["weak", ..] => {
+                self.out.attributes.push(Placed::weak(self.at, names(1)));
+                self.out.links.push(Link { kind: Kind::Weak, names: names(1) });
+            }
             ["redefine_extname", ..] => self.out.links.push(Link { kind: Kind::Redefined, names: names(1) }),
             ["scalar_storage_order", order, ..] if order != "default" => self.refuse(BYTE_ORDER),
             ["STDC", "FLOAT_CONST_DECIMAL64", ..] => {
@@ -641,7 +793,7 @@ fn reaches_past(statement: &str) -> bool {
     }
 }
 
-enum Token<'a> {
+pub(super) enum Token<'a> {
     /// An identifier, a keyword or a number, `\u0043` decoded.
     Word(String),
     /// What a string literal stands for.
@@ -655,14 +807,14 @@ enum Token<'a> {
 }
 
 /// The tokens of preprocessed C, as the compiler reads them.
-struct Tokens<'a> {
+pub(super) struct Tokens<'a> {
     bytes: &'a [u8],
     at: usize,
     line_start: bool,
 }
 
 impl<'a> Tokens<'a> {
-    fn of(unit: &'a str) -> Tokens<'a> {
+    pub fn of(unit: &'a str) -> Tokens<'a> {
         Tokens { bytes: unit.as_bytes(), at: 0, line_start: true }
     }
 
