@@ -92,7 +92,9 @@ pub fn reach_flags(bounds: &Bounds) -> Vec<String> {
     let checks = |flag: &String| flag.ends_with("-check") || flag == "--unwinding-assertions" || flag == "--trace";
     let mut flags = flags(bounds);
     flags.retain(|flag| !checks(flag));
-    flags.extend(["--no-standard-checks".to_string(), "--no-unwinding-assertions".to_string()]);
+    // What is reached depends on the branches alone: slicing leaves out the
+    // values that no branch reads, most of the work in arithmetic code.
+    flags.extend(["--no-standard-checks", "--no-unwinding-assertions", "--slice-formula"].map(str::to_string));
     flags
 }
 
