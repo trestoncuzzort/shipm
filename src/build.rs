@@ -375,7 +375,15 @@ impl Preprocessor<'_> {
             bail!("preprocessing {file} took longer than {} s", timeout.as_secs());
         }
         if !done.output.status.success() {
-            bail!("preprocessing {file} failed: {}", names(first_lines(&done.output.stderr)));
+            let said = names(first_lines(&done.output.stderr));
+            // A file the flags name comes without the headers beside it.
+            let alone = reads.iter().any(|read| read.is_file());
+            let hint = if alone && said.contains("No such file or directory") {
+                "\n(of a header the build names by its file, the folder is not there to read unless -I names it)"
+            } else {
+                ""
+            };
+            bail!("preprocessing {file} failed: {said}{hint}");
         }
         if done.truncated {
             bail!("preprocessing {file} gave more than {} MB", PREPROCESSED_CAP >> 20);
@@ -666,8 +674,9 @@ pub fn is_header(path: &str) -> bool {
 }
 
 /// What the preprocessing sandbox reads besides the system's folders and
-/// the worktree, for the arguments [`preprocess_args`] gave: folders they
-/// name outside the repository (a library's headers), and from the user's
+/// the worktree, for the arguments [`preprocess_args`] gave: folders and
+/// files they name outside the repository (a library's headers; a file comes
+/// alone, without its folder), and from the user's
 /// checkout at `root` only what a fresh worktree lacks because the build
 /// generated it. Never the checkout itself, a folder that holds it, its
 /// `.git`, or its other untracked files (a `.env` beside the sources).
@@ -710,7 +719,7 @@ pub fn sandbox_reads(args: &[String], worktree: &Path, root: &Path, files: &Chec
         let Ok(inside) = path.strip_prefix(root) else {
             // Outside the repository, unless it holds the repository.
             if !root.starts_with(path) {
-                reads.insert(if path.is_file() { path.parent().unwrap_or(path) } else { path }.to_path_buf());
+                reads.insert(path.to_path_buf());
             }
             continue;
         };

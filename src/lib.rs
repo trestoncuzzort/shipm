@@ -31,6 +31,7 @@ pub mod rename;
 pub mod replay;
 pub mod report;
 pub mod sandbox;
+pub mod seccomp;
 pub mod stubs;
 pub mod text;
 pub mod tools;

@@ -4,15 +4,23 @@
 //! caller's environment and the rest of the machine are not there at all, so
 //! code from a pull request can neither send anything out nor read anything
 //! worth sending.
+//!
+//! What no namespace holds back is closed one by one: descriptors the caller
+//! left open ([`hand_over`]), and the kernel's keyrings, other kinds of
+//! socket and watches on shared folders ([`crate::seccomp`]). What stays
+//! readable is what the kernel tells every process about the machine in
+//! `/proc` (its version, load, memory and disks) and the paths of the files
+//! a job names.
 
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 
+use crate::seccomp;
 use crate::tools::{run_with_timeout, Finished, Toolchain};
 
 /// One command to run in the sandbox.
@@ -128,7 +136,14 @@ const FILE_BYTES: u64 = 1 << 30;
 /// Runs the command after it as the first the kernel stops when the machine
 /// is out of memory. The replay has no hard memory cap (see
 /// [`Job::memory_bytes`]), and without this shipm could be stopped instead.
-const FIRST_TO_GO: [&str; 4] = ["/bin/sh", "-c", "echo 1000 2>/dev/null >/proc/self/oom_score_adj; exec \"$@\"", "sh"];
+/// It is set outside the sandbox, where `/proc` can be written. The shell
+/// would hand on the name of the folder shipm was started in.
+const FIRST_TO_GO: [&str; 3] =
+    ["-c", "echo 1000 2>/dev/null >/proc/self/oom_score_adj; unset PWD OLDPWD; exec \"$@\"", "sh"];
+
+/// The machine's name inside the sandbox: the real one is often its owner's,
+/// and differs from one machine to the next.
+const HOSTNAME: &str = "shipm";
 
 /// The most of a file a command wrote that is read back.
 const RESULT_BYTES: u64 = 64 << 20;
@@ -147,15 +162,61 @@ pub fn read_result(path: &Path) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
+/// Makes `file` the only descriptor `cmd` gets beside its standard input,
+/// output and error, and returns the number it has there. Any other that was
+/// open when shipm started would be open in the sandbox too, and an open
+/// folder is a way to everything around it.
+#[cfg(target_os = "linux")]
+fn hand_over(cmd: &mut Command, file: &impl std::os::fd::AsRawFd) -> i32 {
+    use std::ffi::{c_int, c_uint};
+    use std::io::Error;
+    use std::os::unix::process::CommandExt;
+    extern "C" {
+        fn close_range(first: c_uint, last: c_uint, flags: c_int) -> c_int;
+        fn fcntl(fd: c_int, command: c_int, ...) -> c_int;
+    }
+    const CLOSE_RANGE_CLOEXEC: c_int = 4;
+    const F_SETFD: c_int = 2;
+    let fd = file.as_raw_fd();
+    // SAFETY: the standard library has no safe way to do either. The closure
+    // runs in the new process between fork and exec, where only calls that
+    // are safe in a signal handler are allowed: it makes two system calls
+    // and allocates nothing. Descriptors are marked to be closed by exec, not
+    // closed here, because the standard library still reports through one.
+    unsafe {
+        cmd.pre_exec(move || {
+            if close_range(3, c_uint::MAX, CLOSE_RANGE_CLOEXEC) != 0 || fcntl(fd, F_SETFD, 0 as c_int) != 0 {
+                return Err(Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    fd
+}
+
+/// The sandbox only runs on Linux; elsewhere [`seccomp::filter`] has failed.
+#[cfg(not(target_os = "linux"))]
+fn hand_over<T>(_: &mut Command, _: &T) -> i32 {
+    unreachable!("there is no filter to hand over")
+}
+
 /// Runs `job` inside the sandbox and stops it at its time cap.
 pub fn run(tc: &Toolchain, job: &Job) -> Result<Finished> {
-    let mut cmd = Command::new(&tc.bwrap);
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args(FIRST_TO_GO).arg(&tc.bwrap);
+    // The filter is a few hundred steps of 8 bytes, which a pipe holds
+    // before anyone reads it.
+    let (filter, mut to_filter) = std::io::pipe().context("making a pipe")?;
+    to_filter.write_all(&seccomp::filter()?).context("writing the system call filter")?;
+    drop(to_filter);
+    let filter_number = hand_over(&mut cmd, &filter);
+    cmd.arg("--seccomp").arg(filter_number.to_string());
     // bubblewrap stays in the sandbox as its first process, and
     // --clearenv clears only what it hands on: its own environment can be
     // read there, so it gets none.
     cmd.env_clear();
     cmd.args(["--unshare-all", "--unshare-user", "--disable-userns", "--die-with-parent", "--new-session"]);
-    cmd.args(["--cap-drop", "ALL", "--clearenv"]);
+    cmd.args(["--cap-drop", "ALL", "--clearenv", "--hostname", HOSTNAME]);
     for (key, value) in ENV.iter().filter(|(key, _)| !job.env.iter().any(|(k, _)| k == key)) {
         cmd.args(["--setenv", key, value]);
     }
@@ -177,14 +238,20 @@ pub fn run(tc: &Toolchain, job: &Job) -> Result<Finished> {
     for file in ETC_FILES {
         cmd.args(["--ro-bind-try", file, file]);
     }
-    // Tools installed outside /usr (a CBMC unpacked by hand, say).
+    // Tools installed outside /usr (a CBMC unpacked by hand, say), without
+    // what else is in their folder.
     let tools = [&tc.cbmc, &tc.goto_cc, &tc.goto_instrument, &tc.cc, &tc.prlimit];
-    for dir in tools.iter().filter_map(|t| t.parent()).filter(|d| !d.starts_with("/usr")) {
-        cmd.arg("--ro-bind").arg(dir).arg(dir);
+    for tool in tools.iter().filter(|t| t.is_absolute() && !t.starts_with("/usr")) {
+        cmd.arg("--ro-bind").arg(tool).arg(tool);
     }
     // /dev is a file system in memory with no size limit: writable, it
     // would let a command fill the machine's memory.
     cmd.args(["--dev", "/dev", "--remount-ro", "/dev", "--proc", "/proc"]);
+    // The names of the caller's keys. A device cannot be opened there.
+    if Path::new("/proc/keys").exists() {
+        cmd.args(["--ro-bind", "/dev/null", "/proc/keys"]);
+    }
+    cmd.args(["--remount-ro", "/proc"]);
     cmd.arg("--size").arg(TMP_BYTES.to_string()).args(["--tmpfs", "/tmp"]);
     for path in job.read_only {
         cmd.arg("--ro-bind").arg(path).arg(path);
@@ -204,7 +271,7 @@ pub fn run(tc: &Toolchain, job: &Job) -> Result<Finished> {
             cmd.arg(format!("--{limit}={value}"));
         }
     }
-    cmd.arg("--").args(FIRST_TO_GO).args(job.argv);
+    cmd.arg("--").args(job.argv);
     run_with_timeout(&mut cmd, job.timeout, job.output_bytes)
         .with_context(|| format!("running {} in the sandbox", job.argv.first().map_or("nothing", String::as_str)))
 }

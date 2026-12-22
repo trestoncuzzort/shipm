@@ -364,7 +364,7 @@ mod linux {
         let worktree = tempfile::tempdir().unwrap();
         let args = vec![format!("-specs={}", specs.display()), "a.c".into()];
         let reads = sandbox_reads(&args, worktree.path(), root.path(), &CheckoutFiles::default());
-        assert_eq!(reads, vec![elsewhere.path().to_path_buf()]);
+        assert_eq!(reads, vec![specs], "the file alone, not its folder");
     }
 
     #[test]
