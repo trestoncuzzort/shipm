@@ -1,3 +1,4 @@
+use shipm::behind;
 use shipm::harness::Bounds;
 use shipm::model::{Difference, InputValue, Outcome, Part};
 use shipm::receipt::{
@@ -238,7 +239,8 @@ fn both_misbehave_reads_as_kept_not_as_wrong() {
     // the line must say the change keeps the crash, not that both are wrong.
     let input = InputValue { name: "shipm_in_0".into(), bytes_hex: "09000000".into() };
     let sanitizer = "UndefinedBehaviorSanitizer: index 9 out of bounds for type 'int [8]' (new.c:4)";
-    let outcome = Outcome::BothMisbehave { inputs: vec![input], sanitizer: sanitizer.into(), differences: vec![] };
+    let outcome =
+        Outcome::BothMisbehave { inputs: vec![input], sanitizer: sanitizer.into(), differences: vec![], reason: None };
     let text = markdown(&receipt(vec![function("at", outcome)]));
     assert!(
         text.contains(&format!(
@@ -247,6 +249,27 @@ fn both_misbehave_reads_as_kept_not_as_wrong() {
         )),
         "{text}"
     );
+}
+
+#[test]
+fn both_misbehave_says_what_the_search_for_another_difference_came_to() {
+    let says = |reason: &str| {
+        let reason = Some(reason.to_string());
+        let outcome = Outcome::BothMisbehave { inputs: vec![], sanitizer: "x".into(), differences: vec![], reason };
+        let text = markdown(&receipt(vec![function("at", outcome)]));
+        let said = text.split_once("pass this input. Beyond that, ").unwrap_or_else(|| panic!("{text}")).1;
+        said.lines().next().unwrap().to_string()
+    };
+    for own in [behind::NOTHING_ELSE, behind::NOTHING_LEFT, behind::OUT_OF_TIME] {
+        assert_eq!(says(own), format!("{own}."));
+    }
+    let up_to = format!("{}; no difference up to unwind 4", behind::OUT_OF_TIME);
+    assert_eq!(says(&up_to), format!("{up_to}."));
+    // Why it settled nothing reads as it does for an unknown function.
+    let unsettled = |why: &str| says(&format!("{}{why}", behind::UNSETTLED));
+    assert_eq!(unsettled("goto-cc failed: a [b]"), format!("{}goto-cc failed: `a [b]`.", behind::UNSETTLED));
+    let not_reproduced = unsettled("not reproduced: shipm_in_0 = 07000000");
+    assert_eq!(not_reproduced, format!("{}not reproduced: `i = 7`.", behind::UNSETTLED));
 }
 
 #[test]
@@ -592,8 +615,12 @@ fn two_versions_that_go_wrong_in_different_ways_are_told_apart() {
     const OVERFLOW: &str = "UndefinedBehaviorSanitizer: signed integer overflow (src/a.c:7)";
     let differences = vec![differs("shipm.end", OVERFLOW, HANG)];
     let sanitizer = format!("{OVERFLOW} (old version), {HANG} (new version)");
-    let both =
-        Outcome::BothMisbehave { inputs: vec![], sanitizer: sanitizer.clone(), differences: differences.clone() };
+    let both = Outcome::BothMisbehave {
+        inputs: vec![],
+        sanitizer: sanitizer.clone(),
+        differences: differences.clone(),
+        reason: None,
+    };
     let conditional = Outcome::Conditional { checks: vec![sanitizer], inputs: vec![], differences };
     let words = format!("the old version fails `{OVERFLOW}` and the new one is still running after 10 s");
     for outcome in [both, conditional] {

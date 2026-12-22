@@ -1,0 +1,5 @@
+tries = "nothing: both versions read 16 bytes where the harness gives 8, so there is no input to compare them on"
+function = "read_id"
+outcome = ["both_misbehave"]
+reason_has = "nothing was compared"
+guard = true

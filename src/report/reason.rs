@@ -41,6 +41,12 @@ pub const SENTENCES: &[&str] = &[
     "nothing was compared: no input gets through both versions within the bounds (loops unwound up to {n} times, {n} \
      answers per outside function)",
     "nothing was compared: no input gets through both versions within the bounds ({n} answers per outside function)",
+    // What came of the search behind a crash both versions share.
+    "no other difference was found within the bounds on inputs where the old version fails no check",
+    "nothing was compared: no input within the bounds gets through both versions without failing a check",
+    "the search for another difference ran out of time",
+    "the search for another difference settled nothing: {reason}",
+    "both versions fail on the inputs left too",
     "{} is used under another name or in a table of functions",
     "the file defines {}, which errno is read through",
     "a cleanup attribute, which the model checker ignores, runs code at the end of a scope",

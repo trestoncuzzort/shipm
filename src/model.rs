@@ -79,11 +79,14 @@ pub enum Outcome {
         sanitizer: String,
         differences: Vec<Difference>,
     },
-    /// Both versions fail a sanitizer check on the same input.
+    /// Both versions fail a sanitizer check on the same input. `reason` says
+    /// what came of the search for another difference (see
+    /// [`crate::behind`]); a check always gives it.
     BothMisbehave {
         inputs: Vec<InputValue>,
         sanitizer: String,
         differences: Vec<Difference>,
+        reason: Option<String>,
     },
     Unknown {
         reason: String,

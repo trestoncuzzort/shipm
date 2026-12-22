@@ -1,0 +1,4 @@
+tries = "both versions overflow on a large gain; the new one never ends when rounds is 77"
+function = "level"
+outcome = ["new_crash"]
+reason_has = "still running after"

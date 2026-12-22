@@ -25,6 +25,7 @@ fn known(stand_ins: &[&str]) -> Known {
         target: "f".into(),
         stand_ins: set(stand_ins),
         harness_calls: set(&["memcmp", "memcpy"]),
+        old_assumes: false,
         old_pure: set(&["strlen"]),
         new_pure: set(&["strlen", "bump", "count", "note", "twice", "size"]),
     }
@@ -190,6 +191,19 @@ fn an_assumption_in_either_version_is_refused() {
         &[],
         "f contains an assumption in the old version, which hides paths from the model checker",
     );
+}
+
+#[test]
+fn only_the_old_version_may_hold_the_checks_own_assumptions() {
+    let assumed = |name: &str| {
+        let known = Known { old_assumes: true, ..known(&[]) };
+        objection(&program(name), &known)
+    };
+    let new = "f contains an assumption in the new version, which hides paths from the model checker";
+    assert_eq!(assumed("assume_false").as_deref(), Some(new));
+    assert_eq!(assumed("escaped_label_to_assume").as_deref(), Some(new));
+    // Only the old version holds one here.
+    assert_eq!(assumed("verifier_assume"), None);
 }
 
 #[test]

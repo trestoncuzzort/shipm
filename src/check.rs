@@ -22,6 +22,7 @@ use sha2::{Digest, Sha256};
 use crate::asbuilt::{self, BuildMacros, Texts};
 use crate::attributes::Rewritten;
 use crate::audit::{self, Function, Known, Names};
+use crate::behind::Behind;
 use crate::build::{self, BuildInfo, CompileDb, Preprocessed, Preprocessor, Values};
 use crate::cbmc::{self, CbmcResult, Status};
 use crate::cfuncs::{functions, unread_lines};
@@ -49,7 +50,7 @@ use crate::report::outcome_word;
 use crate::stubs::{self, StandIns};
 use crate::text::{self, log_line, shorten, without_program_folders, without_temp_names};
 use crate::tools::{Toolchain, PINNED_CBMC};
-use crate::verdict::{decide, deepen, past_the_bounds, unwind_schedule, Replay};
+use crate::verdict::{deepen, settle, unwind_schedule, Replay};
 
 /// The largest source file that is read. The largest hand-kept C files are
 /// a few megabytes, and SQLite's single-file build is about nine.
@@ -63,7 +64,8 @@ const REPLAY_BUILD_CAP: Duration = Duration::from_secs(120);
 const MAIN_ENDS_OPEN: &str = "main may end without a return statement, which returns 0 from main only, and the check \
                               runs it under another name: end it with return 0;";
 /// A check of the harness that must fail held, so the rest says nothing.
-const NEVER_STARTED: &str = "a constructor in the code, which runs before main, ends the program or loops past the \
+pub const NEVER_STARTED: &str =
+    "a constructor in the code, which runs before main, ends the program or loops past the \
                              unwind bound, so the model checker never reaches the function";
 /// The replay's memory cap, as CBMC's: a replay that reaches it is not a
 /// finding.
@@ -636,6 +638,7 @@ impl Run<'_> {
             target: name.to_string(),
             stand_ins: BTreeSet::new(),
             harness_calls: harness::LIBRARY_CALLS.iter().map(|n| n.to_string()).collect(),
+            old_assumes: false,
             old_pure: old.source.pure(),
             new_pure: new.source.pure(),
         };
@@ -778,22 +781,11 @@ impl Run<'_> {
                 }
                 let bounds_now = Bounds { unwind, ..*bounds };
                 let mut found = cbmc::run(&self.tc, &model_dir, &tag, &bounds_now, left())?;
-                if has_constructors && !found.timed_out {
-                    let start = found.properties.iter().position(|p| p.description == harness::STARTED);
-                    if !start.is_some_and(|at| found.properties.remove(at).failed()) {
-                        return Ok(Outcome::Unknown { reason: NEVER_STARTED.into() });
-                    }
+                if has_constructors && !found.timed_out && !found.take_started() {
+                    return Ok(Outcome::Unknown { reason: NEVER_STARTED.into() });
                 }
                 hit = HitBounds::of(&found, &bounds_now);
-                let mut outcome = decide(&found, &replays, crash_doubt.as_deref());
-                if unwind == bounds.unwind && matches!(outcome, Outcome::Same { .. } | Outcome::Unknown { .. }) {
-                    match past_the_bounds(&found, &replays, crash_doubt.as_deref()) {
-                        Some(Outcome::Unknown { .. }) if matches!(outcome, Outcome::Unknown { .. }) => {}
-                        Some(past) => outcome = past,
-                        None => {}
-                    }
-                }
-                match outcome {
+                match settle(&found, &replays, crash_doubt.as_deref(), unwind == bounds.unwind) {
                     // A replay the cap cut short says nothing more than that.
                     Outcome::Unknown { .. } if left().is_zero() => time_cap(),
                     outcome => Ok(outcome),
@@ -807,6 +799,41 @@ impl Run<'_> {
         if matches!(outcome, Outcome::Same { .. }) && model_stand_ins.take_text() {
             stand_in_text = model_stand_ins.model();
             outcome = search(&stand_in_text);
+        }
+        // The same runs with questions in place of the checks. Text takes no
+        // part in what is reached, and costs the most.
+        let asking = |questions: &Questions| {
+            let harness = plan.reach(ends_runs, reach::COMPARED);
+            let stand_ins = model_stand_ins.without_text().asking(reach::ENDED).model();
+            let generated = tag.apply(&format!("{}{harness}{stand_ins}", questions.asks));
+            format!("{}{generated}", questions.unit)
+        };
+        if let Outcome::BothMisbehave { .. } = outcome {
+            let mut texts = vec![stand_in_text.clone()];
+            if stand_in_text != model_stand_ins.model() {
+                texts.push(model_stand_ins.model());
+            }
+            let questions = Questions::none(&new_model);
+            let model = |text: &String| format!("{new_model}{}", tag.apply(&format!("{harness_text}{text}")));
+            let behind = Behind {
+                tc: &self.tc,
+                dir: &model_dir,
+                known: &known,
+                old_model: &old_model,
+                models: texts.iter().map(model).collect(),
+                asks: (asking(&questions), &questions),
+                has_constructors,
+                bounds: hit.within,
+                full_unwind: bounds.unwind,
+                replays: &replays,
+                left: &left,
+            };
+            let (found, asked) = behind.look(outcome);
+            outcome = found;
+            stand_in_text = texts.swap_remove(asked);
+            if let Outcome::BothMisbehave { reason: Some(reason), .. } = &mut outcome {
+                *reason = self.scrub(reason, dir);
+            }
         }
         if let Outcome::Unknown { reason } = &mut outcome {
             *reason = self.scrub(reason, dir);
@@ -826,11 +853,7 @@ impl Run<'_> {
             // constructor that never lets the harness start needs no check of
             // its own: nothing is compared then, which is the first question.
             let ask = |questions: &Questions| -> Option<Result<reach::Answer, String>> {
-                let harness = plan.reach(ends_runs, reach::COMPARED);
-                // Text takes no part in what is reached, and costs the most.
-                let stand_ins = model_stand_ins.without_text().asking(reach::ENDED).model();
-                let generated = tag.apply(&format!("{}{harness}{stand_ins}", questions.asks));
-                fs::write(model_dir.join("reach.i"), format!("{}{generated}", questions.unit)).ok()?;
+                fs::write(model_dir.join("reach.i"), asking(questions)).ok()?;
                 let files = [PathBuf::from("reach.i"), PathBuf::from("old.i")];
                 let program = cbmc::link(&self.tc, &model_dir, &files, &tag, left()).ok()??;
                 if let Some(why) = audit::objection(&program, &known) {

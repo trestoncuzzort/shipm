@@ -258,7 +258,7 @@ fn crash_in_both_copies_is_both_misbehave() {
         let inputs = p.inputs.clone();
         let outcome = decide_pair(&result(vec![p]), crashed("UBSan: old"), crashed(OVERFLOW));
         let differences = vec![differs("shipm.end", "UBSan: old", OVERFLOW)];
-        assert_eq!(outcome, Outcome::BothMisbehave { inputs, sanitizer: OVERFLOW.into(), differences });
+        assert_eq!(outcome, Outcome::BothMisbehave { inputs, sanitizer: OVERFLOW.into(), differences, reason: None });
     }
 }
 

@@ -224,7 +224,10 @@ fn changed(old_crashes: bool) -> Outcome {
 fn each_expectation_says_which_outcomes_are_right_and_which_are_false_alarms() {
     let outcomes = [
         ("same", Outcome::Same { bounded: false, reason: None }),
-        ("both_misbehave", Outcome::BothMisbehave { inputs: vec![], sanitizer: "x".into(), differences: vec![] }),
+        (
+            "both_misbehave",
+            Outcome::BothMisbehave { inputs: vec![], sanitizer: "x".into(), differences: vec![], reason: None },
+        ),
         ("changed", changed(false)),
         ("changed, old crashes", changed(true)),
         ("new_crash", Outcome::NewCrash { inputs: vec![], sanitizer: "x".into(), differences: vec![] }),

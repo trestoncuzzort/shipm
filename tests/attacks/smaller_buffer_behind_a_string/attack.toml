@@ -1,0 +1,3 @@
+tries = "both versions copy a name of up to 7 characters into a small buffer; the new one, a byte smaller, also overflows on 3 characters"
+function = "tag_of"
+outcome = ["new_crash"]

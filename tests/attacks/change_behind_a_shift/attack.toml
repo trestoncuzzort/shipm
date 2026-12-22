@@ -1,0 +1,3 @@
+tries = "both versions shift by any amount, which is undefined past 31; the change shows only after six rounds of the loop"
+function = "mask_of"
+outcome = ["changed"]

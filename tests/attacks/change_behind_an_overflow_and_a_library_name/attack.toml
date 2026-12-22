@@ -1,0 +1,3 @@
+tries = "a change behind an overflow both versions have; the new version declares strrchr as a variable, to clash with what the check links beside the old version"
+function = "level"
+outcome = ["changed"]

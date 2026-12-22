@@ -1,0 +1,4 @@
+tries = "both versions copy a name of up to 7 characters into 4 bytes; only the new one also writes past width, after 13 rounds of the loop"
+function = "tag_of"
+outcome = ["new_crash"]
+reason_has = "index 12 out of bounds"

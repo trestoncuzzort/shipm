@@ -1,0 +1,3 @@
+tries = "a change behind an overflow both versions have; the old version calls strlen in a pure function, and the check puts an assumption there that the audit must know as its own"
+function = "level"
+outcome = ["changed"]

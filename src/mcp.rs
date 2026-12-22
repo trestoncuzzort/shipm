@@ -65,7 +65,7 @@ Each function gets one outcome:\n\
 - new_crash: the new version fails a memory-safety or undefined-behaviour check, ends the program or is still running after 10 s on the input shown; the old one does not.\n\
 - changed: the versions differ on the input shown (or the new one fixes a crash).\n\
 - conditional: they differ only if code outside the file can answer as shipm's stand-in did.\n\
-- both_misbehave: both versions fail the same check on the input shown.\n\
+- both_misbehave: both versions fail the same check on the input shown; its reason says whether another difference was looked for and not found.\n\
 - unknown: not decided, with the reason. It is not a pass.\n\
 - same: no difference within the bounds the report states, and with the limits it lists.";
 

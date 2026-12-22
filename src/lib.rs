@@ -3,6 +3,7 @@
 pub mod asbuilt;
 pub mod attributes;
 pub mod audit;
+pub mod behind;
 pub mod build;
 pub mod buildfiles;
 pub mod cbmc;

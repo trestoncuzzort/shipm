@@ -214,7 +214,13 @@ fn the_tag_in_generated_names_reaches_no_output() {
         )
     };
     let ending = repo_with_files(&[("src/case.c", &text(""), &text("if (a == 7) exit(3);\n  "))]);
-    for dir in [&difference, &crash, &no_link, &lines_asked_about, &message, &same_message, &ending] {
+    // The search behind a crash both versions share links programs of its own.
+    let attack = |file: &str| {
+        let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/attacks/crash_behind_a_string");
+        fs::read_to_string(folder.join(file)).unwrap()
+    };
+    let behind = repo_with_files(&[("src/case.c", &attack("old.c"), &attack("new.c"))]);
+    for dir in [&difference, &crash, &no_link, &lines_asked_about, &message, &same_message, &ending, &behind] {
         let out = shipm_check(dir.path(), &["--cflags", "-std=c11"]);
         assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
         let mut texts = texts_under(&dir.path().join("out"));
@@ -233,7 +239,7 @@ fn the_tag_in_generated_names_reaches_no_output() {
         let outcome = receipt(dir.path())["functions"][0]["outcome"].to_string();
         assert!(!outcome.contains("__shipm_new"), "{outcome}");
     }
-    // Each of the last four took the way it is here for.
+    // Each of the last five took the way it is here for.
     let function = |dir: &tempfile::TempDir| receipt(dir.path())["functions"][0].clone();
     let harness = |dir: &tempfile::TempDir| texts_under(&dir.path().join("out/harness")).remove(0).1;
     assert_eq!(function(&lines_asked_about)["unreached_lines"], serde_json::json!([4]));
@@ -241,6 +247,7 @@ fn the_tag_in_generated_names_reaches_no_output() {
     assert_eq!(function(&message)["outcome"]["outcome"], "conditional");
     assert_eq!(function(&same_message)["unreached_lines"], serde_json::json!([]));
     assert_eq!(function(&ending)["outcome"]["sanitizer"], "exit(3)");
+    assert_eq!(function(&behind)["outcome"]["outcome"], "new_crash");
     let text = harness(&ending);
     assert!(
         text.contains("shipm_exit(") && text.contains("shipm_abort(") && text.contains("\"shipm.started\""),

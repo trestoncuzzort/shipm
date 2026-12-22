@@ -19,6 +19,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{anyhow, bail, Context, Result};
 
+use crate::behind::ASSUMING;
 use crate::names::{Tag, NEW_SUFFIX, OLD_SUFFIX};
 
 pub use source::{link_objection, Names, Source};
@@ -69,6 +70,11 @@ pub struct Known {
     pub stand_ins: BTreeSet<String>,
     /// Library functions the harness and the stand-ins call.
     pub harness_calls: BTreeSet<String>,
+    /// The old version's own checks are assumptions, which the check made of
+    /// them (see [`crate::behind`]). Only for a program whose old version is
+    /// one that an audit without this has passed: an assumption its code
+    /// holds would not be told apart.
+    pub old_assumes: bool,
     /// The names each version declares `const` or `pure` (see
     /// [`Source::pure`]).
     pub old_pure: BTreeSet<String>,
@@ -150,6 +156,9 @@ struct Given {
     old: String,
     new: String,
     harness: String,
+    /// The start of a library function's stand-in that assumes what the
+    /// function needs and then calls it.
+    assuming: String,
 }
 
 impl Given {
@@ -177,6 +186,7 @@ pub fn objection(program: &[Function], known: &Known) -> Option<String> {
         old: known.tag.apply(OLD_SUFFIX),
         new: known.tag.apply(NEW_SUFFIX),
         harness: known.tag.apply("shipm_"),
+        assuming: known.tag.apply(ASSUMING),
     };
     let by_name: BTreeMap<&str, &Function> =
         program.iter().filter(|f| f.has_body).map(|f| (f.name.as_str(), f)).collect();
@@ -197,7 +207,8 @@ pub fn objection(program: &[Function], known: &Known) -> Option<String> {
                 ));
             }
         } else if let Some((version, source)) = names.version(&f.name) {
-            if f.statements.contains(&Statement::Assume) {
+            let is_the_checks = known.old_assumes && version == Version::Old;
+            if f.statements.contains(&Statement::Assume) && !is_the_checks {
                 return Some(format!(
                     "{} contains an assumption in the {} version, which hides paths from the model checker",
                     shown(source),
@@ -256,7 +267,7 @@ pub fn objection(program: &[Function], known: &Known) -> Option<String> {
             // The compiler may leave out a call to a function that says it
             // changes nothing. For CBMC the word means nothing.
             if names.version(callee).is_some() {
-                if changes_something(&by_name, callee, &names) {
+                if changes_something(&by_name, callee, known, &names) {
                     return Some(format!(
                         "{} is declared const or pure in the {} version and may change something, so the compiler may \
                          leave out calls to it that the model checker makes",
@@ -279,11 +290,12 @@ pub fn objection(program: &[Function], known: &Known) -> Option<String> {
 
 /// Whether a call to `start` can change anything but its own variables, or
 /// reaches code that cannot be read here.
-fn changes_something(by_name: &BTreeMap<&str, &Function>, start: &str, names: &Given) -> bool {
+fn changes_something(by_name: &BTreeMap<&str, &Function>, start: &str, known: &Known, names: &Given) -> bool {
     let lasting = by_name.get("__CPROVER_initialize").map(|f| &f.sets);
     let mut queue = vec![start];
     let mut seen = BTreeSet::new();
     while let Some(name) = queue.pop() {
+        let name = name.strip_prefix(&names.assuming).unwrap_or(name);
         if !seen.insert(name) {
             continue;
         }
@@ -295,8 +307,13 @@ fn changes_something(by_name: &BTreeMap<&str, &Function>, start: &str, names: &G
             }
             return true;
         };
-        let foreign = names.version(name).is_none();
-        let acts = |s: &Statement| !matches!(s, Statement::Assembly { barrier: true });
+        let version = names.version(name).map(|(version, _)| version);
+        let foreign = version.is_none();
+        let acts = |s: &Statement| match s {
+            Statement::Assembly { barrier } => !barrier,
+            Statement::Assume => !(known.old_assumes && version == Some(Version::Old)),
+            Statement::PointerCall => true,
+        };
         // The marks of `reach` are the check's own.
         let theirs = |v: &&String| !v.starts_with(&names.harness);
         let keeps = f.sets.iter().filter(theirs).any(|v| lasting.is_none_or(|l| l.contains(v)));

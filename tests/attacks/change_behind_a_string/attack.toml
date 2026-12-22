@@ -1,0 +1,3 @@
+tries = "both versions copy a name of up to 7 characters into 4 bytes; the change shows only after 13 rounds of the loop"
+function = "tag_of"
+outcome = ["changed"]

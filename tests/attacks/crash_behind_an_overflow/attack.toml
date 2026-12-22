@@ -1,0 +1,4 @@
+tries = "both versions overflow on a large gain; only the new one also writes past room, after five rounds of the loop"
+function = "level"
+outcome = ["new_crash"]
+reason_has = "index 4 out of bounds"

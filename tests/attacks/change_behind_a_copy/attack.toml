@@ -1,0 +1,3 @@
+tries = "both versions copy up to 7 bytes into 4; the result differs with and without that overflow, and only the crash would be shown"
+function = "tag_of"
+outcome = ["changed"]

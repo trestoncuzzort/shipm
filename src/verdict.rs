@@ -103,6 +103,20 @@ pub fn decide(cbmc: &CbmcResult, replays: &[Replay], crash_doubt: Option<&str>) 
     Outcome::Same { bounded, reason: None }
 }
 
+/// What one model checker run shows: [`decide`], and at the `last` unwind
+/// bound [`past_the_bounds`] too when that is no finding.
+pub fn settle(cbmc: &CbmcResult, replays: &[Replay], crash_doubt: Option<&str>, last: bool) -> Outcome {
+    let outcome = decide(cbmc, replays, crash_doubt);
+    if !last || !matches!(outcome, Outcome::Same { .. } | Outcome::Unknown { .. }) {
+        return outcome;
+    }
+    match past_the_bounds(cbmc, replays, crash_doubt) {
+        Some(Outcome::Unknown { .. }) if matches!(outcome, Outcome::Unknown { .. }) => outcome,
+        Some(past) => past,
+        None => outcome,
+    }
+}
+
 /// What the two versions do past the bounds, asked when nothing within them
 /// is a finding: CBMC drops a path that passes a bound, so a loop that never
 /// ends looks like one that is only long. Each bound CBMC says can be passed
@@ -309,6 +323,7 @@ fn finding(inputs: &[InputValue], old: &ReplayRun, new: &ReplayRun) -> Option<Ou
         inputs: inputs.clone(),
         sanitizer: why.clone(),
         differences: differences.clone(),
+        reason: None,
     };
     // The outcome, what ended the run or runs it rests on, and those runs.
     let (outcome, why, rests_on): (Outcome, String, &[&ReplayRun]) = match (gone_wrong(old), gone_wrong(new)) {

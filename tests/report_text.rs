@@ -6,6 +6,7 @@ mod common;
 
 use common::outside_code;
 use serde_json::Value;
+use shipm::behind::UNSETTLED;
 use shipm::harness::Bounds;
 use shipm::mcp;
 use shipm::model::{Difference, InputValue, Outcome, Part};
@@ -122,8 +123,18 @@ fn receipts() -> Vec<Receipt> {
         Outcome::NewCrash { inputs: inputs(), sanitizer: crash.into(), differences: ends("returned", crash) },
         Outcome::NewCrash { inputs: inputs(), sanitizer: crash.into(), differences: ends("die()", crash) },
         Outcome::NewCrash { inputs: inputs(), sanitizer: HANG.into(), differences: ends("exit(1)", HANG) },
-        Outcome::BothMisbehave { inputs: inputs(), sanitizer: crash.into(), differences: ends("die()", crash) },
-        Outcome::BothMisbehave { inputs: inputs(), sanitizer: crash.into(), differences: ends(HANG, crash) },
+        Outcome::BothMisbehave {
+            inputs: inputs(),
+            sanitizer: crash.into(),
+            differences: ends("die()", crash),
+            reason: Some(format!("{UNSETTLED}cbmc left {crash} undecided; no difference up to unwind 4")),
+        },
+        Outcome::BothMisbehave {
+            inputs: inputs(),
+            sanitizer: crash.into(),
+            differences: ends(HANG, crash),
+            reason: Some(format!("{UNSETTLED}not reproduced: shipm_in_0 = 07000000, {crash}")),
+        },
         changed(true, ends(crash, "returned")),
         conditional(checks(), &results),
         conditional(vec![crash.into()], &ends("returned", crash)),

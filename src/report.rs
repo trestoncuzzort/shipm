@@ -19,6 +19,7 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
+use crate::behind::UNSETTLED;
 use crate::endings::{Ending, ENDINGS};
 use crate::model::{Difference, InputValue, Outcome, Part, END, RETURNED};
 use crate::others::FileKind;
@@ -401,9 +402,10 @@ impl Writer<'_> {
             // The harness may have passed an input no real caller does (an
             // index it leaves free): say the change keeps it, not that both
             // are wrong.
-            Outcome::BothMisbehave { sanitizer, .. } => format!(
-                ": {}{on}; not a difference, and it matters only if a caller can pass this input.",
-                self.one_hangs(f).unwrap_or_else(|| format!("both versions fail {}", self.code(sanitizer)))
+            Outcome::BothMisbehave { sanitizer, reason, .. } => format!(
+                ": {}{on}; not a difference, and it matters only if a caller can pass this input.{}",
+                self.one_hangs(f).unwrap_or_else(|| format!("both versions fail {}", self.code(sanitizer))),
+                reason.as_ref().map(|why| format!(" Beyond that, {}.", self.beyond(f, why))).unwrap_or_default()
             ),
             Outcome::Unknown { reason } => format!(": {}.", self.unknown(f, reason)),
             Outcome::Same { bounded, reason } => {
@@ -756,6 +758,15 @@ impl Writer<'_> {
 
     fn returned(&self, f: &FunctionReceipt, hex: &str) -> String {
         self.code(&self.value(&Shape::of(&f.return_type, &f.return_base_type), hex))
+    }
+
+    /// What the search behind a crash both versions share came to. Why it
+    /// settled nothing is a reason as an `unknown` has one.
+    fn beyond(&self, f: &FunctionReceipt, reason: &str) -> String {
+        match reason.strip_prefix(UNSETTLED) {
+            Some(why) => format!("{UNSETTLED}{}", self.unknown(f, why)),
+            None => self.reason(reason),
+        }
     }
 
     /// The reason of an `unknown`. One that names the input that did not

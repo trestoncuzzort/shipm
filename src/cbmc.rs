@@ -12,7 +12,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde_json::Value;
 
 use crate::audit::{self, Function};
-use crate::harness::Bounds;
+use crate::harness::{Bounds, STARTED};
 use crate::names::{Tag, OLD_SUFFIX};
 use crate::sandbox::{self, Folder, Job};
 use crate::tools::{program_name, Finished, Toolchain};
@@ -64,6 +64,15 @@ pub struct CbmcResult {
     pub timed_out: bool,
 }
 
+impl CbmcResult {
+    /// Takes out the check that a model with constructors starts with (see
+    /// [`STARTED`]): whether any input got to the harness.
+    pub fn take_started(&mut self) -> bool {
+        let start = self.properties.iter().position(|p| p.description == STARTED);
+        start.is_some_and(|at| self.properties.remove(at).failed())
+    }
+}
+
 /// Where a check starts, by its untagged name.
 const ENTRY: &str = "shipm_harness";
 
@@ -107,6 +116,21 @@ pub fn reach_flags(bounds: &Bounds) -> Vec<String> {
     flags.extend(["--no-standard-checks", "--no-unwinding-assertions", "--slice-formula"].map(str::to_string));
     flags
 }
+
+/// Every check of a version's own code that CBMC makes unasked or because of
+/// [`flags`]. goto-instrument makes fewer unasked, so it is told each one.
+const OWN_CHECKS: [&str; 6] = [
+    "--bounds-check",
+    "--pointer-check",
+    "--pointer-primitive-check",
+    "--div-by-zero-check",
+    "--signed-overflow-check",
+    "--undefined-shift-check",
+];
+
+/// Makes assumptions of the checks CBMC adds to a program. The assertions in
+/// the program's text stay.
+const ASSUME_CHECKS: &str = "--assert-to-assume";
 
 /// CBMC's address-space cap, the one every tool that reads the pull
 /// request's code runs under. Past it CBMC fails, and the function's outcome
@@ -179,6 +203,64 @@ pub fn run(tc: &Toolchain, workdir: &Path, tag: &Tag, bounds: &Bounds, timeout: 
 /// [`run`] with [`reach_flags`]: an assertion fails when an input reaches it.
 pub fn reached(tc: &Toolchain, workdir: &Path, tag: &Tag, bounds: &Bounds, timeout: Duration) -> Result<CbmcResult> {
     run_with(tc, workdir, tag, &reach_flags(bounds), timeout)
+}
+
+/// [`run`], for inputs on which no check that CBMC adds fails either: they are
+/// assumptions, and only the assertions in the program's text are asked.
+pub fn run_unharmed(
+    tc: &Toolchain,
+    workdir: &Path,
+    tag: &Tag,
+    bounds: &Bounds,
+    timeout: Duration,
+) -> Result<CbmcResult> {
+    let mut flags = flags(bounds);
+    flags.push(ASSUME_CHECKS.into());
+    run_with(tc, workdir, tag, &flags, timeout)
+}
+
+/// [`reached`], for the inputs [`run_unharmed`] looks at.
+pub fn reached_unharmed(
+    tc: &Toolchain,
+    workdir: &Path,
+    tag: &Tag,
+    bounds: &Bounds,
+    timeout: Duration,
+) -> Result<CbmcResult> {
+    let mut flags = reach_flags(bounds);
+    flags.retain(|flag| flag != "--no-standard-checks");
+    flags.extend(OWN_CHECKS.map(str::to_string));
+    flags.push(ASSUME_CHECKS.into());
+    run_with(tc, workdir, tag, &flags, timeout)
+}
+
+/// Compiles `unit` into `out`, for [`link`], with each check of its own code
+/// as an assumption: no input on which one fails goes on. `false` when that
+/// took longer than `timeout`.
+pub fn assume_checks(
+    tc: &Toolchain,
+    workdir: &Path,
+    unit: &Path,
+    out: &Path,
+    tag: &Tag,
+    timeout: Duration,
+) -> Result<bool> {
+    const CHECKED: &str = "checked.goto";
+    let deadline = Instant::now() + timeout;
+    let compile = [&path(&tc.goto_cc), "-c", &path(unit), "-o", CHECKED].map(str::to_string).to_vec();
+    let mut assume = vec![path(&tc.goto_instrument), ASSUME_CHECKS.into()];
+    assume.extend(OWN_CHECKS.map(str::to_string));
+    assume.extend([CHECKED.into(), path(out)]);
+    for argv in [compile, assume] {
+        let done = run_tool(tc, workdir, &argv, left(deadline), OUTPUT_CAP)?;
+        if done.timed_out {
+            return Ok(false);
+        }
+        if !done.output.status.success() {
+            bail!("{} failed: {}", program_name(&argv[0]), tag.readable(&tail(&done.output.stderr)));
+        }
+    }
+    Ok(true)
 }
 
 fn run_with(tc: &Toolchain, workdir: &Path, tag: &Tag, flags: &[String], timeout: Duration) -> Result<CbmcResult> {

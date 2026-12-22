@@ -792,7 +792,7 @@ fn a_forged_receipt_stays_text() {
         Outcome::Same { bounded: true, reason: hex() },
         Outcome::Unknown { reason: evil.into() },
         Outcome::NewCrash { inputs: inputs(), sanitizer: format!("{evil}()"), differences: ends() },
-        Outcome::BothMisbehave { inputs: inputs(), sanitizer: evil.into(), differences: ends() },
+        Outcome::BothMisbehave { inputs: inputs(), sanitizer: evil.into(), differences: ends(), reason: hex() },
         Outcome::Conditional { checks: checks(), inputs: inputs(), differences: differences(3) },
         Outcome::Conditional { checks: vec![evil.into()], inputs: vec![], differences: ends() },
         changed(true, hex(), 0),
