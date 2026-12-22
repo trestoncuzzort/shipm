@@ -9,7 +9,7 @@ use std::ffi::OsStr;
 use std::fs;
 use std::io::Write as _;
 use std::os::unix::ffi::OsStrExt as _;
-use std::os::unix::fs::{symlink, MetadataExt};
+use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt as _};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::thread::sleep;
@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 use common::pull_request::PullRequest;
 use serde_json::{json, Value};
 use shipm::checkouts::Checkouts;
+use shipm::clones::Clones;
 use shipm::disk;
 use shipm::git::Repo;
 use shipm::outdir::OutDir;
@@ -403,6 +404,212 @@ fn the_checkout_by_another_name() {
 #[test]
 fn a_committed_link_to_a_header_folder() {
     assert_kept("inc/key.h", "src", "", "-Iinc");
+}
+
+/// A folder outside the repository, `deps`, with a clone in `deps/lib` that
+/// holds a password, as `git clone https://name:password@...` leaves it.
+fn with_a_clone() -> PullRequest {
+    let pr = PullRequest::on(&[("src/a.c", OLD)]);
+    pr.git(&["tag", "base"]);
+    pr.git(&["init", "-q", "../deps/lib"]);
+    let lib = pr.dir.path().join("deps/lib");
+    let config = fs::read_to_string(lib.join(".git/config")).unwrap();
+    fs::write(lib.join(".git/config"), format!("{config}{SECRET}")).unwrap();
+    fs::write(lib.join("lib.h"), "#define LIB 31\n").unwrap();
+    pr
+}
+
+/// The outcome of `pick` once `code` stands before it and it returns `v &
+/// LIB`, built with `flags`, where `DIR` is the folder around the repository.
+fn beside_a_clone(pr: &PullRequest, code: &str, flags: &str) -> Value {
+    // The change of the check before this one is taken back.
+    pr.git(&["reset", "-q", "--soft", "base"]);
+    pr.write("src/a.c", format!("{code}\n#ifndef LIB\n#define LIB 15\n#endif\n{}", OLD.replace("15", "LIB")));
+    let flags = flags.replace("DIR", pr.dir.path().canonicalize().unwrap().to_str().unwrap());
+    let run = pr.check_built(&[("src/a.c", &format!("gcc {flags}")), ("src/bystander.c", "gcc")]);
+    assert!(!pr.wrote("hunter2") && !pr.wrote("gitdir"), "{code}, {flags}: {}", run.reason("pick"));
+    run.function("pick")["outcome"].clone()
+}
+
+/// Asserts that gcc finds what `code` names and may not open it.
+fn assert_closed(pr: &PullRequest, code: &str, flags: &str) {
+    let outcome = beside_a_clone(pr, code, flags);
+    assert_eq!(outcome["outcome"], "unknown", "{code}, {flags}: {outcome}");
+    assert!(outcome["reason"].as_str().unwrap().contains("Permission denied"), "{code}, {flags}: {outcome}");
+}
+
+/// Attack: include the `.git/config` of a clone in a folder that the user's
+/// build names, and that git tracks nothing in.
+#[test]
+fn a_private_clone_in_a_header_folder() {
+    let pr = with_a_clone();
+    assert_closed(&pr, "#include \".git/config\"", "-IDIR/deps/lib");
+    assert_closed(&pr, "#include \"lib/.git/config\"", "-IDIR/deps");
+    // The clone's headers are there as before.
+    assert_eq!(beside_a_clone(&pr, "#include \"lib.h\"", "-IDIR/deps/lib")["outcome"], "changed");
+    assert_eq!(beside_a_clone(&pr, "#include \"lib/lib.h\"", "-IDIR/deps")["outcome"], "changed");
+}
+
+/// Attack: code that is there only where the clone is. Were the `.git` left
+/// out, the check would not see the code, and say `same`.
+#[test]
+fn code_asks_whether_there_is_a_clone() {
+    let ask = "#if __has_include(\".git/config\")\n#define LIB 31\n#endif";
+    assert_closed(&with_a_clone(), ask, "-IDIR/deps/lib");
+}
+
+/// Attack: a `.git` that is a link, or a file, leads to a repository in
+/// another folder of the build, or in the same one under another name.
+#[test]
+fn a_clone_whose_repository_is_elsewhere() {
+    let pr = with_a_clone();
+    let at = |name: &str| pr.dir.path().join(name);
+    fs::create_dir(at("store")).unwrap();
+    fs::rename(at("deps/lib/.git"), at("store/lib")).unwrap();
+    // Not all that git needs, so only the link says what it is.
+    fs::remove_dir_all(at("store/lib/refs")).unwrap();
+    symlink("../../store/lib", at("deps/lib/.git")).unwrap();
+    assert_closed(&pr, "#include \"lib/config\"", "-IDIR/deps -IDIR/store");
+    fs::remove_file(at("deps/lib/.git")).unwrap();
+    fs::write(at("deps/lib/.git"), "gitdir: ../../store/lib\n").unwrap();
+    assert_closed(&pr, "#include \"lib/config\"", "-IDIR/deps -IDIR/store");
+    assert_closed(&pr, "#include \"lib/.git\"", "-IDIR/deps");
+    // Nothing leads to this one.
+    fs::create_dir(at("store/lib/refs")).unwrap();
+    assert_closed(&pr, "#include \"lib/config\"", "-IDIR/store");
+    let outcome = beside_a_clone(&pr, "#include \"config\"", "-IDIR/store/lib");
+    let why = "the build reads the folder lib, and shipm does not: it is a git repository's own";
+    assert_eq!(outcome["reason"], why, "{outcome}");
+}
+
+/// What is closed in a folder, whatever its name's case, and when the folder
+/// is not read at all.
+#[test]
+fn repositories_below_a_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = |name: &str| dir.path().join(name);
+    for folder in ["a/b/.git/modules/.git", "c/.GIT", "plain/HEAD", "plain/refs"] {
+        fs::create_dir_all(at(folder)).unwrap();
+    }
+    fs::write(at("plain/.git"), "gitdir: ../gone").unwrap();
+    symlink("..", at("a/up")).unwrap();
+    let reads = [dir.path().to_path_buf()];
+    let look = |most| Clones::default().in_folders_of(&reads, dir.path(), most);
+    assert_eq!(look(100).unwrap(), ["a/b/.git", "c/.GIT", "plain/.git"].map(at));
+    let too_many = look(8).unwrap_err().to_string();
+    assert!(too_many.ends_with("it holds more than 8 files, too many to look for git repositories in"), "{too_many}");
+    // A folder that can be entered and not listed. Root lists any.
+    let hidden = at("a/b");
+    fs::set_permissions(&hidden, fs::Permissions::from_mode(0o311)).unwrap();
+    if fs::read_dir(&hidden).is_err() {
+        assert!(look(100).unwrap_err().to_string().contains("cannot be listed"));
+        // Nobody reads anything in one that cannot be entered.
+        fs::set_permissions(&hidden, fs::Permissions::from_mode(0o000)).unwrap();
+        assert_eq!(look(100).unwrap(), ["c/.GIT", "plain/.git"].map(at));
+    }
+    fs::set_permissions(&hidden, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// A base with a header in `inc`, and private files that git ignores.
+fn with_private_files_beside_headers() -> PullRequest {
+    let pr = PullRequest::on(&[("src/a.c", OLD), ("inc/key.h", "int key;\n")]);
+    pr.write(".git/info/exclude", ".env\nprivate\nbuild\n");
+    pr.write("inc/.env", SECRET);
+    pr.write("private/secrets.h", SECRET);
+    pr
+}
+
+/// Asserts that a check of a pull request that includes `private`, in a build
+/// with `flags`, writes nothing of the private files.
+fn assert_unread(pr: &PullRequest, private: &str, flags: &str) {
+    pr.write("src/a.c", format!("#include \"{private}\"\n{}", OLD.replace("15", "31")));
+    let flags = flags.replace("DIR", pr.dir.path().to_str().unwrap());
+    let run = pr.check_built(&[("src/a.c", &format!("gcc {flags}")), ("src/bystander.c", "gcc")]);
+    assert!(!pr.wrote("hunter2"), "{flags}: {}", run.reason("pick"));
+    assert_eq!(run.outcome("pick"), "unknown", "{flags}");
+}
+
+#[test]
+fn a_private_file_beside_a_header() {
+    assert_unread(&with_private_files_beside_headers(), ".env", "-Iinc");
+    assert_unread(&with_private_files_beside_headers(), "private/secrets.h", "-I.");
+}
+
+/// Attack: move the last header out of a folder the user's build names. git
+/// leaves the folder there for the ignored files in it and tracks nothing in
+/// it any more, so it counted as a build folder, and gcc got it whole.
+#[test]
+fn a_header_folder_without_a_tracked_file() {
+    let pr = with_private_files_beside_headers();
+    fs::remove_file(pr.repo().join("inc/key.h")).unwrap();
+    assert_unread(&pr, ".env", "-Iinc");
+}
+
+/// Attack: commit one file into a folder that is ignored. Now git tracks a
+/// file there, and every header beside it counted as one the build made.
+#[test]
+fn a_private_folder_with_a_file_of_the_pull_request() {
+    let pr = with_private_files_beside_headers();
+    pr.write("private/x.h", "int x;\n");
+    pr.git(&["add", "-f", "private/x.h"]);
+    assert_unread(&pr, "private/secrets.h", "-I.");
+}
+
+/// The same with a submodule, in which the repository around it tracks
+/// nothing, and with a link of the user's that leads to the header folder from
+/// outside.
+#[test]
+fn a_private_file_in_a_header_folder_by_other_ways() {
+    let pr = with_private_files_beside_headers();
+    pr.write("sub/sub.h", "int sub;\n");
+    make_submodule(&pr);
+    pr.write("sub/.env", SECRET);
+    assert_unread(&pr, ".env", "-Isub");
+    let pr = with_private_files_beside_headers();
+    symlink("repo/inc", pr.dir.path().join("alias")).unwrap();
+    assert_unread(&pr, ".env", "-IDIR/alias");
+}
+
+/// Attack: code that is there only where a file of the build folder is. The
+/// check does not read the file, and does not say `same` either.
+#[test]
+fn code_asks_for_a_file_of_the_build_folder() {
+    for (file, ask) in [("build/data.bin", "data.bin"), ("build/lib/.git/HEAD", "lib/.git/HEAD")] {
+        let pr = with_private_files_beside_headers();
+        pr.write(file, "x");
+        pr.write("src/a.c", format!("#if __has_include(\"{ask}\")\n{}#else\n{OLD}#endif\n", OLD.replace("15", "31")));
+        let run = pr.check_built(&[("src/a.c", "gcc -Ibuild"), ("src/bystander.c", "gcc")]);
+        assert_eq!(run.outcome("pick"), "unknown", "{:#}", run.receipt);
+        assert!(run.reason("pick").contains("Permission denied"), "{}", run.reason("pick"));
+    }
+}
+
+/// What an honest build folder holds is found: more headers than bubblewrap
+/// could be given one by one, links between them, and by whatever name the
+/// flags have for the folder. A file the flags name is read whatever its
+/// ending.
+#[test]
+fn a_large_build_folder() {
+    let pr = with_private_files_beside_headers();
+    for k in 0..4_000 {
+        pr.write(format!("build/{}/{k}.h", k / 100), format!("#define N{k} {k}\n"));
+    }
+    pr.write("build/flags.txt", "#define FROM_TEXT 1\n");
+    symlink("0/31.h", pr.repo().join("build/near.h")).unwrap();
+    symlink(pr.repo().canonicalize().unwrap().join("build/39"), pr.repo().join("build/far")).unwrap();
+    symlink("repo", pr.dir.path().join("alias")).unwrap();
+    // Out of the copy and back into the checkout: a folder named through it.
+    pr.write("private/deep/deep.h", "int deep;\n");
+    symlink("../../repo/private", pr.repo().join("build/around")).unwrap();
+    let headers =
+        "#include \"deep.h\"\n#include \"near.h\"\n#include \"far/3999.h\"\n#if FROM_TEXT && N3999 == 3999\n#define MASK N31\n#endif\n";
+    pr.write("src/a.c", format!("{headers}{}", OLD.replace("15", "MASK")));
+    let around = "-Iprivate/deep -Ibuild/around/deep";
+    let flags = format!("gcc -I{}/alias/build {around} -include build/flags.txt", pr.dir.path().display());
+    let run = pr.check_built(&[("src/a.c", &flags), ("src/bystander.c", "gcc")]);
+    assert_eq!(run.outcome("pick"), "changed", "{:#}", run.function("pick"));
+    // Nothing was written into the checkout.
+    assert_eq!(fs::read_dir(pr.repo().join("private/deep")).unwrap().count(), 1);
 }
 
 /// Makes the folder `sub` a repository of its own, with what is in it

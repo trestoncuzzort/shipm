@@ -187,7 +187,7 @@ mod linux {
     use std::time::Duration;
 
     use anyhow::Result;
-    use shipm::build::{preprocess, preprocess_with, sandbox_reads, Checkout, Values};
+    use shipm::build::{folders_of, preprocess, preprocess_with, sandbox_reads, Checkout, Values};
     use shipm::checkouts::Checkouts;
     use shipm::git::CheckoutFiles;
     use shipm::tools::Toolchain;
@@ -198,7 +198,9 @@ mod linux {
         let tc = Toolchain::detect().unwrap();
         let files = CheckoutFiles::default();
         let checkouts = Checkouts::beside(worktree);
-        let checkout = checkout.map(|root| Checkout { root, files: &files, checkouts: &checkouts });
+        let base_folders = folders_of([]);
+        let checkout =
+            checkout.map(|root| Checkout { root, files: &files, base_folders: &base_folders, checkouts: &checkouts });
         Ok(preprocess(&tc, worktree, file, flags, checkout, Duration::from_secs(120))?.text)
     }
 
@@ -244,29 +246,35 @@ mod linux {
         };
         let outside = tempfile::tempdir().unwrap();
         let worktree = tempfile::tempdir().unwrap();
-        let at = |p: &str| format!("{}/{p}", r.display());
-        let args: Vec<String> = vec![
-            "-idirafter".into(),
-            at("."),
-            "-idirafter".into(),
-            at("build/gen"),
-            "-idirafter".into(),
-            at("include"),
-            "-idirafter".into(),
-            at(".git"),
-            format!("-I{}", r.parent().unwrap().display()),
-            format!("-I{}", outside.path().display()),
-            "src/case.c".into(),
-        ];
-        let checkout = Checkout { root: r, files: &files, checkouts: &Checkouts::beside(r) };
-        let mut reads = sandbox_reads(&args, worktree.path(), checkout).unwrap();
-        reads.sort();
-        // The build folder whole, the headers generated beside the sources,
-        // and a folder outside the repository; never the checkout, its .git,
-        // its .env or a folder that holds it.
-        let mut want = vec![r.join("build/gen"), r.join("config.h"), r.join("src/gen.h"), outside.path().to_path_buf()];
-        want.sort();
-        assert_eq!(reads, want);
+        let checkouts = Checkouts::beside(r);
+        // A folder outside the repository; never the checkout, a folder of it
+        // or one that holds it.
+        let folders = [r.join("build/gen"), r.to_path_buf(), r.parent().unwrap().into(), outside.path().into()];
+        let args: Vec<String> = folders.iter().map(|folder| format!("-I{}", folder.display())).collect();
+        let reads = sandbox_reads(&args, worktree.path(), r, &checkouts).unwrap();
+        assert_eq!(reads, [outside.path()]);
+        // Of the checkout, a copy: the headers generated in the build folder
+        // and beside the sources. Not its .git or its .env, and what else is in
+        // the build folder cannot be opened.
+        fs::write(r.join("build/gen/key"), "KEY=secret\n").unwrap();
+        let base_folders = folders_of(files.tracked.iter().map(String::as_str));
+        let checkout = Checkout { root: r, files: &files, base_folders: &base_folders, checkouts: &checkouts };
+        let named = [".", "build/gen", "include", ".git"].map(String::from);
+        let copy = checkouts.generated.copy(&named, &checkout).unwrap();
+        let mut found = Vec::new();
+        let mut open = vec![copy.clone()];
+        while let Some(folder) = open.pop() {
+            for entry in fs::read_dir(folder).unwrap().map(|e| e.unwrap().path()) {
+                match entry.is_dir() {
+                    true => open.push(entry),
+                    false => found.push(entry.strip_prefix(&copy).unwrap().display().to_string()),
+                }
+            }
+        }
+        found.sort();
+        assert_eq!(found, ["build/gen/key", "build/gen/version.h", "config.h", "src/gen.h"]);
+        assert_eq!(fs::read_to_string(copy.join("config.h")).unwrap(), "#define C 1\n");
+        assert_eq!(fs::metadata(copy.join("build/gen/key")).unwrap().len(), 0);
     }
 
     #[test]
@@ -371,9 +379,7 @@ mod linux {
         fs::write(&specs, "").unwrap();
         let worktree = tempfile::tempdir().unwrap();
         let args = vec![format!("-specs={}", specs.display()), "a.c".into()];
-        let (files, checkouts) = (CheckoutFiles::default(), Checkouts::beside(root.path()));
-        let checkout = Checkout { root: root.path(), files: &files, checkouts: &checkouts };
-        let reads = sandbox_reads(&args, worktree.path(), checkout).unwrap();
+        let reads = sandbox_reads(&args, worktree.path(), root.path(), &Checkouts::beside(root.path())).unwrap();
         assert_eq!(reads, vec![specs], "the file alone, not its folder");
     }
 

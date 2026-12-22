@@ -8,7 +8,7 @@
 //! are.
 
 use std::cell::OnceCell;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
@@ -255,11 +255,14 @@ impl CompileDb {
 }
 
 /// The user's checkout, as preprocessing may read from it: headers the
-/// build generated, which a fresh worktree lacks (see [`sandbox_reads`]).
+/// build generated, which a fresh worktree lacks (see [`crate::generated`]).
 #[derive(Debug, Clone, Copy)]
 pub struct Checkout<'a> {
     pub root: &'a Path,
     pub files: &'a CheckoutFiles,
+    /// The folders the base revision has files in: see [`folders_of`]. Which
+    /// ones the checkout has can be the pull request's choice.
+    pub base_folders: &'a BTreeSet<String>,
     /// Asked whose the links on the way to a folder are.
     pub checkouts: &'a Checkouts,
 }
@@ -311,8 +314,8 @@ pub const TIME_MACROS: [(&str, &str, &str); 3] = [
 /// tools' memory cap, with the worktree (read only) as the working
 /// directory, so repository-relative paths in `flags` resolve inside it. The
 /// sandbox holds the worktree, the folders and files the flags name outside
-/// the repository, and from `checkout` only the
-/// headers the build generated: every relative header directory is also
+/// the repository, and a copy of the headers in `checkout` that the build
+/// generated: every relative header directory is also
 /// searched there, after all others, and a relative forced include missing
 /// from the worktree is read from there. A header the code under check
 /// names anywhere else is not there to read.
@@ -413,7 +416,7 @@ impl Preprocessor<'_> {
         let dialect = |f: &&String| f.starts_with("-std=") || matches!(f.as_str(), "-ansi" | "-trigraphs");
         argv.extend(self.flags.iter().filter(dialect).chain(&printed.file_names).cloned());
         argv.extend(["-x", "c", "unit.c"].map(String::from));
-        let text = self.output(&argv, folder.path(), &[], &|said| said)?;
+        let text = self.output(&argv, folder.path(), [&[], &[]], &|said| said)?;
         Ok(printed.with_text(text).unit())
     }
 
@@ -433,7 +436,7 @@ impl Preprocessor<'_> {
             let dialect = |f: &&String| f.starts_with("-std=") || matches!(f.as_str(), "-ansi" | "-trigraphs");
             argv.extend(self.flags.iter().filter(dialect).cloned());
             argv.extend(["-x", "c", "unit.c"].map(String::from));
-            self.output(&argv, folder.path(), &[], &|said| said)
+            self.output(&argv, folder.path(), [&[], &[]], &|said| said)
         };
         let (at_once, in_steps) = std::thread::scope(|scope| {
             let at_once = scope.spawn(|| self.run_as(COMPILE, Values::Checked, compared));
@@ -468,20 +471,33 @@ impl Preprocessor<'_> {
         std::fs::create_dir(&wrapper).context("making a folder for ctype.h")?;
         std::fs::write(wrapper.join("ctype.h"), ctype_wrapper(other_ctype)).context("writing ctype.h")?;
 
+        let flags = checkout.map_or(Ok(flags.to_vec()), |c| checkout_relative(flags, &c))?;
+        let headers = checkout.map(|c| c.checkouts.generated.copy(&named_in_checkout(&flags, worktree), &c));
+        let headers = headers.transpose()?;
         let mut args = extra.to_vec();
-        args.extend(preprocess_args(worktree, file, flags, checkout.map(|c| c.root), values));
-        let mut reads = match checkout {
-            Some(checkout) => sandbox_reads(&args, worktree, checkout)?,
-            None => {
-                let (files, checkouts) = (CheckoutFiles::default(), Checkouts::beside(worktree));
-                sandbox_reads(&args, worktree, Checkout { root: worktree, files: &files, checkouts: &checkouts })?
-            }
-        };
-        reads.push(own.path().to_path_buf());
+        args.extend(preprocess_args(worktree, file, &flags, headers.as_deref(), values));
         let root = checkout.map_or(worktree, |c| c.root);
+        let own_checkouts = Checkouts::beside(worktree);
+        let checkouts = checkout.map_or(&own_checkouts, |c| c.checkouts);
+        let mut reads: Vec<PathBuf> = sandbox_reads(&args, worktree, root, checkouts)?;
+        reads.retain(|read| headers.as_ref().is_none_or(|headers| !read.starts_with(headers)));
+        let closed = checkouts.clones.in_folders(&reads, root)?;
+        reads.push(own.path().to_path_buf());
+        reads.extend(headers.clone());
         let mut aliases = alias_system_folders(&mut args, system_folders(&self.tc.cc)?, own.path(), root, values)?;
         args.insert(0, format!("-I{}", wrapper.display()));
         aliases.push(Alias { name: wrapper.display().to_string(), real: "<shipm>".into() });
+
+        // gcc is to name the copied headers as the checkout does.
+        let copied = headers.as_ref().map(|headers| (headers.display().to_string(), root.display().to_string()));
+        if let Some((copy, root)) = &copied {
+            let slash = if matches!(values, Values::Other | Values::OtherPath) { "/" } else { "" };
+            args.insert(args.len() - 1, format!("-fmacro-prefix-map={copy}={slash}{root}"));
+        }
+        let uncopied = |text: String| match &copied {
+            Some((copy, root)) if text.contains(copy.as_str()) => text.replace(copy, root),
+            _ => text,
+        };
 
         let mut argv = vec![self.tc.cc.to_string_lossy().into_owned()];
         if let Some(at) = args.iter().position(|a| a == "-E") {
@@ -489,22 +505,22 @@ impl Preprocessor<'_> {
         }
         let file_names = args.iter().filter(|a| a.starts_with("-fmacro-prefix-map=")).cloned().collect();
         argv.extend(args);
-        let text = self.output(&argv, worktree, &reads, &|mut said| {
+        let text = self.output(&argv, worktree, [&reads, &closed], &|mut said| {
             for alias in &aliases {
                 said = said.replace(&alias.name, &alias.real);
             }
-            said
+            uncopied(said)
         })?;
-        Ok(Printed { text, aliases, file_names })
+        Ok(Printed { text: uncopied(text), aliases, file_names })
     }
 
-    /// What `argv` prints in the sandbox; `names` puts the real names into
-    /// an error message.
+    /// What `argv` prints in the sandbox, which is given `reads` but for what
+    /// is `closed` in them; `names` puts the real names into an error message.
     fn output(
         &self,
         argv: &[String],
         folder: &Path,
-        reads: &[PathBuf],
+        [reads, closed]: [&[PathBuf]; 2],
         names: &dyn Fn(String) -> String,
     ) -> Result<String> {
         let (file, timeout) = (self.file, self.timeout);
@@ -514,6 +530,7 @@ impl Preprocessor<'_> {
                 argv,
                 folder: Folder::ReadOnly(folder),
                 read_only: reads,
+                closed,
                 timeout,
                 memory_bytes: Some(sandbox::TOOL_MEMORY_CAP_BYTES),
                 output_bytes: PREPROCESSED_CAP,
@@ -568,13 +585,13 @@ pub(crate) fn system_folders(cc: &Path) -> Result<Vec<String>> {
 }
 
 #[cfg(unix)]
-fn link(real: &str, name: &Path) -> std::io::Result<()> {
+pub(crate) fn link(real: &Path, name: &Path) -> std::io::Result<()> {
     std::os::unix::fs::symlink(real, name)
 }
 
 /// The sandbox only runs on Linux.
 #[cfg(not(unix))]
-fn link(_: &str, _: &Path) -> std::io::Result<()> {
+pub(crate) fn link(_: &Path, _: &Path) -> std::io::Result<()> {
     Err(std::io::ErrorKind::Unsupported.into())
 }
 
@@ -597,7 +614,7 @@ fn alias_system_folders(
             return Ok(known.name.clone());
         }
         let name = own.join(aliases.len().to_string());
-        link(real, &name).context("linking a header folder")?;
+        link(Path::new(real), &name).context("linking a header folder")?;
         let name = name.display().to_string();
         aliases.push(Alias { name: name.clone(), real: real.to_string() });
         Ok(name)
@@ -822,37 +839,84 @@ pub fn is_header(path: &str) -> bool {
     !name.starts_with('.') && HEADER_ENDINGS.iter().any(|e| name.ends_with(e))
 }
 
-/// What the preprocessing sandbox reads besides the system's folders and
-/// the worktree, for the arguments [`preprocess_args`] gave: folders and
-/// files they name outside the repository (a library's headers; a file comes
-/// alone, without its folder), and from the user's
-/// checkout at `root` only what a fresh worktree lacks because the build
-/// generated it. Never the checkout itself, a folder that holds it, its
-/// `.git`, or its other untracked files (a `.env` beside the sources).
-///
-/// A header folder inside the repository is searched in the worktree first,
-/// then in the checkout. From the checkout the sandbox gets the whole folder
-/// when git tracks nothing in it (a build folder), else each untracked header
-/// file in it that sits in a folder git tracks files in (`config.h` from an
-/// in-source configure). A forced include the flags name in the checkout is
-/// read from there. What a link inside the checkout points to outside it is
-/// left out. A link that git tracks on the way to any of them is an error,
-/// wherever it leads (see [`Checkouts::lead`]).
-pub fn sandbox_reads(args: &[String], worktree: &Path, checkout: Checkout) -> Result<Vec<PathBuf>> {
-    let Checkout { root, files, checkouts } = checkout;
-    // Every folder git tracks a file in, the repository's own ("") included.
-    let mut tracked_dirs: HashSet<&str> = HashSet::new();
-    for file in &files.tracked {
-        tracked_dirs.insert("");
-        let mut dir = file.as_str();
-        while let Some((parent, _)) = dir.rsplit_once('/') {
-            tracked_dirs.insert(parent);
-            dir = parent;
+/// Every folder that holds one of `files` (`/`-separated), at any depth, the
+/// outermost one as "".
+pub fn folders_of<'a>(files: impl IntoIterator<Item = &'a str>) -> BTreeSet<String> {
+    let mut folders = BTreeSet::new();
+    for file in files {
+        let mut at = file;
+        while let Some((parent, _)) = at.rsplit_once('/') {
+            if !folders.insert(parent.to_string()) {
+                break;
+            }
+            at = parent;
         }
+        folders.insert(String::new());
     }
+    folders
+}
+
+/// `flags`, from [`repo_relative`], with what lies in the checkout under
+/// another name (a link outside it leads there) named as in the checkout.
+/// A link that git tracks on the way is an error, wherever it leads (see
+/// [`Checkouts::lead`]).
+fn checkout_relative(flags: &[String], checkout: &Checkout) -> Result<Vec<String>> {
+    let real_root = checkout.root.canonicalize().unwrap_or_else(|_| checkout.root.to_path_buf());
+    let mut out = Vec::new();
+    let mut is_path = false;
+    for flag in flags {
+        let named = std::mem::replace(&mut is_path, takes_path(flag));
+        let (option, path) = match flag.strip_prefix("-I") {
+            Some(path) if !named => ("-I", path),
+            _ => ("", flag.as_str()),
+        };
+        let is_ours = (named || option == "-I") && path.starts_with('/') && !path.starts_with("/usr");
+        if !is_ours || !Path::new(path).exists() {
+            out.push(flag.clone());
+            continue;
+        }
+        let real = checkout.checkouts.lead(Path::new(path), &real_root)?;
+        out.push(match real.strip_prefix(&real_root) {
+            Ok(inside) if inside.as_os_str().is_empty() => format!("{option}."),
+            Ok(inside) => format!("{option}{}", inside.display()),
+            Err(_) => flag.clone(),
+        });
+    }
+    Ok(out)
+}
+
+/// Whether the word after `flag` is a folder or a file gcc reads.
+fn takes_path(flag: &str) -> bool {
+    DIR_FLAGS.contains(&flag) || FILE_FLAGS.contains(&flag)
+}
+
+/// The paths `flags` name in the checkout, for headers that are not in the
+/// `worktree`: every folder, and each file that is missing there.
+fn named_in_checkout(flags: &[String], worktree: &Path) -> Vec<String> {
+    let mut named = Vec::new();
+    let mut flags = flags.iter();
+    while let Some(flag) = flags.next() {
+        let path = match flag.strip_prefix("-I") {
+            Some(path) => Some(path),
+            None if takes_path(flag) => flags.next().map(String::as_str),
+            None => None,
+        };
+        let is_missing = |path: &&str| !FILE_FLAGS.contains(&flag.as_str()) || !worktree.join(path).exists();
+        named.extend(path.filter(|path| is_relative(path)).filter(is_missing).map(str::to_string));
+    }
+    named
+}
+
+/// What the preprocessing sandbox reads besides the system's folders, the
+/// worktree and the headers copied from the user's checkout (see
+/// [`crate::generated`]), for the arguments [`preprocess_args`] gave: the
+/// folders and files they name outside the repository (a library's headers; a
+/// file comes alone, without its folder). Never a folder of the checkout at
+/// `root`, or one that holds it. A `.git` in a folder is closed (see
+/// [`crate::clones`]), and a link that git tracks on the way to one is an
+/// error, wherever it leads (see [`Checkouts::lead`]).
+pub fn sandbox_reads(args: &[String], worktree: &Path, root: &Path, checkouts: &Checkouts) -> Result<Vec<PathBuf>> {
     let real_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-    let in_git = |p: &Path| p.components().any(|c| c.as_os_str() == ".git");
-    let leads_into_git = |real: &Path| real.strip_prefix(&real_root).is_ok_and(in_git);
     let mut reads = BTreeSet::new();
     for arg in args {
         let text = ["-I", "-isystem", "-iquote", "-idirafter", "-specs=", "--specs="]
@@ -869,33 +933,11 @@ pub fn sandbox_reads(args: &[String], worktree: &Path, checkout: Checkout) -> Re
             continue;
         }
         let real = checkouts.lead(path, &real_root)?;
-        let Ok(inside) = path.strip_prefix(root) else {
-            // Outside the repository, unless it holds the repository.
-            if !root.starts_with(path) && !real_root.starts_with(&real) && !leads_into_git(&real) {
-                reads.insert(path.to_path_buf());
-            }
-            continue;
-        };
-        if in_git(inside) || leads_into_git(&real) || !real.starts_with(&real_root) {
-            continue;
-        }
-        let parts: Vec<String> = inside.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
-        let rel = parts.join("/");
-        // `src/..` is no folder git tracks by that name, and is the checkout.
-        if path.is_file() || !tracked_dirs.contains(rel.as_str()) && real != real_root {
+        let is_outside = !root.starts_with(path) && !real_root.starts_with(&real) && !real.starts_with(&real_root);
+        // Of the checkout, only a file the user's flags name, such as `-specs=`.
+        let is_named_file = path.is_file() && !real.components().any(|c| c.as_os_str() == ".git");
+        if is_outside || is_named_file {
             reads.insert(path.to_path_buf());
-            continue;
-        }
-        let prefix = if rel.is_empty() { String::new() } else { format!("{rel}/") };
-        for file in files.untracked.iter().filter(|f| f.starts_with(&prefix)) {
-            let dir = file.rsplit_once('/').map_or("", |(dir, _)| dir);
-            let header = root.join(file);
-            if !is_header(file) || !tracked_dirs.contains(dir) || !header.exists() {
-                continue;
-            }
-            if checkouts.lead(&header, &real_root)?.starts_with(&real_root) {
-                reads.insert(header);
-            }
         }
     }
     Ok(reads.into_iter().collect())

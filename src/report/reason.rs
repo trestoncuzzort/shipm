@@ -224,6 +224,13 @@ pub const SENTENCES: &[&str] = &[
     "the change can take {n} MB on the disk, and a check writes at most {n} MB of one",
     "the build reads through the symbolic link {}, which git tracks, and shipm does not follow it: name what it leads \
      to instead",
+    "the build reads the folder {}, and shipm does not: it holds more than {n} files, too many to look for git \
+     repositories in",
+    "the build reads the folder {}, and shipm does not: a folder in it cannot be listed, and could hold a git repository",
+    "the build reads the folder {}, and shipm does not: it is a git repository's own",
+    "the folders the build reads in the checkout hold more than {n} files",
+    "the headers in the folders the build reads in the checkout take more than {n} MB",
+    "the build reads folders that hold more than {n} git repositories, and shipm does not",
     "the build reads through the symbolic link {}, and shipm does not follow it, because it cannot tell whether git \
      tracks it",
     // The preprocessor.

@@ -31,6 +31,8 @@ pub struct Job<'a> {
     /// Files and folders outside the system's own that the command may read,
     /// at the same paths as outside.
     pub read_only: &'a [PathBuf],
+    /// Files and folders in those that the command finds and cannot open.
+    pub closed: &'a [PathBuf],
     /// Set on top of the sandbox's own environment ([`ENV`]).
     pub env: &'a [(String, String)],
     pub timeout: Duration,
@@ -64,6 +66,7 @@ impl Default for Job<'_> {
             argv: &[],
             folder: Folder::Own,
             read_only: &[],
+            closed: &[],
             env: &[],
             timeout: Duration::from_secs(60),
             memory_bytes: None,
@@ -262,6 +265,15 @@ pub fn run(tc: &Toolchain, job: &Job) -> Result<Finished> {
         Folder::ReadOnly(dir) => cmd.arg("--ro-bind").arg(dir).arg(dir).arg("--chdir").arg(dir),
         Folder::Writable(dir) => cmd.arg("--bind").arg(dir).arg(dir).arg("--chdir").arg(dir),
     };
+    // After everything they can be in. A device cannot be opened here, and a
+    // folder's stand-in has room for one page: made read-only it would be
+    // looked up by name, and where case makes no difference it can have another.
+    for path in job.closed {
+        match path.is_dir() {
+            true => cmd.args(["--perms", "0000", "--size", "4096", "--tmpfs"]).arg(path),
+            false => cmd.args(["--ro-bind", "/dev/null"]).arg(path),
+        };
+    }
     // The folders made on the way to a path above sit on the sandbox's own
     // root, which is in memory too.
     cmd.args(["--remount-ro", "/", "--"]);

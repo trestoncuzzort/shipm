@@ -531,8 +531,9 @@ struct Run<'a> {
     base_tree: Option<TempWorktree>,
     head_tree: Option<TempWorktree>,
     /// What the user's checkout holds, read once, for the generated headers
-    /// the preprocessing sandbox may read from it.
-    checkout: Option<CheckoutFiles>,
+    /// the preprocessing sandbox may read from it, and the folders the base
+    /// has files in.
+    checkout: Option<(CheckoutFiles, BTreeSet<String>)>,
     /// Whose the links on the way to a header folder are.
     checkouts: Checkouts,
     /// Preprocessed units by (head revision?, path), each parsed once, or
@@ -1416,15 +1417,19 @@ impl Run<'_> {
         }
         let tree = slot.as_ref().map(|t| t.path().to_path_buf()).context("no checkout")?;
         if self.checkout.is_none() {
-            self.checkout = Some(self.repo.checkout_files()?);
+            let base = self.repo.files_at(&self.base)?;
+            let base: Vec<_> = base.iter().map(|file| String::from_utf8_lossy(file)).collect();
+            self.checkout =
+                Some((self.repo.checkout_files()?, build::folders_of(base.iter().map(|file| file.as_ref()))));
         }
-        let files = self.checkout.as_ref().context("no file list")?;
+        let (files, base_folders) = self.checkout.as_ref().context("no file list")?;
+        let checkout = build::Checkout { root: self.repo.root(), files, base_folders, checkouts: &self.checkouts };
         let preprocessor = Preprocessor {
             tc: &self.tc,
             worktree: &tree,
             file: path,
             flags: &flags.applied,
-            checkout: Some(build::Checkout { root: self.repo.root(), files, checkouts: &self.checkouts }),
+            checkout: Some(checkout),
             timeout: PREPROCESS_CAP,
         };
         let read = |values| -> Result<Preprocessed> { preprocessor.read(values) };

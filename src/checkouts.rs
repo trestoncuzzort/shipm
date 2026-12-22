@@ -20,6 +20,8 @@ use std::sync::{Mutex, PoisonError};
 use anyhow::{bail, Context, Result};
 
 use crate::build::join_norm;
+use crate::clones::Clones;
+use crate::generated::Generated;
 use crate::git::{Repo, Side};
 
 /// The most that is read of one file git tracks: a few kilobytes in git can
@@ -36,6 +38,10 @@ pub struct Checkouts {
     /// Folders git is asked about, besides those that hold a `.git`.
     folders: Vec<PathBuf>,
     opened: Mutex<HashMap<PathBuf, Option<Repo>>>,
+    /// The repositories in the folders the sandbox is given.
+    pub clones: Clones,
+    /// The headers copied from the checkout.
+    pub generated: Generated,
 }
 
 /// What a file holds.
@@ -49,7 +55,7 @@ impl Checkouts {
     /// The checkouts around the current folder and `repo`, and any other a
     /// path turns out to lie in.
     pub fn beside(repo: &Path) -> Checkouts {
-        Checkouts { folders: vec![PathBuf::from("."), repo.to_path_buf()], opened: Mutex::default() }
+        Checkouts { folders: vec![PathBuf::from("."), repo.to_path_buf()], ..Checkouts::default() }
     }
 
     /// Whether `path`, absolute and without links, lies in a checkout.
