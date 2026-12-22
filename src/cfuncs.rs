@@ -142,12 +142,45 @@ pub fn prototypes_in(tree: &Tree, src: &str) -> Vec<CFunction> {
     let mut found = Vec::new();
     for item in file_scope_items(tree).into_iter().filter(|n| n.kind() == "declaration") {
         let mut cursor = item.walk();
-        found.extend(
-            item.children_by_field_name("declarator", &mut cursor)
-                .filter_map(|declarator| prototype(item, declarator, src)),
-        );
+        // Read for the first name and not for each: one line can declare
+        // thousands.
+        let mut shared: Option<CFunction> = None;
+        for declarator in item.children_by_field_name("declarator", &mut cursor) {
+            let Some((name, declarator, depth)) = prototype(declarator, src) else { continue };
+            let shared = shared.get_or_insert_with(|| CFunction {
+                name: String::new(),
+                start_line: item.start_position().row as u32 + 1,
+                end_line: item.end_position().row as u32 + 1,
+                is_static: is_static(item, src),
+                return_type: with_pointers(&type_words(item, src), 0),
+                params: Vec::new(),
+                token_hash: token_hash(item, src),
+            });
+            let list = declarator.child_by_field_name("parameters");
+            found.push(CFunction {
+                name,
+                return_type: with_pointers(std::slice::from_ref(&shared.return_type), depth),
+                params: list.map(|list| parameters(list, src)).unwrap_or_default(),
+                ..shared.clone()
+            });
+        }
     }
     found
+}
+
+/// How many bytes the types of a unit's declarations take when each name has
+/// its type beside it, as readers of a declaration keep them. One line can
+/// make that the square of its length: a long structure and many names.
+pub fn copied_types(tree: &Tree) -> usize {
+    let declarations = file_scope_items(tree).into_iter().filter(|n| n.kind() == "declaration");
+    let copied = declarations.map(|item| {
+        let mut cursor = item.walk();
+        let mut declarators = item.children_by_field_name("declarator", &mut cursor);
+        let Some(first) = declarators.next() else { return 0 };
+        // The first copy is the text itself.
+        (first.start_byte() - item.start_byte()).saturating_mul(declarators.count())
+    });
+    copied.fold(0, usize::saturating_add)
 }
 
 /// The functions a unit declares as never returning: `_Noreturn`,
@@ -174,7 +207,7 @@ pub fn no_return_names_in(tree: &Tree, src: &str) -> BTreeSet<String> {
             "declaration" if says(item) => {
                 let mut c = item.walk();
                 for declarator in item.children_by_field_name("declarator", &mut c) {
-                    names.extend(prototype(item, declarator, src).map(|f| f.name));
+                    names.extend(prototype(declarator, src).map(|(name, ..)| name));
                 }
             }
             "function_definition" if says(item) => names.extend(function_name(item, src)),
@@ -184,7 +217,9 @@ pub fn no_return_names_in(tree: &Tree, src: &str) -> BTreeSet<String> {
     names
 }
 
-fn prototype(decl: Node, declarator: Node, src: &[u8]) -> Option<CFunction> {
+/// The name of the function a declarator declares, its function declarator
+/// and the pointer levels of what it returns.
+fn prototype<'t>(declarator: Node<'t>, src: &[u8]) -> Option<(String, Node<'t>, usize)> {
     let (fd, depth) = find_function_declarator(declarator)?;
     // `int (*fp)(int)` declares a pointer: the name must sit directly in
     // the function declarator, through parentheses or attributes only.
@@ -196,19 +231,13 @@ fn prototype(decl: Node, declarator: Node, src: &[u8]) -> Option<CFunction> {
             _ => return None,
         }
     };
-    let mut cursor = decl.walk();
-    let is_static =
-        decl.children(&mut cursor).any(|c| c.kind() == "storage_class_specifier" && text(c, src) == "static");
-    let params = fd.child_by_field_name("parameters").map(|list| parameters(list, src)).unwrap_or_default();
-    Some(CFunction {
-        name,
-        start_line: decl.start_position().row as u32 + 1,
-        end_line: decl.end_position().row as u32 + 1,
-        is_static,
-        return_type: with_pointers(&type_words(decl, src), depth),
-        params,
-        token_hash: token_hash(decl, src),
-    })
+    Some((name, fd, depth))
+}
+
+fn is_static(item: Node, src: &[u8]) -> bool {
+    let mut cursor = item.walk();
+    let found = item.children(&mut cursor).any(|c| c.kind() == "storage_class_specifier" && text(c, src) == "static");
+    found
 }
 
 /// The name a `function_definition` node defines.
@@ -221,9 +250,6 @@ fn function(def: Node, src: &[u8]) -> Option<CFunction> {
     let (decl, depth) = find_function_declarator(def.child_by_field_name("declarator")?)?;
     let name = identifier_in(decl.child_by_field_name("declarator")?, src)?;
 
-    let mut cursor = def.walk();
-    let is_static =
-        def.children(&mut cursor).any(|c| c.kind() == "storage_class_specifier" && text(c, src) == "static");
     let base = type_words(def, src);
 
     let params = decl.child_by_field_name("parameters").map(|list| parameters(list, src)).unwrap_or_default();
@@ -232,7 +258,7 @@ fn function(def: Node, src: &[u8]) -> Option<CFunction> {
         name,
         start_line: def.start_position().row as u32 + 1,
         end_line: def.end_position().row as u32 + 1,
-        is_static,
+        is_static: is_static(def, src),
         return_type: with_pointers(&base, depth),
         params,
         token_hash: token_hash(def, src),

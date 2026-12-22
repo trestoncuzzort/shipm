@@ -208,17 +208,18 @@ pub fn check(opts: &Options, progress: &mut dyn FnMut(&str)) -> Result<Checked> 
             unchecked(reason, progress);
         }
         let ReadFile { change: fc, new: written, source, .. } = read;
+        // The first of a name, as everywhere.
+        let mut signatures: HashMap<&str, &CFunction> = HashMap::new();
+        for f in &written.functions {
+            signatures.entry(&f.name).or_insert(f);
+        }
         for cf in changed {
             let fref = FunctionRef { path: cf.path.clone(), name: cf.name.clone() };
             if opts.only.as_ref().is_some_and(|only| *only != fref) {
                 continue;
             }
-            let signature = written
-                .functions
-                .iter()
-                .find(|f| f.name == cf.name)
-                .cloned()
-                .or_else(|| run.signature(&fc.path, &cf.name));
+            let signature = signatures.get(cf.name.as_str()).copied().cloned();
+            let signature = signature.or_else(|| run.signature(&fc.path, &cf.name));
             listed.push((files.len(), cf, fref, signature));
         }
         files.push((fc, source));

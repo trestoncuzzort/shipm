@@ -718,7 +718,13 @@ fn follow<'a>(unit: &'a ParsedUnit, changed: &BTreeMap<Key<'a>, &'static str>) -
     let mut queue: VecDeque<(Shown, usize, Shown)> =
         changed.iter().map(|(key, tag)| ((*key, *tag), 0, (*key, *tag))).collect();
     let mut seen = HashSet::new();
+    // A name comes up once for each item that declares it, and the first time
+    // is the nearest and reaches all its users.
+    let mut followed = HashSet::new();
     while let Some((name, distance, from)) = queue.pop_front() {
+        if !followed.insert(name.0) {
+            continue;
+        }
         for &i in users.get(&name.0).into_iter().flatten() {
             // One more declaration of the name, or a function that calls
             // itself, is no user of it.
@@ -752,13 +758,27 @@ fn used_by(unit: &ParsedUnit, from: Vec<usize>) -> HashSet<usize> {
     }
     let mut used = HashSet::new();
     let mut queue = from;
+    // The names followed so far. An item does not use itself, so the first
+    // that used a name is left out until another one does; then all that
+    // declare it are in, and there is nothing more to follow. Every item can
+    // use one name that every item declares, as `aligned` in code that is
+    // not understood.
+    let mut followed: HashMap<Key, Option<usize>> = HashMap::new();
     while let Some(i) = queue.pop() {
         for name in &unit.items[i].uses {
-            for &other in declares.get(&name.key(text)).into_iter().flatten() {
-                if other != i && used.insert(other) {
-                    queue.push(other);
+            let key = name.key(text);
+            let Some(declaring) = declares.get(&key) else { continue };
+            let next: Vec<usize> = match followed.get_mut(&key) {
+                None => {
+                    followed.insert(key, Some(i));
+                    declaring.iter().filter(|other| **other != i).copied().collect()
                 }
-            }
+                Some(first) => match first.take_if(|first| *first != i) {
+                    Some(first) => declaring.binary_search(&first).map(|_| first).into_iter().collect(),
+                    None => continue,
+                },
+            };
+            queue.extend(next.into_iter().filter(|other| used.insert(*other)));
         }
     }
     used
@@ -786,10 +806,11 @@ pub struct Part {
     pub names: Vec<String>,
 }
 
-/// Every part of what `name` is and uses in `unit`, in order.
-pub fn parts(unit: &ParsedUnit, name: &str) -> Vec<Part> {
+/// Every part of what `names` are and use in `unit`, in order.
+pub fn parts(unit: &ParsedUnit, names: &HashSet<&str>) -> Vec<Part> {
     let text = unit.unit.text();
-    let roots = (0..unit.items.len()).filter(|i| unit.items[*i].names.iter().any(|n| n.key(text) == (false, name)));
+    let is_named = |n: &Name| Some(n.key(text)).is_some_and(|(is_tag, name)| !is_tag && names.contains(name));
+    let roots = (0..unit.items.len()).filter(|i| unit.items[*i].names.iter().any(is_named));
     let roots: Vec<usize> = roots.collect();
     let mut found: Vec<usize> = used_by(unit, roots.clone()).into_iter().chain(roots).collect();
     found.sort_unstable();
@@ -812,8 +833,8 @@ pub fn type_names(unit: &ParsedUnit) -> BTreeSet<&str> {
 /// what a prototype says changes the function, and none of its own tokens.
 fn marked_differently<'a>(old: &ParsedUnit, new: &'a ParsedUnit) -> Vec<(&'a str, &'static str)> {
     let (was_inline, is_inline) = (inline_definitions(old), inline_definitions(new));
-    let (was, is) = (old.source.marks(), new.source.marks());
     let before: HashSet<&str> = old.functions.iter().map(|f| f.name.as_str()).collect();
+    let (was, is) = (old.source.marks(&before), new.source.marks(&before));
     let both = new.functions.iter().map(|f| f.name.as_str()).filter(|name| before.contains(name));
     both.filter_map(|name| match was_inline.contains(name) == is_inline.contains(name) {
         false => Some((name, "is declared inline in another way")),
@@ -864,8 +885,13 @@ fn changed_starts(units: [&ParsedUnit; 2], touched: &HashSet<Key>) -> BTreeSet<S
         let text = unit.unit.text();
         let mut names = HashSet::new();
         for item in unit.items.iter().filter(|item| !item.is_function) {
-            let own = |key: &Key| item.names.iter().any(|n| n.key(text) == *key);
-            if item.uses.iter().map(|n| n.key(text)).any(|key| touched.contains(&key) && (item.is_unread || !own(&key)))
+            // A set: a declaration of thousands of names uses thousands too.
+            let own: HashSet<Key> = item.names.iter().map(|n| n.key(text)).collect();
+            if item
+                .uses
+                .iter()
+                .map(|n| n.key(text))
+                .any(|key| touched.contains(&key) && (item.is_unread || !own.contains(&key)))
             {
                 names.extend(item.names.iter().map(|n| n.key(text).1.to_string()));
             }

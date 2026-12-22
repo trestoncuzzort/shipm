@@ -11,8 +11,9 @@
 //! refusal at once; what concerns single names is kept, and
 //! [`link_objection`] asks about the names the compared function uses.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::mem::take;
+use std::sync::Arc;
 
 use super::attributes::{Declared, Place, Placed, ASKS};
 use super::shown;
@@ -34,7 +35,7 @@ struct Link {
     kind: Kind,
     /// The names it is about, and maybe a type or two: telling those apart is
     /// where a hostile declaration would hide.
-    names: BTreeSet<String>,
+    names: Arc<BTreeSet<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,11 +96,12 @@ impl Source {
         &self.declared
     }
 
-    /// The same by the names they may stand on, each with its arguments.
-    pub fn marks(&self) -> BTreeMap<&str, BTreeSet<(&str, &str)>> {
-        let mut marks: BTreeMap<&str, BTreeSet<(&str, &str)>> = BTreeMap::new();
+    /// The attributes by the names in `wanted` they may stand on, each with its
+    /// arguments.
+    pub fn marks(&self, wanted: &HashSet<&str>) -> HashMap<&str, BTreeSet<(&str, &str)>> {
+        let mut marks: HashMap<&str, BTreeSet<(&str, &str)>> = HashMap::new();
         for placed in &self.attributes {
-            for name in &placed.names {
+            for name in placed.names.iter().filter(|n| wanted.contains(n.as_str())) {
                 marks.entry(name).or_default().insert(placed.written());
             }
         }
@@ -124,7 +126,7 @@ impl Source {
     }
 
     fn names_of<'a>(&'a self, kind: &'a Kind) -> impl Iterator<Item = &'a String> {
-        self.links.iter().filter(move |l| l.kind == *kind).flat_map(|l| &l.names)
+        self.links.iter().filter(move |l| l.kind == *kind).flat_map(|l| l.names.iter())
     }
 
     /// Each labelled name with its labels. A declaration's labels count for
@@ -133,7 +135,7 @@ impl Source {
         let mut labels: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
         for link in &self.links {
             let Kind::Label(text) = &link.kind else { continue };
-            for name in &link.names {
+            for name in link.names.iter() {
                 labels.entry(name).or_default().insert(text);
             }
         }
@@ -362,7 +364,15 @@ struct Reader {
     /// No pragma ends an option any more: one of them has a form that gcc
     /// ignores.
     stays: bool,
+    /// How many names the links and attributes hold, each counted wherever it
+    /// is held.
+    held: usize,
 }
+
+/// The most [`Reader::held`] may be. A label counts for every name in front of
+/// it, so one line can make it the square of its length; a unit that holds
+/// every system header stays far below.
+const HELD: usize = 2 << 20;
 
 impl Reader {
     fn refuse(&mut self, why: impl Into<String>) {
@@ -454,7 +464,8 @@ impl Reader {
             return;
         }
         if ASKS.contains(&word.as_str()) {
-            let names = self.names(&self.now);
+            let names = Arc::new(self.names(&self.now));
+            self.hold(names.len());
             self.out.attributes.push(Placed::asks(&word, self.at, names));
         }
         match word.as_str() {
@@ -601,6 +612,8 @@ impl Reader {
 
     /// The end of a declaration, or of a function's `body`.
     fn declared(&mut self, body: bool) {
+        // Read once and not for each attribute: one line can hold thousands.
+        let mut words: Option<Arc<BTreeSet<String>>> = None;
         let done = take(&mut self.now);
         self.placed(&done);
         self.declares(&done);
@@ -618,29 +631,55 @@ impl Reader {
                 },
                 _ => continue,
             };
-            self.out.links.push(Link { kind, names: done.words.iter().cloned().collect() });
+            let names = words.get_or_insert_with(|| Arc::new(done.words.iter().cloned().collect())).clone();
+            self.link(kind, names);
         }
         // A pragma reaches a function through any declaration of it, one
         // inside another function too.
         if let Some(why) = done.machine {
-            self.out.links.push(Link { kind: Kind::Machine(why), names: done.words.into_iter().collect() });
+            let names = words.unwrap_or_else(|| Arc::new(done.words.into_iter().collect()));
+            self.link(Kind::Machine(why), names);
+        }
+    }
+
+    fn link(&mut self, kind: Kind, names: Arc<BTreeSet<String>>) {
+        self.hold(names.len());
+        self.out.links.push(Link { kind, names });
+    }
+
+    /// Counts what one more attribute, label or pragma says of `names` names.
+    fn hold(&mut self, names: usize) {
+        self.held += names;
+        if self.held > HELD {
+            self.refuse(
+                "the code puts so many attributes, labels or pragmas on so many names that shipm does not read them all",
+            );
         }
     }
 
     /// Keeps the attributes of a declaration that need a look at what the
     /// compared function uses.
     fn placed(&mut self, done: &Declaration) {
+        if done.attributes.is_empty() {
+            return;
+        }
+        let place = Place {
+            span: done.start.unwrap_or(self.at)..=self.at,
+            on_function: done.is_function,
+            names: Arc::new(self.names(done)),
+            is_inlined: done.attributes.iter().any(|a| a.name == "always_inline" && a.is_exact() && !a.in_parentheses),
+            is_static: done.words.iter().any(|w| w == "static"),
+            is_typedef: done.words.iter().any(|w| w == "typedef"),
+            at_file_scope: self.around.is_empty(),
+        };
         for attribute in &done.attributes {
-            let place = Place {
-                span: done.start.unwrap_or(self.at)..=self.at,
-                on_function: done.is_function,
-                names: self.names(done),
-                beside: &done.attributes,
-                is_static: done.words.iter().any(|w| w == "static"),
-                is_typedef: done.words.iter().any(|w| w == "typedef"),
-                at_file_scope: self.around.is_empty(),
-            };
-            self.out.attributes.extend(Placed::read(attribute, place));
+            if let Some(placed) = Placed::read(attribute, &place) {
+                self.hold(place.names.len());
+                if self.out.refused.is_some() {
+                    return;
+                }
+                self.out.attributes.push(placed);
+            }
         }
     }
 
@@ -670,7 +709,7 @@ impl Reader {
                 match statement.strip_prefix(".symver").and_then(|rest| rest.split_once(',')) {
                     Some((name, _)) => {
                         let names = BTreeSet::from([name.trim().to_string()]);
-                        self.out.links.push(Link { kind: Kind::Versioned, names });
+                        self.link(Kind::Versioned, Arc::new(names));
                     }
                     None => {
                         return self.refuse(
@@ -686,8 +725,7 @@ impl Reader {
             );
         } else if assembly.label && !assembly.operands {
             let kind = Kind::Label(String::from_utf8_lossy(&assembly.text).into_owned());
-            let names = self.now.words.iter().cloned().collect();
-            self.out.links.push(Link { kind, names });
+            self.link(kind, Arc::new(self.now.words.iter().cloned().collect()));
         }
     }
 
@@ -735,10 +773,10 @@ impl Reader {
         let names = |from: usize| words.iter().skip(from).cloned().collect();
         match words.iter().map(String::as_str).collect::<Vec<_>>()[..] {
             ["weak", ..] => {
-                self.out.attributes.push(Placed::weak(self.at, names(1)));
-                self.out.links.push(Link { kind: Kind::Weak, names: names(1) });
+                self.out.attributes.push(Placed::weak(self.at, Arc::new(names(1))));
+                self.link(Kind::Weak, Arc::new(names(1)));
             }
-            ["redefine_extname", ..] => self.out.links.push(Link { kind: Kind::Redefined, names: names(1) }),
+            ["redefine_extname", ..] => self.link(Kind::Redefined, Arc::new(names(1))),
             ["scalar_storage_order", order, ..] if order != "default" => self.refuse(BYTE_ORDER),
             ["STDC", "FLOAT_CONST_DECIMAL64", ..] => {
                 self.refuse("#pragma STDC FLOAT_CONST_DECIMAL64 is in the code, which the model checker does not read");

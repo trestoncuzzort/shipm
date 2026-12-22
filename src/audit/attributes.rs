@@ -20,8 +20,10 @@
 //! version has: a `naked` function is not what the model checker runs in
 //! either.
 
-use std::collections::BTreeSet;
+use std::cell::OnceCell;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::RangeInclusive;
+use std::sync::Arc;
 
 use super::shown;
 use super::source::{Attribute, Token, Tokens};
@@ -208,18 +210,18 @@ pub struct Placed {
     on_function: bool,
     /// The names the declaration may declare, and those of the ones around
     /// it: the function whose body it stands in.
-    pub names: BTreeSet<String>,
+    pub names: Arc<BTreeSet<String>>,
 }
 
 /// Where an attribute stands, as far as the rules ask.
-pub struct Place<'a> {
+pub struct Place {
     /// The declaration, in bytes of the unit.
     pub span: RangeInclusive<usize>,
     /// The declaration is a function's.
     pub on_function: bool,
-    pub names: BTreeSet<String>,
-    /// Every attribute of the same declaration.
-    pub beside: &'a [Attribute],
+    pub names: Arc<BTreeSet<String>>,
+    /// The same declaration says `always_inline`.
+    pub is_inlined: bool,
     pub is_static: bool,
     pub is_typedef: bool,
     /// Outside every body, structure and initializer.
@@ -228,21 +230,20 @@ pub struct Place<'a> {
 
 impl Placed {
     /// `None` for an attribute that is let through.
-    pub fn read(attribute: &Attribute, place: Place) -> Option<Placed> {
+    pub fn read(attribute: &Attribute, place: &Place) -> Option<Placed> {
         Some(Placed {
             span: place.span.clone(),
             on_function: place.on_function,
-            rule: rule(attribute, &place)?,
+            rule: rule(attribute, place)?,
             name: attribute.shown(),
             arguments: attribute.arguments.clone(),
-            names: place.names,
+            names: place.names.clone(),
         })
     }
 
     /// What the parts it stands in declare.
-    fn among<'a>(&self, parts: &'a [Part]) -> Vec<&'a String> {
-        let (start, end) = (*self.span.start(), *self.span.end());
-        let around = parts.iter().filter(|part| part.span.start <= end && start < part.span.end);
+    fn among<'a>(&self, parts: &'a Parts) -> Vec<&'a String> {
+        let around = parts.within(*self.span.start(), *self.span.end());
         // What the parser could not read may declare every word in it.
         let mut names: Vec<&String> = around.flat_map(|part| &part.names).collect();
         if names.iter().any(|n| self.names.contains(*n)) {
@@ -257,13 +258,13 @@ impl Placed {
     }
 
     /// One of [`ASKS`], in a declaration or a body.
-    pub fn asks(builtin: &str, at: usize, names: BTreeSet<String>) -> Placed {
+    pub fn asks(builtin: &str, at: usize, names: Arc<BTreeSet<String>>) -> Placed {
         let rule = Rule::Refused(Why::Asks);
         Placed { span: at..=at, name: builtin.to_string(), arguments: String::new(), rule, on_function: false, names }
     }
 
     /// `#pragma weak`, which is the attribute in another place.
-    pub fn weak(at: usize, names: BTreeSet<String>) -> Placed {
+    pub fn weak(at: usize, names: Arc<BTreeSet<String>>) -> Placed {
         let rule = Rule::Refused(Why::Meaning);
         Placed { span: at..=at, name: "weak".to_string(), arguments: String::new(), rule, on_function: false, names }
     }
@@ -271,7 +272,7 @@ impl Placed {
 
 impl Attribute {
     /// Written plain or as `__name__`, the two spellings gcc knows.
-    fn is_exact(&self) -> bool {
+    pub fn is_exact(&self) -> bool {
         self.written == self.name || self.written == format!("__{}__", self.name)
     }
 
@@ -326,12 +327,7 @@ fn rule(attribute: &Attribute, place: &Place) -> Option<Rule> {
         "noreturn" => Some(Rule::NoReturn),
         // No other file sees a static function, so its body is the one.
         "gnu_inline" if place.is_static => None,
-        "gnu_inline"
-            if !attribute.in_parentheses
-                && place.beside.iter().any(|a| a.name == "always_inline" && a.is_exact() && !a.in_parentheses) =>
-        {
-            Some(Rule::InlineHere)
-        }
+        "gnu_inline" if !attribute.in_parentheses && place.is_inlined => Some(Rule::InlineHere),
         _ if is(PROMISES) => Some(Rule::Refused(Why::Promise)),
         _ if is(MEANING) => Some(Rule::Refused(Why::Meaning)),
         _ => Some(Rule::Refused(Why::Unknown)),
@@ -349,12 +345,18 @@ pub struct Declared {
     pub is_function: bool,
 }
 
-/// Whether `names`, which may hold those of types, are a declaration of the
-/// function `name` and of nothing else.
-fn declares(name: &str, names: &BTreeSet<String>, types: &BTreeSet<&str>) -> bool {
+/// The functions of which `names`, which may hold those of types, can be a
+/// declaration and one of nothing else.
+fn declares<'a>(names: &'a BTreeSet<String>, types: &BTreeSet<&str>) -> Vec<&'a str> {
     const TYPES: &[&str] =
         &["_Bool", "__builtin_va_list", "__const", "__extension__", "__inline", "__inline__", "__int128", "__signed__"];
-    names.contains(name) && names.iter().all(|n| n == name || types.contains(n.as_str()) || TYPES.contains(&n.as_str()))
+    let all = names.iter().map(String::as_str);
+    let others: Vec<&str> = all.clone().filter(|n| !types.contains(n) && !TYPES.contains(n)).collect();
+    match others.len() {
+        0 => all.collect(),
+        1 => others,
+        _ => Vec::new(),
+    }
 }
 
 /// The functions the unit defines for itself alone while other files have
@@ -375,23 +377,27 @@ pub fn inline_definitions(unit: &ParsedUnit) -> BTreeSet<String> {
     let functions = unit.unit.defined_functions();
     found.retain(|name| functions.contains(name));
     let types = type_names(unit);
-    found.retain(|name| {
-        let defines = |d: &Declared| {
-            let kept = if unit.gnu89_inline { d.is_inline && !d.is_extern } else { !d.is_inline || d.is_extern };
-            d.is_function && (kept || d.is_static) && declares(name, &d.names, &types)
-        };
-        !all.iter().any(defines) && !(unit.gnu89_inline && only_inlined(unit, name))
-    });
+    let defines = |d: &&Declared| {
+        let kept = if unit.gnu89_inline { d.is_inline && !d.is_extern } else { !d.is_inline || d.is_extern };
+        d.is_function && (kept || d.is_static)
+    };
+    let defined: HashSet<&str> = all.iter().filter(defines).flat_map(|d| declares(&d.names, &types)).collect();
+    let inlined = if unit.gnu89_inline { only_inlined(unit) } else { HashSet::new() };
+    found.retain(|name| !defined.contains(name.as_str()) && !inlined.contains(name.as_str()));
     found
 }
 
-/// Whether a definition of `name` has the attributes of [`Rule::InlineHere`].
-fn only_inlined(unit: &ParsedUnit, name: &str) -> bool {
-    let definitions = unit.definitions.iter().flatten().filter(|d| d.name == name);
-    let marked = |d: &Definition| {
-        unit.source.attributes().iter().any(|p| p.rule == Rule::InlineHere && d.span.contains(p.span.start()))
+/// The functions with a definition that has the attributes of
+/// [`Rule::InlineHere`].
+fn only_inlined(unit: &ParsedUnit) -> HashSet<&str> {
+    let marks = unit.source.attributes().iter().filter(|p| p.rule == Rule::InlineHere);
+    let mut marks: Vec<usize> = marks.map(|p| *p.span.start()).collect();
+    marks.sort_unstable();
+    let is_marked = |d: &&Definition| {
+        let next = marks.partition_point(|at| *at < d.span.start);
+        marks.get(next).is_some_and(|at| *at < d.span.end)
     };
-    definitions.into_iter().any(marked)
+    unit.definitions.iter().flatten().filter(is_marked).map(|d| d.name.as_str()).collect()
 }
 
 /// Why `target` cannot be compared, or `None`: an attribute on it, or on
@@ -406,8 +412,9 @@ pub fn attribute_objection(target: &str, old: &ParsedUnit, new: &ParsedUnit) -> 
     }
     let [was, is] = &versions;
     let moved = was.used.intersection(&is.used).find_map(|name| {
-        let (old, new) = (was.promises(name), is.promises(name));
-        old.symmetric_difference(&new).next().map(|(attribute, _)| Why::Promise.sentence(name, attribute))
+        let none = BTreeSet::new();
+        let [old, new] = [was, is].map(|version| version.promises.get(name.as_str()).unwrap_or(&none));
+        old.symmetric_difference(new).next().map(|(attribute, _)| Why::Promise.sentence(name, attribute))
     });
     moved
 }
@@ -420,12 +427,44 @@ struct Version<'a> {
     /// types: a declaration that only returns a type says nothing about it.
     used: BTreeSet<String>,
     /// What the target is and uses, the types too.
-    parts: Vec<Part>,
+    parts: Parts,
     /// The same for the constructors of its file, which run before it and
     /// leave it the variables they set.
-    before: Vec<Part>,
+    before: Parts,
     /// The functions its file defines.
     functions: BTreeSet<String>,
+    /// The functions its file declares without a body.
+    prototypes: HashSet<&'a str>,
+    /// What the declarations of a name promise about null pointers.
+    promises: HashMap<&'a str, BTreeSet<(&'a str, &'a str)>>,
+    /// Every word in its parts that does not stand in front of a parenthesis.
+    values: OnceCell<HashSet<String>>,
+}
+
+/// Parts in the order of the text, to find the ones at a place.
+struct Parts {
+    parts: Vec<Part>,
+    /// How far the text of each part and of those before it goes.
+    ends: Vec<usize>,
+}
+
+impl Parts {
+    fn of(unit: &ParsedUnit, names: &HashSet<&str>) -> Parts {
+        let parts = parts(unit, names);
+        let so_far = |end: &mut usize, part: &Part| {
+            *end = (*end).max(part.span.end);
+            Some(*end)
+        };
+        let ends = parts.iter().scan(0, so_far).collect();
+        Parts { parts, ends }
+    }
+
+    /// Those with a byte from `start` to `end`.
+    fn within(&self, start: usize, end: usize) -> impl Iterator<Item = &Part> {
+        let from = self.ends.partition_point(|e| *e <= start);
+        let to = self.parts.partition_point(|part| part.span.start <= end).max(from);
+        self.parts[from..to].iter().filter(move |part| start < part.span.end)
+    }
 }
 
 impl<'a> Version<'a> {
@@ -435,10 +474,25 @@ impl<'a> Version<'a> {
         used.retain(|name| !types.contains(name.as_str()));
         let functions = unit.unit.defined_functions();
         let constructors = unit.source.attributes().iter().filter(|p| p.name == CONSTRUCTOR);
-        let constructors: BTreeSet<&String> =
-            constructors.flat_map(|p| &p.names).filter(|n| functions.contains(*n)).collect();
-        let before = constructors.into_iter().flat_map(|name| parts(unit, name)).collect();
-        Version { target, unit, used, parts: parts(unit, target), before, functions }
+        let constructors: HashSet<&str> =
+            constructors.flat_map(|p| p.names.iter()).filter(|n| functions.contains(*n)).map(String::as_str).collect();
+        let mut promises: HashMap<&str, BTreeSet<(&str, &str)>> = HashMap::new();
+        for placed in unit.source.attributes().iter().filter(|p| p.rule == Rule::NonNull) {
+            for name in placed.names.iter() {
+                promises.entry(name).or_default().insert(placed.written());
+            }
+        }
+        Version {
+            target,
+            unit,
+            used,
+            parts: Parts::of(unit, &HashSet::from([target])),
+            before: Parts::of(unit, &constructors),
+            functions,
+            prototypes: unit.prototypes.iter().map(|p| p.name.as_str()).collect(),
+            promises,
+            values: OnceCell::new(),
+        }
     }
 
     fn objection(&self) -> Option<String> {
@@ -457,7 +511,7 @@ impl<'a> Version<'a> {
     /// A function that leaves no definition in the object file, when the
     /// target is one or reaches one.
     fn inline_objection(&self) -> Option<String> {
-        let parts = self.parts.iter().chain(&self.before).flat_map(|part| &part.names);
+        let parts = self.parts.parts.iter().chain(&self.before.parts).flat_map(|part| &part.names);
         let reached: BTreeSet<&String> = self.used.iter().chain(parts).collect();
         let found = inline_definitions(self.unit);
         let name = found.get(self.target).or_else(|| found.iter().find(|name| reached.contains(name)))?;
@@ -471,17 +525,24 @@ impl<'a> Version<'a> {
     /// Whether something the target reaches names a function other than to
     /// call it: a pointer to it leads to the definition other files see.
     fn is_a_value(&self, name: &str) -> bool {
-        self.parts.iter().chain(&self.before).any(|part| {
-            let mut tokens = Tokens::of(&self.unit.unit.text()[part.span.clone()]).peekable();
-            while let Some(token) = tokens.next() {
-                if matches!(token, Token::Word(word) if word == name)
-                    && !matches!(tokens.peek(), Some(Token::Mark(b'(')))
-                {
-                    return true;
+        // Read once and not for each name.
+        let values = self.values.get_or_init(|| {
+            let mut values = HashSet::new();
+            for part in self.parts.parts.iter().chain(&self.before.parts) {
+                let mut tokens = Tokens::of(&self.unit.unit.text()[part.span.clone()]).peekable();
+                while let Some(token) = tokens.next() {
+                    match (token, tokens.peek()) {
+                        (_, Some(Token::Mark(b'('))) => {}
+                        (Token::Word(word), _) => {
+                            values.insert(word);
+                        }
+                        _ => {}
+                    }
                 }
             }
-            false
-        })
+            values
+        });
+        values.contains(name)
     }
 
     /// The name an attribute that keeps the target from being compared
@@ -506,7 +567,7 @@ impl<'a> Version<'a> {
             .map(promise),
             Rule::Fresh => first(&|n| self.functions.contains(n) || !FRESH.contains(&n)).map(promise),
             Rule::NoReturn => first(&|n| match self.functions.contains(n) {
-                true => self.may_return(n, &mut BTreeSet::new()),
+                true => self.may_return(n),
                 false => !(self.unit.no_return.contains(n) && self.is_prototype(n)),
             })
             .map(promise),
@@ -516,34 +577,37 @@ impl<'a> Version<'a> {
     }
 
     fn is_prototype(&self, name: &str) -> bool {
-        self.unit.prototypes.iter().any(|p| p.name == name)
-    }
-
-    /// What the declarations of `name` promise about null pointers.
-    fn promises(&self, name: &str) -> BTreeSet<(&str, &str)> {
-        let all = self.unit.source.attributes().iter();
-        all.filter(|p| p.rule == Rule::NonNull && p.names.contains(name))
-            .map(|p| (p.name.as_str(), p.arguments.as_str()))
-            .collect()
+        self.prototypes.contains(name)
     }
 
     /// Whether a function of this file may come back to its caller, as far as
     /// its text shows. It cannot when its last statement calls one that does
-    /// not come back, and nothing jumps past that call.
-    fn may_return(&self, name: &str, seen: &mut BTreeSet<String>) -> bool {
-        if !seen.insert(name.to_string()) {
-            return true;
-        }
-        let mut definitions = self.unit.unit.definitions(name).peekable();
-        definitions.peek().is_none()
-            || definitions.any(|text| match last_call(text) {
-                None => true,
-                Some(callee) if self.functions.contains(&callee) => self.may_return(&callee, seen),
-                Some(callee) => {
-                    !(ENDINGS.iter().any(|e| e.name == callee)
-                        || self.unit.no_return.contains(&callee) && self.is_prototype(&callee))
+    /// not come back, and nothing jumps past that call. A loop, because the
+    /// chain of such calls can be as long as the file.
+    fn may_return(&self, name: &str) -> bool {
+        let mut seen = HashSet::new();
+        let mut open = vec![name.to_string()];
+        while let Some(name) = open.pop() {
+            // One that is met twice may go round for ever, or come back.
+            if !seen.insert(name.clone()) {
+                return true;
+            }
+            let mut definitions = self.unit.unit.definitions(&name).peekable();
+            if definitions.peek().is_none() {
+                return true;
+            }
+            for text in definitions {
+                let Some(callee) = last_call(text) else { return true };
+                if self.functions.contains(&callee) {
+                    open.push(callee);
+                } else if !(ENDINGS.iter().any(|e| e.name == callee)
+                    || self.unit.no_return.contains(&callee) && self.is_prototype(&callee))
+                {
+                    return true;
                 }
-            })
+            }
+        }
+        false
     }
 }
 

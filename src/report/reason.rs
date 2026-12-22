@@ -194,6 +194,8 @@ pub const SENTENCES: &[&str] = &[
     "the code sets the machine option {}, which stands for the machine the build runs on, so what it compiles is not \
      fixed",
     "the code sets the machine option {}, which shipm does not know, so what is compiled may not be what a check sees",
+    "the code puts so many attributes, labels or pragmas on so many names that shipm does not read them all",
+    "a declaration in it gives so many names one long type that shipm does not read it",
     "a #pragma GCC target or optimize changes macros in a real build only, and the code comes out different with them",
     // The build's flags and its compiler.
     "no difference found, but {reason}",

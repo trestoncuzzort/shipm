@@ -207,6 +207,21 @@ fn a_declaration_the_parser_cannot_read_counts_by_its_own_name() {
     passes(unit);
 }
 
+/// Each function of the chain ends by calling the one before it. To follow
+/// them by one call each would need a stack as deep as the chain is long.
+#[test]
+fn a_long_chain_of_functions_that_never_return() {
+    let n = 8_000;
+    let chain: String = (1..=n).map(|i| format!("void g{i}(void) {{ g{}(); }}\n", i - 1)).collect();
+    let unit = format!(
+        "_Noreturn void exit(int);\nvoid g0(void) {{ exit(1); }}\n{chain}\
+         void g{n}(void) __attribute__((noreturn));\nint f(int x) {{ if (x) g{n}(); return x; }}\n"
+    );
+    passes(&unit);
+    // Now the first one comes back.
+    refused(&unit.replacen("{ exit(1); }", "{ }", 1), "noreturn");
+}
+
 /// The functions of `text` that leave no definition in the object file, in
 /// C and in what gcc had before C99.
 fn inline_in(text: &str) -> [Vec<String>; 2] {

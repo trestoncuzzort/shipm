@@ -80,8 +80,20 @@ impl Readings {
         if self.refused.is_some() || self.places.is_empty() {
             return self.refused.clone();
         }
-        let spans = reached();
-        let found = self.places.iter().find(|(at, _)| spans.iter().any(|span| span.contains(at)));
+        let mut spans = reached();
+        spans.sort_unstable_by_key(|span| span.start);
+        // How far the text of each and of those before it goes: a place is in
+        // one of them when the ones that start in front of it go past it.
+        let so_far = |end: &mut usize, span: &Range<usize>| {
+            *end = (*end).max(span.end);
+            Some(*end)
+        };
+        let ends: Vec<usize> = spans.iter().scan(0, so_far).collect();
+        let is_reached = |at: usize| match spans.partition_point(|span| span.start <= at) {
+            0 => false,
+            before => at < ends[before - 1],
+        };
+        let found = self.places.iter().find(|(at, _)| is_reached(*at));
         found.map(|(_, why)| why.to_string())
     }
 

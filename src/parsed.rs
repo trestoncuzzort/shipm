@@ -10,11 +10,11 @@
 use std::collections::BTreeSet;
 use std::sync::OnceLock;
 
-use anyhow::Result;
+use anyhow::{ensure, Result};
 use tree_sitter::Tree;
 
 use crate::audit::{Order, Readings, Source};
-use crate::cfuncs::{functions_in, no_return_names_in, parse, prototypes_in};
+use crate::cfuncs::{copied_types, functions_in, no_return_names_in, parse, prototypes_in};
 use crate::ctypes::Typedefs;
 use crate::definitions::{definitions, Definition};
 use crate::facts::Index;
@@ -23,6 +23,9 @@ use crate::origin::Origins;
 use crate::probe::Probe;
 use crate::rename::Unit;
 use crate::uses::{items, reached_by, Item};
+
+/// The most bytes [`copied_types`] may count in a unit.
+const COPIED_TYPES_CAP: usize = 16 << 20;
 
 #[derive(Debug)]
 pub struct ParsedUnit {
@@ -66,6 +69,10 @@ impl ParsedUnit {
     /// a reader that needs it once, and not to be kept.
     pub fn with_tree(text: String, origins: Origins) -> Result<(ParsedUnit, Tree)> {
         let tree = parse(&text)?;
+        ensure!(
+            copied_types(&tree) <= COPIED_TYPES_CAP,
+            "a declaration in it gives so many names one long type that shipm does not read it"
+        );
         let definitions = definitions(&text);
         let unit = ParsedUnit {
             functions: functions_in(&tree, &text),

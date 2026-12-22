@@ -57,6 +57,8 @@ pub struct Unit {
     idents: Vec<Span>,
     /// File-scope function definitions, in source order.
     functions: Vec<FnDef>,
+    /// Where in `functions` each name stands.
+    by_name: HashMap<String, Vec<usize>>,
     variables: BTreeMap<String, String>,
     /// Variables this unit defines (not only declares `extern`).
     defined: BTreeSet<String>,
@@ -96,10 +98,16 @@ impl Unit {
         let mut variables = index.externs;
         variables.extend(index.definitions);
 
+        let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
+        for (i, f) in index.functions.iter().enumerate() {
+            by_name.entry(f.name.clone()).or_default().push(i);
+        }
+
         Unit {
             text,
             idents,
             functions: index.functions,
+            by_name,
             variables,
             defined,
             aliased,
@@ -191,8 +199,8 @@ impl Unit {
     }
 
     /// The text of each definition of `name`.
-    pub fn definitions<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a str> {
-        let named = self.functions.iter().filter(move |f| f.name == name);
+    pub fn definitions<'a>(&'a self, name: &str) -> impl Iterator<Item = &'a str> {
+        let named = self.by_name.get(name).into_iter().flatten().map(|i| &self.functions[*i]);
         named.map(|f| &self.text[f.span.start..f.span.end])
     }
 
@@ -269,11 +277,14 @@ impl Unit {
 
     /// [`Unit::rename`] for each pair in `names`, in one pass.
     pub fn rename_all(&self, names: &[(&str, &str)]) -> String {
+        let mut to: HashMap<&str, &str> = HashMap::new();
+        for (from, name) in names {
+            to.entry(from).or_insert(name);
+        }
         let mut out = String::with_capacity(self.text.len());
         let mut last = 0;
         for ident in &self.idents {
-            let name = &self.text[ident.start..ident.end];
-            let Some((_, to)) = names.iter().find(|(from, _)| *from == name) else { continue };
+            let Some(to) = to.get(&self.text[ident.start..ident.end]) else { continue };
             out.push_str(&self.text[last..ident.start]);
             out.push_str(to);
             last = ident.end;
@@ -337,7 +348,7 @@ impl Index {
             match item.kind() {
                 "function_definition" => {
                     if let Some(name) = function_name(item, src) {
-                        self.add_linkage(&name, item, src);
+                        self.linkage.entry(name.clone()).or_default().extend(linkage(item, src));
                         let span = Span { start: item.start_byte(), end: item.end_byte() };
                         self.functions.push(FnDef { name, span, ends_open: ends_open(item, src) });
                     }
@@ -354,6 +365,8 @@ impl Index {
         let Some(first) = declarators.first() else { return };
         let prefix = text(src, decl.start_byte(), first.start_byte());
         let is_extern = prefix.split_whitespace().any(|w| w == "extern");
+        // Read once and not for each name: one line can declare thousands.
+        let linkage = linkage(decl, src);
 
         for d in &declarators {
             let (inner, has_init) = match d.kind() {
@@ -364,7 +377,9 @@ impl Index {
                 _ => (*d, false),
             };
             let Some((name, is_function)) = declared_name(inner, src) else { continue };
-            self.add_linkage(&name, decl, src);
+            if !linkage.is_empty() {
+                self.linkage.entry(name.clone()).or_default().extend(&linkage);
+            }
             if is_function {
                 continue;
             }
@@ -381,25 +396,24 @@ impl Index {
             }
         }
     }
+}
 
-    /// Records the `static`/`inline` specifiers of `item` under `name`.
-    fn add_linkage(&mut self, name: &str, item: Node, src: &[u8]) {
-        let mut cursor = item.walk();
-        for child in item.children(&mut cursor) {
-            if child.kind() != "storage_class_specifier" {
-                continue;
-            }
-            let word = text(src, child.start_byte(), child.end_byte());
-            if !LINKAGE_SPECIFIERS.contains(&word) {
-                continue;
-            }
-            let mut end = child.end_byte();
-            while matches!(src.get(end), Some(b' ' | b'\t')) {
-                end += 1;
-            }
-            self.linkage.entry(name.to_string()).or_default().push(Span { start: child.start_byte(), end });
+/// The `static`/`inline` specifiers of a file-scope item, each with the
+/// blanks after it.
+fn linkage(item: Node, src: &[u8]) -> Vec<Span> {
+    let mut found = Vec::new();
+    let mut cursor = item.walk();
+    for child in item.children(&mut cursor).filter(|c| c.kind() == "storage_class_specifier") {
+        if !LINKAGE_SPECIFIERS.contains(&text(src, child.start_byte(), child.end_byte())) {
+            continue;
         }
+        let mut end = child.end_byte();
+        while matches!(src.get(end), Some(b' ' | b'\t')) {
+            end += 1;
+        }
+        found.push(Span { start: child.start_byte(), end });
     }
+    found
 }
 
 /// Where the target stands in `alias("target")`, when `word` is the `alias`
