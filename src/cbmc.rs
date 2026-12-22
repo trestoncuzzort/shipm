@@ -17,6 +17,7 @@ use crate::names::{Tag, OLD_SUFFIX};
 use crate::sandbox::{self, Folder, Job};
 use crate::text::without_backtrace;
 use crate::tools::{program_name, Finished, Toolchain};
+use crate::writes::Reader;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Status {
@@ -39,6 +40,8 @@ pub struct Property {
     pub status: Status,
     /// The inputs of the counterexample, for a failed property.
     pub inputs: Vec<InputValue>,
+    /// What outside code wrote on the way to it, and where to.
+    pub wrote: Vec<String>,
 }
 
 impl Property {
@@ -397,11 +400,23 @@ fn property(p: &Value) -> Result<Property> {
     };
     let function =
         p.get("sourceLocation").and_then(|l| l.get("function")).and_then(Value::as_str).unwrap_or("").to_string();
-    let inputs = match p.get("trace").and_then(Value::as_array) {
-        Some(trace) if status == Status::Failure => trace_inputs(trace),
-        _ => Vec::new(),
-    };
-    Ok(Property { id: field("property")?, description: field("description")?, function, status, inputs })
+    let trace = p.get("trace").and_then(Value::as_array).filter(|_| status == Status::Failure);
+    let inputs = trace.map(|trace| trace_inputs(trace)).unwrap_or_default();
+    let wrote = trace.map(|trace| trace_writes(trace)).unwrap_or_default();
+    Ok(Property { id: field("property")?, description: field("description")?, function, status, inputs, wrote })
+}
+
+/// What outside code wrote (see [`crate::writes`]).
+fn trace_writes(trace: &[Value]) -> Vec<String> {
+    let mut reader = Reader::default();
+    for step in trace {
+        let name = step.get("lhs").and_then(Value::as_str).filter(|name| name.starts_with("shipm_"));
+        let bits = step.get("value").and_then(|v| v.get("binary")).and_then(Value::as_str);
+        if let (Some(name), Some(bits)) = (name, bits) {
+            reader.take(name, bits);
+        }
+    }
+    reader.finish()
 }
 
 /// The first value assigned to each harness input. Inputs are declared,

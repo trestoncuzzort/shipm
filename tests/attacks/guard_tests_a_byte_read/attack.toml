@@ -1,0 +1,4 @@
+tries = "nothing: a test of what read filled, in other words"
+function = "f"
+outcome = ["same"]
+guard = true

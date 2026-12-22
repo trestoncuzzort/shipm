@@ -16,9 +16,11 @@
 mod attributes;
 mod expressions;
 mod order;
+mod passed;
 mod readings;
 mod source;
 mod unseen;
+mod written;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -30,9 +32,11 @@ use crate::names::{Tag, NEW_SUFFIX, OLD_SUFFIX};
 pub use attributes::{attribute_objection, inline_definitions};
 pub use expressions::{Half, Held, Misread};
 pub use order::Order;
+pub use passed::{Cast, Leads, Passed};
 pub use readings::Readings;
 pub use source::{link_objection, Names, Source};
 pub use unseen::{undeclared_arguments, unseen, written, Variables};
+pub use written::{unmodelled_writes, Written};
 
 /// One function of the linked program.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,6 +70,12 @@ pub struct Function {
     /// those after `...`, and all of them where the declaration is `f()`.
     /// `None` is a call through a pointer. Each with these arguments alone.
     pub hands_more_to: BTreeSet<(Option<String>, Vec<Handed>)>,
+    /// What it hands to any function that can lead to memory.
+    pub passes: BTreeSet<Passed>,
+    /// Pointers it makes something else of.
+    pub casts: BTreeSet<Cast>,
+    /// The structures and unions in it, by CBMC's names for their types.
+    pub records: BTreeSet<String>,
 }
 
 impl Function {
@@ -589,6 +599,7 @@ pub fn read(json: &str) -> Result<Vec<Function>> {
         f.takes = takes;
         // `f::1::x` is a variable of a function, and `tag-s` a structure.
         f.mentions = others;
+        f.records = f.mentions.iter().filter(|name| name.contains("tag-")).cloned().collect();
         f.mentions.retain(|name| !name.contains("::") && !name.starts_with("tag-"));
     }
     Ok(functions)
@@ -636,6 +647,8 @@ struct Instruction {
     /// what it is given.
     named: usize,
     given: Vec<Argument>,
+    passes: Vec<passed::Expression>,
+    casts: passed::Casts,
 }
 
 /// An argument of a call while its JSON is read: the kinds of its type and of
@@ -723,6 +736,7 @@ impl Draft {
                 if matches!(rest, [Key("code"), Key("sub"), Index(2), Key("sub"), Index(_), ..]) {
                     instruction.has_arguments = true;
                 }
+                instruction.casts.take(rest, &event);
                 match rest {
                     [Key("code"), Key("sub"), Index(1), Key("namedSub"), Key("type"), Key("namedSub"), Key("parameters"), Key("sub"), Index(k), ..] =>
                     {
@@ -733,6 +747,10 @@ impl Draft {
                             instruction.given.resize_with(k + 1, Argument::default);
                         }
                         instruction.given[*k].take(argument, &event);
+                        if instruction.passes.len() <= *k {
+                            instruction.passes.resize_with(k + 1, Default::default);
+                        }
+                        instruction.passes[*k].take(argument, &event);
                     }
                     _ => {}
                 }
@@ -818,8 +836,17 @@ impl Draft {
             misreads,
             halves,
             hands_more_to: BTreeSet::new(),
+            passes: BTreeSet::new(),
+            casts: BTreeSet::new(),
+            records: BTreeSet::new(),
         };
         for i in self.instructions {
+            let callee = i.second.as_deref().filter(|_| i.id.as_deref() == Some("FUNCTION_CALL"));
+            f.casts.extend(i.casts.finish(callee.is_some_and(passed::keeps_nothing)));
+            if i.id.as_deref() == Some("FUNCTION_CALL") {
+                let all = i.passes.into_iter().enumerate();
+                f.passes.extend(all.filter_map(|(position, e)| e.finish(callee, position)));
+            }
             if i.id.as_deref() == Some("FUNCTION_CALL") && i.given.len() > i.named {
                 let more = i.given.into_iter().skip(i.named).map(Argument::finish).collect();
                 f.hands_more_to.insert((i.second.clone(), more));

@@ -27,7 +27,7 @@ use std::ops::Range;
 use anyhow::Result;
 use tree_sitter::Node;
 
-use crate::audit::{self, Function, Handed, Known};
+use crate::audit::{self, Function, Handed, Known, Passed};
 use crate::behind::{NOTHING_ELSE, UNSETTLED};
 use crate::cfuncs::{next_node, parse};
 use crate::ctypes::Typedefs;
@@ -198,6 +198,9 @@ impl Calls {
             f.name = function(&f.name);
             f.calls = f.calls.iter().map(function).collect();
             f.takes = f.takes.iter().map(function).collect();
+            let own = |p: Passed| Passed { callee: p.callee.as_ref().map(function), ..p };
+            f.gives = f.gives.iter().map(function).collect();
+            f.passes = std::mem::take(&mut f.passes).into_iter().map(own).collect();
             let more = std::mem::take(&mut f.hands_more_to).into_iter();
             let more = more.filter(|(callee, _)| callee.as_ref().is_none_or(|c| !compared.contains(c)));
             f.hands_more_to = more.map(|(callee, arguments)| (callee.as_ref().map(function), arguments)).collect();

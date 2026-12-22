@@ -475,3 +475,25 @@ fn calls_with_more_arguments_share_the_answers_of_their_function() {
     // Where two calls hand over something else, no type is right for both.
     assert_eq!(all.number_types(&types)["print"].arguments, [TEXT, "", TEXT, "double"]);
 }
+
+/// The first tries leave out what stands after `...`, whatever its type; the
+/// call itself is still compared and answered as any other.
+#[test]
+fn what_follows_the_named_arguments_can_be_left_out() {
+    let unit = "int printf(const char *format, ...);\n";
+    let with = With {
+        function: "printf".into(),
+        name: "shipm_with_0_printf".into(),
+        types: vec!["int", "const char *", "double"],
+    };
+    let declared = prototypes(unit).unwrap();
+    let all = stand_ins(&["printf"], unit).unwrap().with_more(&[with], &declared, &Typedefs::default()).unwrap();
+    let arguments = |s: &StandIns| {
+        let model = s.model();
+        [0, 1, 2, 3].map(|j| model.contains(&format!("shipm_args_shipm_with_0_printf_{j}[")))
+    };
+    assert_eq!(arguments(&all), [true; 4]);
+    assert_eq!(arguments(&all.without_more()), [true, false, false, false]);
+    assert_eq!(arguments(&all.without_more().without_text()), [false; 4]);
+    assert!(all.without_more().model().contains("return shipm_ret_printf[shipm_calls_printf[shipm_side]++];"));
+}

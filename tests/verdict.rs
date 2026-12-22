@@ -14,7 +14,14 @@ fn prop(id: &str, description: &str, function: &str, status: Status) -> Property
     } else {
         Vec::new()
     };
-    Property { id: id.into(), description: description.into(), function: function.into(), status, inputs }
+    Property {
+        id: id.into(),
+        description: description.into(),
+        function: function.into(),
+        status,
+        inputs,
+        wrote: Vec::new(),
+    }
 }
 
 fn check(n: u32, description: &str, status: Status) -> Property {

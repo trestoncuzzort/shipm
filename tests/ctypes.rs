@@ -86,3 +86,28 @@ fn an_argument_list_is_one_by_any_name() {
         assert!(!types.is_argument_list(c_type), "{c_type}");
     }
 }
+
+/// What outside code may write is decided by these. A `const` that only a
+/// typedef says is not seen, which leaves the parameter one that is written.
+#[test]
+fn what_a_pointer_leads_to_is_told_by_its_type() {
+    let unit = "typedef struct { int a; } plain_t;\nstruct deep { struct inner { char *p; } in; };\n\
+                typedef struct deep *deep_p;\ntypedef const int cint;\ntypedef _Bool flag;\ntypedef int *ints;\n";
+    let types = Typedefs::from_unit(unit).unwrap();
+    let to = |text: &str| types.pointed(text).map(|p| (p.constant, p.holds_pointer, p.is_bool));
+    for number in ["int", "struct deep", "plain_t", "void (*)(int)", "double"] {
+        assert_eq!(to(number), None, "{number}");
+    }
+    for written in
+        ["int *", "void *", "plain_t *", "ints", "cint *", "long double *", "int *const", "unsigned char *restrict"]
+    {
+        assert_eq!(to(written), Some((false, false, false)), "{written}");
+    }
+    for constant in ["const int *", "int const *", "const void *restrict", "const plain_t *"] {
+        assert_eq!(to(constant), Some((true, false, false)), "{constant}");
+    }
+    for deep in ["char **", "struct deep *", "deep_p", "struct unknown *", "ints *"] {
+        assert_eq!(to(deep).map(|p| p.1), Some(true), "{deep}");
+    }
+    assert_eq!(to("flag *"), Some((false, false, true)));
+}

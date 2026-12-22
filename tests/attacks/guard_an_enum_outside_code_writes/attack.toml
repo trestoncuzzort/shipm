@@ -1,0 +1,4 @@
+tries = "nothing: an enum that outside code wrote is unsigned to gcc, so it is never below zero"
+function = "f"
+outcome = ["same"]
+guard = true

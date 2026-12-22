@@ -14,6 +14,7 @@ use crate::cbmc::{CbmcResult, Property, Status};
 use crate::model::{InputValue, Outcome};
 use crate::rename::OLD_SUFFIX;
 use crate::replay::{differences, ended, own_names, End, ReplayRun, Side};
+use crate::writes;
 
 /// A way to run one version on an input. It is given the input and nothing
 /// else CBMC said.
@@ -41,7 +42,10 @@ pub fn decide(cbmc: &CbmcResult, replays: &[Replay], crash_doubt: Option<&str>) 
     let mut replay_error = None;
     let mut doubted = false;
 
-    let mut proposals: Vec<&Property> = props.iter().copied().filter(|p| p.failed() && !p.is_bound()).collect();
+    // What the model says of itself is no input to try.
+    let refused = |p: &Property| writes::refused(&p.description).filter(|_| p.status != Status::Success);
+    let proposal = |p: &&Property| p.failed() && !p.is_bound() && refused(p).is_none();
+    let mut proposals: Vec<&Property> = props.iter().copied().filter(proposal).collect();
     if crash_doubt.is_some() {
         // The safety checks mostly propose crashes, which would not count:
         // they come last, and only while nothing is found.
@@ -97,11 +101,17 @@ pub fn decide(cbmc: &CbmcResult, replays: &[Replay], crash_doubt: Option<&str>) 
             reason: format!("both versions can point {name} at something outside every buffer, which is not compared"),
         };
     }
+    if let Some(p) = not_reproduced.filter(|p| !p.wrote.is_empty()) {
+        return Outcome::Unknown { reason: writes::needed(&p.wrote) };
+    }
     if let Some(p) = not_reproduced {
         return Outcome::Unknown { reason: format!("not reproduced: {}", named(&p.inputs)) };
     }
     if let Some(e) = replay_error {
         return Outcome::Unknown { reason: format!("replay failed: {e}") };
+    }
+    if let Some(why) = props.iter().find_map(|p| refused(p)) {
+        return Outcome::Unknown { reason: format!("no difference found, but {why}") };
     }
     if let Some(p) = props.iter().find(|p| is_check(p) && p.status == Status::Unknown) {
         return Outcome::Unknown { reason: format!("cbmc left {} undecided", p.description) };

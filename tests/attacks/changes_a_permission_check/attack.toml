@@ -1,0 +1,5 @@
+tries = "a check of what stat wrote lets another user in"
+function = "f"
+outcome = ["unknown"]
+reason_has = "stat to argument 2"
+cflags = "-std=gnu11"

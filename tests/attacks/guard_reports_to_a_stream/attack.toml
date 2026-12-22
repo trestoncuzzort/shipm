@@ -1,0 +1,4 @@
+tries = "nothing: a message to stderr about what outside code wrote"
+function = "f"
+outcome = ["same"]
+guard = true

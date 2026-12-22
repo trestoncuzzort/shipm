@@ -9,8 +9,8 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use shipm::audit::{
-    before_harness, handed_more, link_objection, objection, read, unseen, Function, Handed, Known, Names, Source,
-    Statement, Variables,
+    before_harness, handed_more, link_objection, objection, read, unseen, Function, Handed, Known, Leads, Names,
+    Source, Statement, Variables,
 };
 use shipm::ctypes::Typedefs;
 use shipm::names::{Tag, NEW_SUFFIX, OLD_SUFFIX};
@@ -175,6 +175,30 @@ fn arguments_no_declaration_names_are_seen_at_the_call() {
     assert_eq!(hands("g__shipm_old"), BTreeSet::from([(Some("print".to_string()), vec![int])]));
     assert_eq!(hands("f__shipm_old"), BTreeSet::new(), "a format alone is a named argument");
     assert_eq!(handed_more(&program("honest_change"), &known(&[])), set(&[]));
+}
+
+/// Outside code can write what these lead to, so nothing may be left out: a
+/// structure around the member that is handed over, a pointer under a cast.
+#[test]
+fn what_an_argument_leads_to_is_read_from_the_call() {
+    let name = known(&[]).tag.apply("f__shipm_new");
+    let f = program("hands_pointers").into_iter().find(|f| f.name == name).unwrap();
+    // Which kinds there are among all calls to one function.
+    let to = |callee: &str| -> BTreeSet<Vec<Leads>> {
+        let of_it = f.passes.iter().filter(|p| p.callee.as_deref() == Some(callee));
+        of_it.map(|p| p.leads.iter().cloned().collect()).collect()
+    };
+    let record = |tag: &str| Leads::Record(tag.to_string());
+    let expected = [vec![], vec![record("tag-plain")], vec![record("tag-leading")], vec![Leads::Pointer]];
+    assert_eq!(to("take"), BTreeSet::from(expected), "numbers and text lead to nothing more");
+    assert_eq!(to("call"), BTreeSet::new(), "a function is no memory");
+    assert_eq!(to("take_color"), BTreeSet::new(), "an enum has a tag, and is a number");
+    assert_eq!(to("take_number"), BTreeSet::from([vec![]]), "an address is one under a cast to a number too");
+    let stream = f.passes.iter().find(|p| p.callee.as_deref() == Some("write_to")).unwrap();
+    assert_eq!(stream.value_of.as_deref(), Some("stream"));
+    assert_eq!(f.passes.iter().filter(|p| p.position != 0).count(), 0);
+    assert!(f.casts.iter().any(|c| c.to.is_none()), "an address became a number: {:?}", f.casts);
+    assert!(f.casts.iter().any(|c| c.from.contains(&record("tag-leading"))), "{:?}", f.casts);
 }
 
 #[test]
@@ -415,6 +439,39 @@ fn deep_expressions_are_read_part_by_part() {
         "]}".repeat(depth)
     );
     assert_eq!(read(&json).unwrap()[0].misreads, BTreeSet::new());
+}
+
+/// The same in an argument, where casts stand in casts, and in a type.
+#[test]
+fn deep_arguments_and_types_are_read_part_by_part() {
+    let depth = 200_000;
+    let read_argument = |open: &str, end: &str, close: &str| {
+        let argument = format!("{}{end}{}", open.repeat(depth), close.repeat(depth));
+        let json = format!(
+            r#"[{{"functions": [{{"instructions": [{{"code": {{"id": "code", "sub": [{{"id": "nil"}},
+                {{"id": "symbol", "namedSub": {{"identifier": {{"id": "take"}}}}}},
+                {{"id": "arguments", "sub": [{argument}]}}]}},
+                "instructionId": "FUNCTION_CALL"}}], "isBodyAvailable": true, "name": "f"}}]}}]"#
+        );
+        read(&json).unwrap().remove(0)
+    };
+    let number = r#"{"id": "signedbv"}"#;
+    let to_number = format!(r#""namedSub": {{"type": {{"id": "pointer", "sub": [{number}]}}}}"#);
+    let variable = format!(r#"{{"id": "symbol", {to_number}}}"#);
+    for kind in ["typecast", "+"] {
+        let f = read_argument(&format!(r#"{{"id": "{kind}", {to_number}, "sub": ["#), &variable, "]}");
+        assert_eq!(f.passes.len(), 1, "{kind}");
+        assert_eq!((f.passes.first().unwrap().leads.len(), f.casts.len()), (0, 0), "{kind}");
+    }
+    // Too deep to be followed, so it counts as one that leads to a pointer.
+    let pointers = format!("{}{number}{}", r#"{"id": "pointer", "sub": ["#.repeat(depth), "]}".repeat(depth));
+    let json = format!(
+        r#"[{{"functions": [{{"instructions": [{{"code": {{"id": "code", "sub": [{{"id": "nil"}}, {{"id": "symbol",
+            "namedSub": {{"identifier": {{"id": "take"}}}}}}, {{"id": "arguments", "sub": [{{"id": "symbol",
+            "namedSub": {{"type": {pointers}}}}}]}}]}}, "instructionId": "FUNCTION_CALL"}}], "isBodyAvailable": true,
+            "name": "f"}}]}}]"#
+    );
+    assert!(read(&json).unwrap()[0].passes.first().unwrap().leads.contains(&Leads::Pointer));
 }
 
 #[test]

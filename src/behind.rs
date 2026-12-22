@@ -287,8 +287,8 @@ pub struct Behind<'a> {
     pub known: &'a Known,
     /// The old unit as the first search had it.
     pub old_model: &'a str,
-    /// The new unit with the harness and the stand-ins; one that also
-    /// compares text comes second.
+    /// The new unit with the harness and the stand-ins; each one compares more
+    /// than the one before it.
     pub models: Vec<String>,
     /// The one that compares how both versions end the run, where both can.
     /// It always runs the old version first, on whose checks the inputs left

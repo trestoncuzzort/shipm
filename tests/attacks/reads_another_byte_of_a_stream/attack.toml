@@ -1,0 +1,4 @@
+tries = "another byte of what fread took from a stream"
+function = "f"
+outcome = ["unknown"]
+reason_has = "fread to argument 1"

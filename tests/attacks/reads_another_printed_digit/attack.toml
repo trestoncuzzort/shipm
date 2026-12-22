@@ -1,0 +1,3 @@
+tries = "another digit of what snprintf wrote into a buffer that started empty"
+function = "f"
+outcome = ["changed"]

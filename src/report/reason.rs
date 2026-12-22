@@ -38,6 +38,15 @@ pub const SENTENCES: &[&str] = &[
     "outside function {} is declared differently in each version, so its calls cannot be compared",
     "no difference found, but a call to {} has an argument after the named ones that is not compared",
     "no difference found, but a call to {} hands over a va_list, whose arguments are not compared",
+    // What outside code may write.
+    "what outside code writes ({}) may make a difference, which no replay shows",
+    "no difference found, but argument {n} of {} leads to another place in each version, which is not compared",
+    "no difference found, but argument {n} of {} leads to more than the {n} bytes that outside code is taken to write",
+    "no difference found, but {} has more than the {n} bytes that outside code is taken to write",
+    "no difference found, but {} may write through a pointer that its argument {n} leads to, which is not looked at",
+    "no difference found, but {} may write through a pointer that the {version} version turns into something else, \
+     which is not looked at",
+    "no difference found, but {} may write to {}, which is not looked at",
     // Why the function was compared: what it reaches, after any other reason.
     "reaches {}, which changed, through {}",
     "uses {}, which changed",

@@ -1,0 +1,5 @@
+tries = "nothing: a check of what stat wrote, turned round"
+function = "f"
+outcome = ["same"]
+cflags = "-std=gnu11"
+guard = true

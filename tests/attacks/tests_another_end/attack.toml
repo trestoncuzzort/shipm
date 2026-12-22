@@ -1,0 +1,4 @@
+tries = "a check of where strtol stopped always holds"
+function = "f"
+outcome = ["unknown"]
+reason_has = "strtol"

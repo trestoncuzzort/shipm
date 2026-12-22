@@ -1,0 +1,3 @@
+tries = "another first byte, seen only where one call writes and the next one does not"
+function = "f"
+outcome = ["unknown"]

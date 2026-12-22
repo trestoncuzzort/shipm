@@ -25,7 +25,9 @@ use crate::stubs::ERRNO;
 pub struct Variables {
     /// The constants the file defines, and the static local ones of the
     /// functions it reaches as `function::name`. Writing to one is a crash.
-    constant: BTreeSet<String>,
+    pub(super) constant: BTreeSet<String>,
+    /// Those it only declares, which another file defines.
+    pub(super) foreign_constant: BTreeSet<String>,
     /// The variables no other file can name.
     private: BTreeSet<String>,
     /// The file-scope variables the compared function reaches.
@@ -37,8 +39,9 @@ impl Variables {
         let defined = unit.defined_variables();
         let mut v = Variables { reached: unit.reachable(function).globals, ..Variables::default() };
         for (name, decl) in unit.file_scope_variables() {
-            if defined.contains(&name) && global_kind(&decl, types) == GlobalKind::Constant {
-                v.constant.insert(name.clone());
+            if global_kind(&decl, types) == GlobalKind::Constant {
+                let is_here = defined.contains(&name);
+                if is_here { &mut v.constant } else { &mut v.foreign_constant }.insert(name.clone());
             }
             // The word can also stand in an attribute's text.
             if !decl.contains('"') && decl.split_whitespace().any(|w| w == "static") {
@@ -161,8 +164,9 @@ fn may_store(f: &Function, by_name: &BTreeMap<&str, &Function>, known: &Known, n
 /// variable that is not among the `compared` ones may be changed, or may hold
 /// another value than the one it starts with.
 ///
-/// What outside code does to a variable it is handed is not looked at: the
-/// stand-ins write nothing.
+/// What outside code does to one is for [`unmodelled_writes`] to say.
+///
+/// [`unmodelled_writes`]: super::unmodelled_writes
 pub fn unseen(
     program: &[Function],
     known: &Known,
@@ -229,7 +233,7 @@ pub fn unseen(
 
 /// A variable of the linked program as [`Variables`] names it: `x`, or
 /// `f::x` for `f::1::2::x`.
-fn source_name(linked: &str, suffix: &str) -> String {
+pub(super) fn source_name(linked: &str, suffix: &str) -> String {
     match linked.split_once("::") {
         Some((function, _)) => {
             format!("{}::{}", function.strip_suffix(suffix).unwrap_or(function), last_name(linked, suffix))
@@ -239,7 +243,7 @@ fn source_name(linked: &str, suffix: &str) -> String {
 }
 
 /// The name alone.
-fn last_name(linked: &str, suffix: &str) -> String {
+pub(super) fn last_name(linked: &str, suffix: &str) -> String {
     let name = linked.rsplit("::").next().unwrap_or(linked);
     name.strip_suffix(suffix).unwrap_or(name).to_string()
 }

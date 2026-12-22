@@ -1,0 +1,4 @@
+tries = "a changed limit on what outside code wrote, behind an overflow both versions have"
+function = "f"
+outcome = ["both_misbehave"]
+reason_has = "no replay shows"

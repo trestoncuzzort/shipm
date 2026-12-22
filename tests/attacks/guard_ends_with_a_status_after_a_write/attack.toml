@@ -1,0 +1,4 @@
+tries = "nothing: the same exit status after a write, said the other way"
+function = "f"
+outcome = ["same"]
+guard = true

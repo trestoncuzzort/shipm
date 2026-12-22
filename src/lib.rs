@@ -50,3 +50,4 @@ pub mod tools;
 pub mod uses;
 pub mod variadic;
 pub mod verdict;
+pub mod writes;

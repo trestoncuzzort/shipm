@@ -1,0 +1,4 @@
+tries = "the declaration says from now on that outside code writes nothing there"
+function = "f"
+outcome = ["unknown"]
+reason_has = "get_len to argument 1"

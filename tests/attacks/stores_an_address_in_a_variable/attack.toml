@@ -1,0 +1,4 @@
+tries = "a variable whose address a global variable holds while outside code runs"
+function = "f"
+outcome = ["unknown"]
+reason_has = "watched"

@@ -1,0 +1,4 @@
+tries = "another limit for the time that time() wrote"
+function = "f"
+outcome = ["unknown"]
+reason_has = "time to argument 1"

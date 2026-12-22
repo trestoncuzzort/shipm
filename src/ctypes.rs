@@ -52,6 +52,16 @@ pub enum GlobalKind {
     Unsupported(String),
 }
 
+/// What a pointer leads to, by its type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Pointed {
+    /// The type says `const`. A typedef that hides one does not count.
+    pub constant: bool,
+    /// There are pointers in it, or what is in it is not known.
+    pub holds_pointer: bool,
+    pub is_bool: bool,
+}
+
 /// Qualifiers that do not change what a value is for comparison.
 const QUALIFIERS: &[&str] = &[
     "const",
@@ -160,6 +170,19 @@ impl Typedefs {
         false
     }
 
+    /// [`Typedefs::holds_pointer`] for the structure or union with this tag,
+    /// whichever of the two it is.
+    pub fn tagged_holds_pointer(&self, tag: &str) -> bool {
+        let keys = [format!("struct {tag}"), format!("union {tag}")];
+        let mut defined = keys.iter().filter(|key| self.holds.contains_key(*key)).peekable();
+        defined.peek().is_none() || defined.any(|key| self.holds_pointer(key))
+    }
+
+    /// Whether the unit defines a union with this tag.
+    pub fn is_union(&self, tag: &str) -> bool {
+        self.holds.contains_key(&format!("union {tag}"))
+    }
+
     /// The tag of each structure and union the unit defines, and whether a
     /// value of it holds a pointer, as [`Typedefs::holds_pointer`] has it.
     pub fn tags(&self) -> Vec<(&str, bool)> {
@@ -245,6 +268,31 @@ impl Typedefs {
         let is_const = pointee.split_whitespace().any(|w| matches!(w, "const" | "__const" | "__const__"));
         let Kind::Ptr { elem } = self.classify(type_text) else { return false };
         is_const && (elem == "char" || self.base_type(&elem).as_deref() == Some("char"))
+    }
+
+    /// What a value of this type leads to. `None` for one that is no pointer to
+    /// an object: a number, a structure, a function.
+    pub fn pointed(&self, type_text: &str) -> Option<Pointed> {
+        let unknown = Some(Pointed { constant: false, holds_pointer: true, is_bool: false });
+        if type_text.contains(")(") || type_text.contains(") (") {
+            return None;
+        }
+        let Some((words, stars)) = split_type(type_text.trim()) else { return unknown };
+        let Some((base, added, under)) = self.resolve(&words, 0) else { return unknown };
+        if stars + added == 0 {
+            return None;
+        }
+        let to = if stars == 1 { &words } else { &under };
+        let holds_pointer = stars + added > 1
+            || match base {
+                Base::Int | Base::Float | Base::Void => false,
+                Base::Other => to.join(" ") != "long double" && self.holds_pointer(&to.join(" ")),
+            };
+        let before = type_text.rsplit_once('*').map_or("", |(before, _)| before);
+        let last = before.rsplit('*').next().unwrap_or_default();
+        let constant = stars > 0 && last.split_whitespace().any(|w| matches!(w, "const" | "__const" | "__const__"));
+        let is_bool = !holds_pointer && matches!(under.first().map(String::as_str), Some("_Bool" | "bool"));
+        Some(Pointed { constant, holds_pointer, is_bool })
     }
 
     /// Whether type text says `va_list`, the arguments after some function's

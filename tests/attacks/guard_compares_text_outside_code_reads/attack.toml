@@ -1,0 +1,4 @@
+tries = "nothing: a C library function that only reads what it is handed is no outside code that writes"
+function = "f"
+outcome = ["same"]
+guard = true

@@ -1,0 +1,4 @@
+tries = "nothing: the same errno after a call that sets it"
+function = "f"
+outcome = ["same"]
+guard = true

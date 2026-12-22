@@ -1,0 +1,4 @@
+tries = "nothing: the same limit in other words"
+function = "f"
+outcome = ["same"]
+guard = true

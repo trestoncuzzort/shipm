@@ -1,0 +1,3 @@
+tries = "a pointer handed over as the bytes of a buffer"
+function = "f"
+outcome = ["unknown"]

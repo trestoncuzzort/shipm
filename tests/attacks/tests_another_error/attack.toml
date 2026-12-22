@@ -1,0 +1,4 @@
+tries = "another errno after a call that sets it"
+function = "f"
+outcome = ["unknown"]
+reason_has = "refresh to errno"

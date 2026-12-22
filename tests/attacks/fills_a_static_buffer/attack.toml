@@ -1,0 +1,3 @@
+tries = "a static buffer that is not compared, filled by outside code"
+function = "f"
+outcome = ["unknown"]

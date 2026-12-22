@@ -1,0 +1,4 @@
+tries = "a variable that a later call writes through a pointer an earlier one was given"
+function = "f"
+outcome = ["unknown"]
+reason_has = "tick to argument 1 of keep"

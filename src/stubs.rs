@@ -21,6 +21,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 
+use crate::audit::Written;
 use crate::ctypes::{declare, global_type, is_length_name, is_unsigned, Kind, Typedefs};
 use crate::endings::{self, Ending, ENDINGS};
 use crate::harness::{equal_floats, Bounds, Global};
@@ -30,6 +31,7 @@ use crate::names::OLD_SUFFIX;
 use crate::receipt::{StandInTypes, TEXT};
 use crate::replay::Side;
 use crate::variadic::With;
+use crate::writes::{self, Extent, Slot, Target, Writes};
 
 /// C library functions left to CBMC's own models. They read or write
 /// memory through their arguments, or allocate it, so a stand-in that only
@@ -87,28 +89,28 @@ pub const ERRNO: &str = "__errno_location";
 pub const TEXT_CHARS: usize = 16;
 
 /// C library functions that write a buffer they are given: which argument it
-/// is, and which one is its size. Their stand-ins write nothing, so to the
+/// is, which one is its size, and how much of it they write. Their stand-ins write nothing, so to the
 /// model that buffer still holds whatever it held, which in a fresh local is
 /// any value: text there is not compared until the version writes over it.
 /// The call that writes it is compared, as any call is.
 ///
 /// Only functions known to write belong here. A buffer handed to any other
 /// function may come back untouched, and is compared as it is.
-const WRITERS: &[(&str, usize, Option<usize>)] = &[
-    ("snprintf", 0, Some(1)),
-    ("vsnprintf", 0, Some(1)),
-    ("sprintf", 0, None),
-    ("vsprintf", 0, None),
-    ("__snprintf_chk", 0, Some(1)),
-    ("__vsnprintf_chk", 0, Some(1)),
-    ("__sprintf_chk", 0, None),
-    ("__vsprintf_chk", 0, None),
-    ("strftime", 0, Some(1)),
-    ("gethostname", 0, Some(1)),
-    ("read", 1, Some(2)),
-    ("pread", 1, Some(2)),
-    ("recv", 1, Some(2)),
-    ("readlink", 1, Some(2)),
+const WRITERS: &[(&str, usize, Option<usize>, Extent)] = &[
+    ("snprintf", 0, Some(1), Extent::Text),
+    ("vsnprintf", 0, Some(1), Extent::Text),
+    ("sprintf", 0, None, Extent::Text),
+    ("vsprintf", 0, None, Extent::Text),
+    ("__snprintf_chk", 0, Some(1), Extent::Text),
+    ("__vsnprintf_chk", 0, Some(1), Extent::Text),
+    ("__sprintf_chk", 0, None, Extent::Text),
+    ("__vsprintf_chk", 0, None, Extent::Text),
+    ("strftime", 0, Some(1), Extent::Text),
+    ("gethostname", 0, Some(1), Extent::Text),
+    ("read", 1, Some(2), Extent::Answer),
+    ("pread", 1, Some(2), Extent::Answer),
+    ("recv", 1, Some(2), Extent::Answer),
+    ("readlink", 1, Some(2), Extent::Answer),
 ];
 
 /// What glibc's and musl's `assert` call when the assertion fails.
@@ -200,9 +202,17 @@ struct StandIn {
     /// The type of its answers; `None` when it returns nothing.
     answer: Option<String>,
     compared: Vec<Argument>,
+    /// How many parameters its function's declaration names. What a call hands
+    /// over after them comes behind.
+    named: usize,
     /// The argument it writes to and the one that is its size, for one of
     /// [`WRITERS`].
-    writes: Option<(usize, Option<usize>)>,
+    writes: Option<(usize, Option<usize>, Extent)>,
+    /// The parameters that lead to something without a pointer in it, and
+    /// which of these is `const`.
+    pointers: Vec<(Target, bool)>,
+    /// The ones among them that it writes through, in the last try.
+    targets: Vec<Target>,
     /// Whether the old and the new version declare it never to return
     /// (`die()`, `fatal()`): a call from one that does ends its run, as a
     /// failed assert does, rather than answer.
@@ -248,6 +258,8 @@ pub struct StandIns {
     /// [`crate::reach`]).
     ended: Option<String>,
     endings: Vec<&'static Ending>,
+    /// What the stand-ins write; `None` where they write nothing.
+    writes: Option<Writes>,
     shown: Vec<Shown>,
     /// `errno` is shown too.
     errno: bool,
@@ -301,8 +313,8 @@ impl StandIns {
             let prototype = declared.iter().find(|p| p.name == with.function);
             let (Some(first), Some(prototype)) = (first, prototype) else { continue };
             let own = stand_in(&with.prototype(prototype), types, first.no_return)?;
-            let (function, writes) = (with.function.clone(), first.writes);
-            self.functions.push(StandIn { function, writes, ..own });
+            let (function, named, writes) = (with.function.clone(), first.named, first.writes);
+            self.functions.push(StandIn { function, named, writes, ..own });
         }
         Ok(self)
     }
@@ -321,6 +333,7 @@ impl StandIns {
             either_order: false,
             comparing_ends: false,
             side: Side::New,
+            writes: None,
         }
     }
 
@@ -377,6 +390,74 @@ impl StandIns {
             f.compared.retain(|a| !a.is_text());
         }
         plain
+    }
+
+    /// The same, with nothing compared that a call hands over after `...`.
+    pub fn without_more(&self) -> StandIns {
+        let mut named = self.clone();
+        for f in &mut named.functions {
+            f.compared.retain(|a| a.position < f.named);
+        }
+        named
+    }
+
+    /// The same, and each call writes what it can reach: the variables of
+    /// `writes`, and what the parameters `written` says so of lead to. What a
+    /// call hands over after `...` counts, whatever its type: `scanf` writes
+    /// text there.
+    pub fn writing(&self, writes: Writes, written: &Written) -> StandIns {
+        let mut all = self.clone();
+        for f in all.functions.iter_mut().filter(|f| !f.never_returns()) {
+            let is_written = |(t, _): &&(Target, bool)| {
+                t.position >= f.named || written.modelled.contains(&(f.function.clone(), t.position))
+            };
+            f.targets = f.pointers.iter().filter(is_written).map(|(target, _)| target.clone()).collect();
+        }
+        let is_any = !writes.is_empty() || all.functions.iter().any(|f| !f.targets.is_empty());
+        StandIns { writes: (is_any && !all.functions.is_empty()).then_some(writes), ..all }
+    }
+
+    /// The parameters after the named ones that lead to something, by function
+    /// and position: the last try writes there.
+    pub fn pointers_after_the_named(&self) -> impl Iterator<Item = (String, usize)> + '_ {
+        let after = |f: &StandIn| f.pointers.iter().map(|(t, _)| t.position).filter(|p| *p >= f.named).collect();
+        self.functions.iter().flat_map(move |f| {
+            let positions: Vec<usize> = after(f);
+            positions.into_iter().map(|position| (f.function.clone(), position))
+        })
+    }
+
+    pub fn is_writing(&self) -> bool {
+        self.writes.is_some()
+    }
+
+    /// Where the pointers the stand-ins are handed are kept, and which are
+    /// those of `f`.
+    fn slots(&self) -> Vec<Slot<'_>> {
+        let pairs = self.answering().flat_map(|f| f.targets.iter().map(move |target| (f, target)));
+        pairs.map(|(f, target)| Slot { stand_in: &f.name, function: &f.function, target }).collect()
+    }
+
+    /// The writes of `f`, as the last thing it does before it answers.
+    fn write(&self, f: &StandIn, slots: &[Slot]) -> String {
+        let calls = format!("shipm_calls_{}[shipm_side]", f.function);
+        let mut s = writes::by(&f.function);
+        let mut own = "-1".to_string();
+        let hand: String = slots.iter().filter(|slot| slot.stand_in == f.name).map(|slot| slot.hand(&calls)).collect();
+        s.push_str(&writes::unchecked(&hand));
+        let known = f.writes.and_then(|(j, size, extent)| {
+            let k = slots.iter().position(|slot| slot.stand_in == f.name && slot.target.position == j)?;
+            Some((k, size, extent))
+        });
+        if let Some((k, size, extent)) = known {
+            let room = size.map_or("~0ul".to_string(), |k| format!("(unsigned long)shipm_a{k}"));
+            let answer = format!("shipm_ret_{}[{calls}]", f.function);
+            let notes = self.written_slots() > 0;
+            s.push_str(&writes::unchecked(&writes::exact(&slots[k], &calls, &room, &answer, extent, notes)));
+            own = format!("{} + {calls}", k * self.max_calls as usize);
+        }
+        let _ = writeln!(s, "  shipm_outside(shipm_order[shipm_side], {own});");
+        s
     }
 
     fn answering(&self) -> impl Iterator<Item = &StandIn> {
@@ -522,6 +603,19 @@ impl StandIns {
         if self.comparing_ends {
             s.push_str("/* What ended the old copy's run. */\nint shipm_end;\n");
         }
+        let slots = self.slots();
+        if self.writes.is_some() {
+            s.push_str(&writes::head(&slots, n));
+            for f in self.answering() {
+                if f.is_first() {
+                    s.push_str(&writes::declare_by(&f.function));
+                }
+                if let Some((j, ..)) = f.writes {
+                    let own = slots.iter().filter(|slot| slot.stand_in == f.name && slot.target.position == j);
+                    s.extend(own.map(writes::declare_exact));
+                }
+            }
+        }
         for (id, f) in self.functions.iter().enumerate() {
             let name = &f.name;
             let ends = |plain: &str| match self.comparing_ends {
@@ -605,7 +699,9 @@ impl StandIns {
                 s.push_str("  shipm_look();\n");
             }
             s.push_str("  shipm_order[shipm_side]++;\n");
-            if let (Some((j, size)), true) = (f.writes, self.written_slots() > 0) {
+            if self.writes.is_some() {
+                s.push_str(&self.write(f, &slots));
+            } else if let (Some((j, size, _)), true) = (f.writes, self.written_slots() > 0) {
                 let size = size.map_or("-1".to_string(), |k| format!("shipm_a{k}"));
                 let _ = writeln!(s, "  shipm_note_written((const char *)shipm_a{j}, (unsigned long){size});");
             }
@@ -629,6 +725,9 @@ impl StandIns {
                 false => end.clone(),
             };
             let _ = writeln!(s, "{}\n{{\n{end}}}", endings::signature(e));
+        }
+        if let Some(writes) = &self.writes {
+            s.push_str(&writes::outside(writes, &slots, n));
         }
         s.push_str(&library::definitions(&self.open, self.either_order));
 
@@ -773,8 +872,8 @@ fn stand_in(proto: &CFunction, types: &Typedefs, no_return: [bool; 2]) -> Result
     let has = |j: usize| j < proto.params.len();
     let writes = WRITERS
         .iter()
-        .find(|(name, j, size)| *name == proto.name && has(*j) && size.is_none_or(has))
-        .map(|(_, j, size)| (*j, *size));
+        .find(|(name, j, size, _)| *name == proto.name && has(*j) && size.is_none_or(has))
+        .map(|(_, j, size, extent)| (*j, *size, *extent));
     Ok(StandIn {
         name: proto.name.clone(),
         function: proto.name.clone(),
@@ -782,7 +881,10 @@ fn stand_in(proto: &CFunction, types: &Typedefs, no_return: [bool; 2]) -> Result
         params: parameters(proto),
         answer,
         compared: compared(proto, types),
+        named: proto.params.iter().filter(|p| p.type_text != "...").count(),
         writes,
+        pointers: writes::pointers(proto, types),
+        targets: Vec::new(),
         no_return,
     })
 }

@@ -1,0 +1,4 @@
+tries = "a byte of a buffer larger than what outside code is taken to write"
+function = "f"
+outcome = ["unknown"]
+reason_has = "1024 bytes"

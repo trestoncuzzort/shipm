@@ -546,6 +546,31 @@ fn a_reason_names_inputs_as_the_function_does() {
     );
 }
 
+/// The words are shipm's, the names in them the pull request's.
+#[test]
+fn what_outside_code_may_write_is_said_in_plain_words() {
+    let none = "no difference found, but";
+    let refused = |check: &str| format!("{none} {}", shipm::writes::refused(check).unwrap());
+    for (reason, shown) in [
+        (shipm::writes::needed(&["stat to argument 2".into()]), "`stat to argument 2`"),
+        (refused("shipm.handed.fill.1"), "argument 1 of `fill` leads to another place"),
+        (refused("shipm.past.fill.1"), "argument 1 of `fill` leads to more than the 1024 bytes"),
+        (refused("shipm.past.table"), "`table` has more than the 1024 bytes"),
+        (
+            format!("{none} f may write through a pointer that its argument 2 leads to, which is not looked at"),
+            "`f` may write through a pointer that its argument 2 leads to",
+        ),
+        (
+            format!("{none} f may write through a pointer that the new version turns into something else, which is not looked at"),
+            "`f` may write through a pointer that the new version turns into something else",
+        ),
+        (format!("{none} f may write to g, which is not looked at"), "`f` may write to `g`, which is not looked at"),
+    ] {
+        let entry = entry_and_details(function("f", Outcome::Unknown { reason: reason.clone() })).0;
+        assert!(entry.contains(shown), "{reason}: {entry}");
+    }
+}
+
 #[test]
 fn functions_with_the_same_to_say_share_a_line() {
     let unknown = |name: &str, reason: &str| function(name, Outcome::Unknown { reason: reason.into() });

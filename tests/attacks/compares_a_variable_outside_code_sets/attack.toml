@@ -1,0 +1,4 @@
+tries = "another limit for a global variable that outside code sets"
+function = "f"
+outcome = ["unknown"]
+reason_has = "refresh to level"
