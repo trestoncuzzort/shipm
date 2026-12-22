@@ -41,10 +41,23 @@ pub fn decide(cbmc: &CbmcResult, replays: &[Replay], crash_doubt: Option<&str>) 
     let mut replay_error = None;
     let mut doubted = false;
 
-    for p in props.iter().filter(|p| p.failed() && !p.is_bound()) {
+    let mut proposals: Vec<&Property> = props.iter().copied().filter(|p| p.failed() && !p.is_bound()).collect();
+    if crash_doubt.is_some() {
+        // The safety checks mostly propose crashes, which would not count:
+        // they come last, and only while nothing is found.
+        proposals.sort_by_key(|p| !is_check(p));
+    }
+    let mut tried: Vec<&[InputValue]> = Vec::new();
+    for p in proposals {
+        // The same input again shows the same again.
+        if tried.contains(&p.inputs.as_slice()) || (crash_doubt.is_some() && !is_check(p) && best.is_some()) {
+            continue;
+        }
+        tried.push(&p.inputs);
         let (mut found, mut ran, mut error) = (None, false, None);
+        let best_rank = best.as_ref().map(|(rank, _)| *rank);
         for replay in replays {
-            match compare(&p.inputs, *replay, crash_doubt.is_some()) {
+            match compare(&p.inputs, *replay, crash_doubt.is_some(), best_rank) {
                 Ok(Shown::Finding(outcome)) => {
                     found = Some(outcome);
                     break;
@@ -58,7 +71,7 @@ pub fn decide(cbmc: &CbmcResult, replays: &[Replay], crash_doubt: Option<&str>) 
         match found {
             Some(outcome) => {
                 let rank = rank(&outcome);
-                if best.as_ref().is_none_or(|(r, _)| rank < *r) {
+                if best_rank.is_none_or(|best| rank < best) {
                     best = Some((rank, outcome));
                 }
                 // Nothing is more serious.
@@ -136,8 +149,9 @@ enum Shown {
 
 /// Runs the old and the new version on `inputs` and says what the pair
 /// shows. Both runs must be settled: a version that hung or was cut short
-/// says nothing about what it would have done.
-fn compare(inputs: &[InputValue], replay: Replay, crashes_doubted: bool) -> Result<Shown> {
+/// says nothing about what it would have done. `best_rank` is the rank of the
+/// best finding so far.
+fn compare(inputs: &[InputValue], replay: Replay, crashes_doubted: bool, best_rank: Option<u8>) -> Result<Shown> {
     let old = replay(inputs, Side::Old)?;
     let new = replay(inputs, Side::New)?;
     if !old.is_settled() || !new.is_settled() {
@@ -151,8 +165,10 @@ fn compare(inputs: &[InputValue], replay: Replay, crashes_doubted: bool) -> Resu
     }
     // The two programs ran one after the other. Code that reads the clock,
     // or anything else that changes from run to run, would show a difference
-    // that is not the change's: the old version must do the same again.
-    if replay(inputs, Side::Old)? != old {
+    // that is not the change's: the old version must do the same again. A
+    // finding that will not be used needs no second look.
+    let is_used = best_rank.is_none_or(|best| rank(&outcome) < best);
+    if is_used && replay(inputs, Side::Old)? != old {
         return Ok(Shown::Nothing);
     }
     Ok(Shown::Finding(outcome))

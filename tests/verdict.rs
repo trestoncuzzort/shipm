@@ -186,6 +186,23 @@ fn the_old_version_runs_again_before_a_finding_counts() {
 }
 
 #[test]
+fn an_input_is_tried_once() {
+    let mut second = check(2, "shipm.calls", Status::Failure);
+    let first = check(1, "shipm.return", Status::Failure);
+    second.inputs = first.inputs.clone();
+    let (outcome, calls) = decide_with(&result(vec![first, second]), |_, _| Ok(returned("00")));
+    assert!(is_not_reproduced(&outcome), "{outcome:?}");
+    assert_eq!(calls.len(), 2, "one run of each version: {calls:?}");
+}
+
+#[test]
+fn a_finding_that_is_not_used_costs_no_third_run() {
+    let cbmc = result(vec![check(1, "shipm.return", Status::Failure), check(2, "shipm.calls", Status::Failure)]);
+    let (_, calls) = decide_with(&cbmc, |_, side| Ok(returned(if side == Side::Old { "00" } else { "01" })));
+    assert_eq!(calls.len(), 5, "three runs for the first, two for one no more serious: {calls:?}");
+}
+
+#[test]
 fn a_version_that_differs_from_itself_shows_nothing() {
     // Code that reads the clock: every run gives another value.
     let cbmc = result(vec![check(1, "shipm.return", Status::Failure)]);
@@ -320,6 +337,13 @@ fn a_crash_is_not_a_finding_when_an_input_holds_arbitrary_pointers() {
         _ => returned("00"),
     });
     assert!(matches!(outcome, Outcome::Changed { old_crashes: false, .. }), "{outcome:?}");
+    // It is looked for first, and then no crash is replayed.
+    let outcome = doubted(&cbmc, &|id, side| match (id, side) {
+        ("f.overflow.3", _) => panic!("a crash candidate after a finding"),
+        (_, Side::New) => returned("01"),
+        _ => returned("00"),
+    });
+    assert!(matches!(outcome, Outcome::Changed { .. }), "{outcome:?}");
 }
 
 #[test]

@@ -85,7 +85,7 @@ These lines are real reports on the other end-to-end fixtures in `tests/e2e/case
 
 ```
 - `clamp_index` in `src/case.c`: the return value differs for `i = 8`: the old version returns `7`, the new one `8`.
-- `add_clamped` in `src/case.c`: a fix. The old version fails `arithmetic overflow on signed + in a + b` for `a = 2080374815`, `b = 133971912`; the new version returns `2147483647`.
+- `add_clamped` in `src/case.c`: a fix. The old version fails `UndefinedBehaviorSanitizer: signed integer overflow: 2080374815 + 133971912 cannot be represented in type 'int' (old.c:3)` for `a = 2080374815`, `b = 133971912`; the new version returns `2147483647`.
 - `get_or_default` in `src/case.c`: the new version fails `AddressSanitizer: SEGV in get_or_default (new.c:5)` for `i = 268435456`; the old version does not.
 - `decode_tail` in `src/case.c`: the return value and where p stops differ for `pe = buffer start + 2`, `a = 255`: the old version returns `2024`, the new one `4294967295`.
 - `print_blob` in `src/case.c`: the return value and the buffer behind buffer differ for `buffer_size = 7`, `o = 0x05000000000000000800002000000081`: the old version returns `0`, the new one `2`.
