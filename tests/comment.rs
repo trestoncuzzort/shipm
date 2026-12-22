@@ -1,6 +1,8 @@
-//! `shipm comment` against a fake `gh`, first on `PATH`: it answers its n-th
-//! call with the n-th canned answer and records the call, so each test names
-//! every request made to GitHub, in order. No test touches the network.
+//! `shipm comment` against a fake `gh`, first on `PATH`. It records every
+//! call, so a test can name each request made to GitHub, in order. It keeps
+//! the pull request's comments as files, which two jobs can share, and
+//! answers its n-th other call with the n-th canned answer. No test touches
+//! the network.
 #![cfg(unix)]
 
 use std::fs;
@@ -17,6 +19,7 @@ use shipm::receipt::{
 
 const BASE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const HEAD: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const OLDER: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
 const LATER: &str = "cccccccccccccccccccccccccccccccccccccccc";
 /// The base branch's tip, which is past where the pull request starts.
 const TIP: &str = "dddddddddddddddddddddddddddddddddddddddd";
@@ -29,6 +32,9 @@ const ZIP: &str = "repos/o/r/actions/artifacts/31/zip";
 const COMMENTS: &str = "repos/o/r/issues/7/comments?per_page=100&page=1";
 const PULL: &str = "repos/o/r/pulls/7";
 const CREATE: &str = "--method POST repos/o/r/issues/7/comments --input BODY";
+/// The mark a result of the run in [`world`] carries.
+const MARK: &str = "<!-- shipm-comment run=500 attempt=1 range=\
+    aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa..bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb -->";
 const UPDATE: &str = "--method PATCH repos/o/r/issues/comments/90 --input BODY";
 
 fn compare() -> String {
@@ -37,53 +43,161 @@ fn compare() -> String {
 
 const FAKE_GH: &str = r#"#!/bin/sh
 here=$(dirname "$0")
-n=$(($(cat "$here/count") + 1))
-echo "$n" > "$here/count"
+all="$here/comments"
 shift
-line= last=
+line= last= input=
 for a in "$@"; do
-  if [ "$last" = --input ]; then cp "$a" "$here/posted"; a=BODY; fi
+  if [ "$last" = --input ]; then input=$a; a=BODY; fi
   line="$line $a" last=$a
 done
 echo "${line# }" >> "$here/calls"
-[ -f "$here/answer-$n" ] || { echo "no answer for call $n" >&2; exit 1; }
-cat "$here/answer-$n"
+
+# Stores the comment sent under the id $1, whole at once.
+store() {
+  cp "$input" "$here/posted"
+  { printf '{"id":%s,"user":{"login":"github-actions[bot]","type":"Bot"},' "$1"; sed 's/^{//' "$input"; } > "$here/new"
+  mv "$here/new" "$all/$1"
+  cat "$all/$1"
+}
+missing() { echo "gh: Not Found (HTTP 404)" >&2; exit 1; }
+there() { [ -f "$all/$1" ] && [ ! -d "$here/gone/$1" ]; }
+
+id=${line##*/comments/} id=${id%% *}
+case "$line" in
+*"/issues/7/comments?per_page=100&page="*)
+  end=$((${line##*page=} * 100))
+  { printf '['
+  ls "$all/" | sort -n | while read -r c; do if there "$c"; then echo "$c"; fi; done | sed -n "$((end - 99)),${end}p" |
+    { comma=; while read -r c; do printf %s "$comma"; cat "$all/$c"; comma=,; done; }
+  printf ']'; } > "$here/list"
+  # With a barrier, no job gets its first list before both have been read.
+  if [ -d "$here/barrier" ] && [ ! -f "$here/passed" ]; then
+    : > "$here/passed"
+    mktemp "$here/barrier/XXXXXX" > /dev/null
+    tries=0
+    while [ "$(ls "$here/barrier/" | wc -l)" -lt 2 ] && [ $tries -lt 200 ]; do sleep 0.05; tries=$((tries + 1)); done
+  fi
+  cat "$here/list"
+  lists=$(($(cat "$here/lists") + 1))
+  echo $lists > "$here/lists"
+  # What other jobs do right after this list was read.
+  if [ -d "$here/after-$lists" ]; then cp "$here/after-$lists"/* "$all/"; fi
+  if [ -f "$here/gone-after-$lists" ]; then mkdir "$here/gone/$(cat "$here/gone-after-$lists")"; fi ;;
+*"--method POST"*)
+  id=1000
+  until mkdir "$here/ids/$id" 2> /dev/null; do id=$((id + 1)); done
+  store "$id" ;;
+*"--method PATCH"*) there "$id" || missing; store "$id" ;;
+*"--method DELETE"*) there "$id" && mkdir "$here/gone/$id" 2> /dev/null || missing ;;
+*)
+  n=$(($(cat "$here/count") + 1))
+  echo "$n" > "$here/count"
+  [ -f "$here/answer-$n" ] || { echo "no answer for call $n" >&2; exit 1; }
+  cat "$here/answer-$n" ;;
+esac
 "#;
 
 struct Ran {
     code: i32,
     log: String,
     calls: Vec<String>,
-    /// The body of the comment sent, if one was.
+    /// The body of the last comment sent, if one was.
     body: Option<String>,
 }
 
-fn comment(event: &Value, answers: &[Vec<u8>]) -> Ran {
-    let dir = tempfile::tempdir().unwrap();
-    let at = |name: &str| dir.path().join(name);
-    fs::write(at("gh"), FAKE_GH).unwrap();
-    fs::set_permissions(at("gh"), fs::Permissions::from_mode(0o755)).unwrap();
-    fs::write(at("count"), "0").unwrap();
-    fs::write(at("calls"), "").unwrap();
-    fs::write(at("event.json"), event.to_string()).unwrap();
-    for (n, answer) in answers.iter().enumerate() {
-        fs::write(at(&format!("answer-{}", n + 1)), answer).unwrap();
+/// The comments of a pull request, in a folder jobs can share: each a file
+/// named by its id, and a folder of the same name in `gone` once deleted.
+struct Stored(tempfile::TempDir);
+
+impl Stored {
+    fn new(comments: &Value) -> Stored {
+        let dir = tempfile::tempdir().unwrap();
+        for folder in ["comments", "ids", "gone"] {
+            fs::create_dir(dir.path().join(folder)).unwrap();
+        }
+        for c in comments.as_array().unwrap() {
+            fs::write(dir.path().join("comments").join(c["id"].to_string()), c.to_string()).unwrap();
+        }
+        Stored(dir)
     }
-    let path = format!("{}:{}", dir.path().display(), std::env::var("PATH").unwrap());
-    let out = Command::new(env!("CARGO_BIN_EXE_shipm"))
-        .args(["comment", "--event"])
-        .arg(at("event.json"))
-        .env("PATH", path)
-        .output()
-        .unwrap();
-    assert!(out.stdout.is_empty());
-    let posted = fs::read(at("posted")).ok().map(|b| serde_json::from_slice::<Value>(&b).unwrap());
-    Ran {
-        code: out.status.code().unwrap(),
-        log: String::from_utf8(out.stderr).unwrap(),
-        calls: fs::read_to_string(at("calls")).unwrap().lines().map(str::to_string).collect(),
-        body: posted.map(|p| p["body"].as_str().unwrap().to_string()),
+
+    /// The ids and bodies of the comments there are, oldest first.
+    fn left(&self) -> Vec<(u64, String)> {
+        let mut left: Vec<(u64, String)> = fs::read_dir(self.0.path().join("comments"))
+            .unwrap()
+            .map(|file| file.unwrap())
+            .filter(|file| !self.0.path().join("gone").join(file.file_name()).exists())
+            .map(|file| (file.file_name().to_str().unwrap().parse().unwrap(), body_of(&fs::read(file.path()).unwrap())))
+            .collect();
+        left.sort();
+        left
     }
+
+    fn only(&self) -> (u64, String) {
+        let left = self.left();
+        assert_eq!(left.len(), 1, "{left:?}");
+        left[0].clone()
+    }
+}
+
+fn body_of(comment: &[u8]) -> String {
+    serde_json::from_slice::<Value>(comment).unwrap()["body"].as_str().unwrap_or_default().to_string()
+}
+
+/// One job's folder: the fake `gh`, its answers and its event.
+struct Job(tempfile::TempDir);
+
+impl Job {
+    fn new(event: &Value, answers: &[Vec<u8>], stored: &Stored) -> Job {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        fs::write(at("gh"), FAKE_GH).unwrap();
+        fs::set_permissions(at("gh"), fs::Permissions::from_mode(0o755)).unwrap();
+        for (name, text) in [("count", "0"), ("lists", "0"), ("calls", ""), ("event.json", &event.to_string())] {
+            fs::write(at(name), text).unwrap();
+        }
+        for name in ["comments", "ids", "gone", "barrier"] {
+            std::os::unix::fs::symlink(stored.0.path().join(name), at(name)).unwrap();
+        }
+        for (n, answer) in answers.iter().enumerate() {
+            fs::write(at(&format!("answer-{}", n + 1)), answer).unwrap();
+        }
+        Job(dir)
+    }
+
+    /// Another job stores `comment` right after this one read its n-th list.
+    fn stored_after(&self, n: u32, comment: &Value) {
+        let dir = self.0.path().join(format!("after-{n}"));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(comment["id"].to_string()), comment.to_string()).unwrap();
+    }
+
+    /// Another job deletes a comment right after this one read its n-th list.
+    fn gone_after(&self, n: u32, id: u64) {
+        fs::write(self.0.path().join(format!("gone-after-{n}")), id.to_string()).unwrap();
+    }
+
+    fn run(&self) -> Ran {
+        let at = |name: &str| self.0.path().join(name);
+        let path = format!("{}:{}", self.0.path().display(), std::env::var("PATH").unwrap());
+        let out = Command::new(env!("CARGO_BIN_EXE_shipm"))
+            .args(["comment", "--event"])
+            .arg(at("event.json"))
+            .env("PATH", path)
+            .output()
+            .unwrap();
+        assert!(out.stdout.is_empty());
+        Ran {
+            code: out.status.code().unwrap(),
+            log: String::from_utf8(out.stderr).unwrap(),
+            calls: fs::read_to_string(at("calls")).unwrap().lines().map(str::to_string).collect(),
+            body: fs::read(at("posted")).ok().map(|b| body_of(&b)),
+        }
+    }
+}
+
+fn comment(event: &Value, answers: &[Vec<u8>], comments: &Value) -> Ran {
+    Job::new(event, answers, &Stored::new(comments)).run()
 }
 
 /// What GitHub holds in a test; each test changes the part it is about.
@@ -151,34 +265,58 @@ impl World {
         all.iter().map(|v| v.to_string().into_bytes()).collect()
     }
 
-    /// Runs with a receipt to read.
-    fn run(&self) -> Ran {
+    fn with_pull_now(&self, mut answers: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+        answers.push(self.pull_now.to_string().into_bytes());
+        answers
+    }
+
+    /// The answers for a run with a receipt to read.
+    fn answers(&self) -> Vec<Vec<u8>> {
         let mut answers = self.before_receipt();
-        let listed = json!({"artifacts": [
+        answers.push(artifacts(json!([
             {"id": 31, "name": "shipm-receipt", "size_in_bytes": self.artifact.len(), "expired": false},
             {"id": 30, "name": "shipm-receipt", "size_in_bytes": 10, "expired": false},
-        ]});
-        answers.push(listed.to_string().into_bytes());
+        ])));
         answers.push(self.artifact.clone());
-        self.finish(answers)
+        self.with_pull_now(answers)
+    }
+
+    /// The answers for a run that left no artifact.
+    fn answers_without_artifact(&self) -> Vec<Vec<u8>> {
+        let mut answers = self.before_receipt();
+        answers.push(artifacts(json!([])));
+        self.with_pull_now(answers)
+    }
+
+    fn run(&self) -> Ran {
+        comment(&self.event, &self.answers(), &self.comments)
     }
 
     /// Runs where the receipt must not even be fetched.
     fn run_without_receipt(&self) -> Ran {
-        self.finish(self.before_receipt())
+        comment(&self.event, &self.with_pull_now(self.before_receipt()), &self.comments)
     }
 
-    fn finish(&self, mut answers: Vec<Vec<u8>>) -> Ran {
-        answers.extend([&self.comments, &self.pull_now, &json!({})].map(|v| v.to_string().into_bytes()));
-        comment(&self.event, &answers)
+    fn run_without_artifact(&self) -> Ran {
+        comment(&self.event, &self.answers_without_artifact(), &self.comments)
     }
 }
 
-fn own_comment(run: u64, attempt: u64) -> Value {
+fn artifacts(list: Value) -> Vec<u8> {
+    json!({ "artifacts": list }).to_string().into_bytes()
+}
+
+/// A comment of shipm's with a result for `head`.
+fn result_comment(id: u64, run: u64, attempt: u64, head: &str) -> Value {
     json!({
-        "id": 90, "user": {"login": "github-actions[bot]", "type": "Bot"},
-        "body": format!("<!-- shipm-comment run={run} attempt={attempt} -->\n**shipm** an older report"),
+        "id": id, "user": {"login": "github-actions[bot]", "type": "Bot"},
+        "body": format!("<!-- shipm-comment run={run} attempt={attempt} range={BASE}..{head} -->\n**shipm** old: 1 same"),
     })
+}
+
+/// One with a result for the commit before the head.
+fn own_comment(run: u64, attempt: u64) -> Value {
+    result_comment(90, run, attempt, OLDER)
 }
 
 fn function(name: &str, outcome: Outcome) -> FunctionReceipt {
@@ -224,18 +362,40 @@ fn honest() -> Vec<u8> {
     receipt(vec![function("push", crash("stack-buffer-overflow")), function("pop", same())]).to_json().into_bytes()
 }
 
+fn sent(ran: &Ran) -> bool {
+    ran.calls.iter().any(|c| ["POST", "PATCH", "DELETE"].iter().any(|m| c.contains(m)))
+}
+
+/// The log says why, and nothing was posted.
 fn refused(ran: &Ran, why: &str) {
     assert_eq!(ran.code, 2, "{}", ran.log);
-    assert!(ran.log.contains("nothing posted: ") && ran.log.contains(why), "{}", ran.log);
-    assert_eq!(ran.body, None);
-    assert!(!ran.calls.iter().any(|c| c.contains("POST") || c.contains("PATCH")), "{:?}", ran.calls);
+    assert!(ran.log.contains("shipm: error: ") && ran.log.contains(why), "{}", ran.log);
+    assert!(!sent(ran), "{:?}", ran.calls);
+}
+
+/// The whole comment when run 500 left no result: fixed words.
+const NO_RESULT: &str = "<!-- shipm-comment run=0 attempt=0 range=\
+    aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa..bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb -->\n\
+    **shipm** `aaaaaaaaaaaa..bbbbbbbbbbbb`: no result for commit `bbbbbbbbbbbb`. shipm got no receipt it accepts \
+    from [run 500](https://github.com/o/r/actions/runs/500) of the check, so it says nothing about what this change \
+    does.\n";
+
+/// The log says why there is no result, and the comment only that there is none.
+fn no_result(ran: &Ran, why: &str) {
+    assert_eq!(ran.code, 2, "{}", ran.log);
+    assert!(ran.log.contains("shipm: error: ") && ran.log.contains(why), "{}", ran.log);
+    assert_eq!(ran.body.as_deref(), Some(NO_RESULT), "{}", ran.log);
 }
 
 fn silent(ran: &Ran, why: &str) {
     assert_eq!(ran.code, 0, "{}", ran.log);
     assert!(ran.log.contains("nothing to post: ") && ran.log.contains(why), "{}", ran.log);
-    assert_eq!(ran.body, None);
-    assert!(!ran.calls.iter().any(|c| c.contains("POST") || c.contains("PATCH")), "{:?}", ran.calls);
+    assert!(!sent(ran), "{:?}", ran.calls);
+}
+
+/// The last call that wrote a comment.
+fn wrote(ran: &Ran) -> &str {
+    ran.calls.iter().rfind(|c| c.contains("POST") || c.contains("PATCH")).unwrap_or_else(|| panic!("{}", ran.log))
 }
 
 #[test]
@@ -245,13 +405,13 @@ fn creates_a_comment() {
     assert_eq!(ran.log, "shipm: pull request 7: comment created\n");
     assert_eq!(
         ran.calls,
-        [PULLS, &compare(), TREE_BASE, TREE_HEAD, ARTIFACTS, ZIP, COMMENTS, PULL, CREATE],
+        [PULLS, &compare(), TREE_BASE, TREE_HEAD, ARTIFACTS, ZIP, PULL, COMMENTS, CREATE, COMMENTS],
         "every request, in order"
     );
     let body = ran.body.unwrap();
     assert!(
-        body.starts_with(
-            "<!-- shipm-comment run=500 attempt=1 -->\n**shipm** `aaaaaaaaaaaa..bbbbbbbbbbbb`: 1 new_crash, 1 same.\n\n\
+        body.strip_prefix(MARK).unwrap().starts_with(
+            "\n**shipm** `aaaaaaaaaaaa..bbbbbbbbbbbb`: 1 new_crash, 1 same.\n\n\
              This is about commit `bbbbbbbbbbbb` alone, not about a later push.\n\n### New crashes\n"
         ),
         "{body}"
@@ -262,7 +422,7 @@ fn creates_a_comment() {
 #[test]
 fn updates_only_its_own_comment() {
     let mut w = world(&honest());
-    let marker = "<!-- shipm-comment run=1 attempt=1 -->\nmine";
+    let marker = "<!-- shipm-comment run=1 attempt=1 range=x -->\nmine";
     let by = |id: u64, login: &str, kind: &str, body: &str| json!({"id": id, "user": {"login": login, "type": kind}, "body": body});
     let quoted = format!("someone wrote: {marker}");
     w.comments = json!([
@@ -274,35 +434,37 @@ fn updates_only_its_own_comment() {
         own_comment(499, 1),
     ]);
     let ran = w.run();
-    assert_eq!((ran.code, ran.calls.last().unwrap().as_str()), (0, UPDATE), "{}", ran.log);
+    assert_eq!((ran.code, wrote(&ran)), (0, UPDATE), "{}", ran.log);
 
     // Without its own among them, it starts one.
     w.comments.as_array_mut().unwrap().pop();
-    assert_eq!(w.run().calls.last().unwrap(), CREATE);
+    assert_eq!(wrote(&w.run()), CREATE);
 }
 
 #[test]
 fn its_own_comment_is_found_behind_a_hundred_others() {
     let mut w = world(&honest());
     let other = json!({"id": 1, "user": {"login": "forker", "type": "User"}, "body": "hello"});
-    w.comments = Value::Array(vec![other; 100]);
-    let mut answers = w.before_receipt();
-    let listed = json!({"artifacts": [{"id": 31, "name": "shipm-receipt", "size_in_bytes": 9, "expired": false}]});
-    answers.extend([listed.to_string().into_bytes(), w.artifact.clone(), w.comments.to_string().into_bytes()]);
-    answers.extend([json!([own_comment(499, 1)]), w.pull_now.clone(), json!({})].map(|v| v.to_string().into_bytes()));
-    let ran = comment(&w.event, &answers);
+    let others = (1..=100).map(|id| {
+        let mut other = other.clone();
+        other["id"] = json!(id);
+        other
+    });
+    w.comments = others.chain([result_comment(190, 499, 1, OLDER)]).collect();
+    let ran = w.run();
     let second = "repos/o/r/issues/7/comments?per_page=100&page=2";
-    assert_eq!(ran.calls[6..], [COMMENTS, second, PULL, UPDATE], "{}", ran.log);
+    let update = UPDATE.replace("90", "190");
+    assert_eq!(ran.calls[6..], [PULL, COMMENTS, second, &update, COMMENTS, second], "{}", ran.log);
 }
 
 #[test]
 fn refuses_a_receipt_for_another_commit() {
     let mut r = receipt(vec![function("push", same())]);
     r.head = LATER.into();
-    refused(&world(r.to_json().as_bytes()).run(), "the receipt is for commit cccc");
+    no_result(&world(r.to_json().as_bytes()).run(), "the receipt is for commit cccc");
     let mut r = receipt(vec![function("push", same())]);
     r.base = HEAD.into();
-    refused(&world(r.to_json().as_bytes()).run(), "but the pull request starts at aaaa");
+    no_result(&world(r.to_json().as_bytes()).run(), "but the pull request starts at aaaa");
 }
 
 #[test]
@@ -311,12 +473,12 @@ fn says_nothing_when_no_c_function_changed_unless_it_commented_before() {
     silent(&w.run(), "it changes no C function");
     w.comments = json!([own_comment(499, 1)]);
     let ran = w.run();
-    assert_eq!(ran.calls.last().unwrap(), UPDATE);
+    assert_eq!(wrote(&ran), UPDATE);
     assert!(ran.body.unwrap().contains("no function in a `.c` file changed."));
     // A changed header is C code that was not checked: silence would hide it.
     let mut r = receipt(vec![]);
     r.unchecked_headers = vec!["ring.h".into()];
-    assert_eq!(world(r.to_json().as_bytes()).run().calls.last().unwrap(), CREATE);
+    assert_eq!(wrote(&world(r.to_json().as_bytes()).run()), CREATE);
 }
 
 #[test]
@@ -350,12 +512,12 @@ fn an_older_run_does_not_overwrite_a_newer_one() {
     let mut w = world(&honest());
     for (run, attempt) in [(501, 1), (500, 2)] {
         w.comments = json!([own_comment(run, attempt)]);
-        silent(&w.run(), &format!("the comment is from the newer run {run}, attempt {attempt}"));
+        silent(&w.run(), &format!("the comment has the result of run {run}, attempt {attempt}"));
     }
     // Run ids are numbers, not text; the same attempt again is no older.
     for (run, attempt) in [(99, 9), (500, 1)] {
         w.comments = json!([own_comment(run, attempt)]);
-        assert_eq!(w.run().calls.last().unwrap(), UPDATE);
+        assert_eq!(wrote(&w.run()), UPDATE);
     }
 }
 
@@ -376,7 +538,7 @@ fn a_changed_workflow_makes_the_receipt_prove_nothing() {
         let trees = ["repos/o/r/git/trees/g1", "repos/o/r/git/trees/g2"];
         assert_eq!(
             ran.calls,
-            [PULLS, &compare(), TREE_BASE, TREE_HEAD, trees[0], trees[1], COMMENTS, PULL, CREATE],
+            [PULLS, &compare(), TREE_BASE, TREE_HEAD, trees[0], trees[1], PULL, COMMENTS, CREATE, COMMENTS],
             "{}",
             ran.log
         );
@@ -408,11 +570,11 @@ fn a_changed_workflow_without_c_is_not_worth_a_comment() {
     w.github = [("g1", github_folder("w1", None)), ("g2", github_folder("w2", None))];
     silent(&w.run_without_receipt(), "it changes no C function");
     w.comments = json!([own_comment(499, 1)]);
-    assert_eq!(w.run_without_receipt().calls.last().unwrap(), UPDATE);
+    assert_eq!(wrote(&w.run_without_receipt()), UPDATE);
     // More files than GitHub lists: a C file may be among the rest.
     w.comments = json!([]);
     w.files = Value::Array(vec![json!({"filename": "a.txt"}); 300]);
-    assert_eq!(w.run_without_receipt().calls.last().unwrap(), CREATE);
+    assert_eq!(wrote(&w.run_without_receipt()), CREATE);
 }
 
 #[test]
@@ -420,7 +582,7 @@ fn another_change_under_github_keeps_the_receipt() {
     let mut w = world(&honest());
     w.github = [("g1", github_folder("w1", None)), ("g2", github_folder("w1", None))];
     let ran = w.run();
-    assert_eq!(ran.calls.last().unwrap(), CREATE, "{}", ran.log);
+    assert_eq!(wrote(&ran), CREATE, "{}", ran.log);
     assert!(ran.body.unwrap().contains("1 new_crash, 1 same"));
 }
 
@@ -437,8 +599,7 @@ fn one_branch_with_two_pull_requests() {
     all.extend(fetched.clone());
     all.extend(answers[1..].to_vec());
     all.extend(fetched);
-    all.extend([json!([]), pull(7, HEAD), json!({})].map(|v| v.to_string().into_bytes()));
-    let ran = comment(&w.event, &all);
+    let ran = comment(&w.event, &w.with_pull_now(all), &json!([]));
     assert_eq!(ran.code, 0, "{}", ran.log);
     assert!(
         ran.log.contains("pull request 6: nothing to post: ") && ran.log.contains("pull request 7: comment created")
@@ -447,14 +608,10 @@ fn one_branch_with_two_pull_requests() {
 }
 
 #[test]
-fn runs_that_are_not_a_finished_check_are_passed_over() {
-    for (field, value) in [
-        ("event", json!("push")),
-        ("event", json!("pull_request_target")),
-        ("conclusion", json!("cancelled")),
-        ("conclusion", json!("action_required")),
-        ("head_repository", Value::Null),
-    ] {
+fn runs_that_are_not_for_a_pull_request_are_passed_over() {
+    for (field, value) in
+        [("event", json!("push")), ("event", json!("pull_request_target")), ("head_repository", Value::Null)]
+    {
         let mut w = world(&honest());
         w.event["workflow_run"][field] = value;
         let ran = w.run();
@@ -464,20 +621,17 @@ fn runs_that_are_not_a_finished_check_are_passed_over() {
     // --fail-on-change makes the check's run fail, and it still has a receipt.
     let mut w = world(&honest());
     w.event["workflow_run"]["conclusion"] = json!("failure");
-    assert_eq!(w.run().calls.last().unwrap(), CREATE);
+    assert_eq!(wrote(&w.run()), CREATE);
 }
 
 #[test]
 fn a_run_without_a_receipt_is_an_error_in_the_log() {
-    let w = world(&honest());
-    let mut answers = w.before_receipt();
-    answers.push(json!({"artifacts": []}).to_string().into_bytes());
-    refused(&comment(&w.event, &answers), "run 500 has no artifact shipm-receipt");
+    no_result(&world(&honest()).run_without_artifact(), "run 500 has no artifact shipm-receipt");
     let mut w = world(&honest());
     w.artifact = b"not a zip".to_vec();
-    refused(&w.run(), "no receipt.json could be read");
+    no_result(&w.run(), "no receipt.json could be read");
     // gh's own failure: here, no answer to the first call.
-    refused(&comment(&w.event, &[]), "no answer for call 1");
+    refused(&comment(&w.event, &[], &json!([])), "no answer for call 1");
 }
 
 /// `body` without its code spans, read as CommonMark reads them.
@@ -572,7 +726,7 @@ fn a_forged_receipt_stays_text() {
 fn stays_text(body: &str) {
     assert!(!body.contains("Left out"), "{body}");
     let plain = outside_code(body);
-    let plain = plain.strip_prefix("<!-- shipm-comment run=500 attempt=1 -->").unwrap();
+    let plain = plain.strip_prefix(MARK).unwrap();
     let details = 1 + usize::from(plain.contains("<summary>Inputs</summary>"));
     assert_eq!(plain.matches("<details>").count(), details, "{plain}");
     assert_eq!(plain.matches("</details>").count(), details, "{plain}");
@@ -595,15 +749,13 @@ fn ten_megabytes_of_text_are_refused() {
     let r = receipt(vec![function("f", Outcome::Unknown { reason: long })]);
     let w = world(r.to_json().as_bytes());
     assert!(w.artifact.len() < 1 << 20, "small until it is unpacked");
-    refused(&w.run(), "receipt.json in the artifact shipm-receipt is larger than 5242880 bytes");
+    no_result(&w.run(), "receipt.json in the artifact shipm-receipt is larger than 5242880 bytes");
     // An artifact that says it is large is not downloaded.
     let mut answers = w.before_receipt();
-    let listed =
-        json!({"artifacts": [{"id": 31, "name": "shipm-receipt", "size_in_bytes": 10 << 20, "expired": false}]});
-    answers.push(listed.to_string().into_bytes());
-    let ran = comment(&w.event, &answers);
-    refused(&ran, "the artifact shipm-receipt is 10485760 bytes");
-    assert_eq!(ran.calls.last().unwrap(), ARTIFACTS);
+    answers.push(artifacts(json!([{"id": 31, "name": "shipm-receipt", "size_in_bytes": 10 << 20, "expired": false}])));
+    let ran = comment(&w.event, &w.with_pull_now(answers), &json!([]));
+    no_result(&ran, "the artifact shipm-receipt is 10485760 bytes");
+    assert!(!ran.calls.contains(&ZIP.to_string()));
 }
 
 #[test]
@@ -681,7 +833,7 @@ fn a_refused_receipt_cannot_command_the_runner() {
     let forged = json!({"schema": "x\n::stop-commands::x\n##[error]y"}).to_string();
     for bytes in [forged.as_bytes(), b"{\"schema\": \"shipm.receipt/1\", \"\\n::error::x\": 1}"] {
         let ran = world(bytes).run();
-        refused(&ran, "the receipt");
+        no_result(&ran, "the receipt");
         assert_eq!(ran.log.lines().count(), 1, "{}", ran.log);
         assert!(ran.log.starts_with("shipm: ") && !ran.log.contains("##["), "{}", ran.log);
     }
@@ -698,4 +850,178 @@ fn an_event_that_is_not_one_is_refused() {
     refused(&w.run(), "is not a repository's owner/name");
     w.event = json!({"action": "completed"});
     refused(&w.run(), "not a workflow_run event");
+}
+
+#[test]
+fn a_run_without_a_result_replaces_an_older_result() {
+    // Commit 1 was the same; commit 2 makes the check fail. The comment must
+    // not go on saying so.
+    let forged = receipt(vec![function("f", same())]).to_json().replace("\"added\"", "\"approved\"");
+    for w in [world(b"not a receipt"), world(forged.as_bytes())] {
+        let mut w = w;
+        w.comments = json!([own_comment(499, 1)]);
+        let ran = w.run();
+        no_result(&ran, "the receipt");
+        assert_eq!(wrote(&ran), UPDATE);
+    }
+    let mut w = world(&honest());
+    w.comments = json!([own_comment(499, 1)]);
+    let ran = w.run_without_artifact();
+    no_result(&ran, "pull request 7: comment updated: run 500 has no artifact shipm-receipt");
+    assert_eq!(ran.calls[4..], [ARTIFACTS, PULL, COMMENTS, UPDATE, COMMENTS]);
+}
+
+#[test]
+fn a_run_without_a_result_starts_a_comment_only_for_c() {
+    let mut w = world(&honest());
+    for (file, started) in [("README.md", false), ("src/ring.h", true), ("src/ring.c", true)] {
+        w.files = json!([{ "filename": file }]);
+        let ran = w.run_without_artifact();
+        assert_eq!((ran.code, sent(&ran)), (2, started), "{file}: {}", ran.log);
+    }
+    w.files = json!([{"filename": "README.md"}]);
+    w.comments = json!([own_comment(499, 1)]);
+    assert_eq!(wrote(&w.run_without_artifact()), UPDATE);
+}
+
+#[test]
+fn a_cancelled_run_on_the_current_head_is_a_run_without_a_result() {
+    // A job that reaches its timeout-minutes ends as cancelled too.
+    for (conclusion, starts) in
+        [("cancelled", true), ("startup_failure", true), ("skipped", false), ("action_required", false)]
+    {
+        let mut w = world(&honest());
+        w.event["workflow_run"]["conclusion"] = json!(conclusion);
+        let first = w.run_without_artifact();
+        assert_eq!((first.code, sent(&first)), (0, starts), "{conclusion}: {}", first.log);
+        w.comments = json!([own_comment(499, 1)]);
+        let ran = w.run_without_artifact();
+        assert_eq!((ran.code, ran.body.as_deref()), (0, Some(NO_RESULT)), "{}", ran.log);
+        assert!(ran.log.contains(&format!("comment updated; run 500 ended as {conclusion}")), "{}", ran.log);
+        // The usual cancelled run is one a newer push replaced.
+        w.pulls = json!([pull(7, LATER)]);
+        silent(&w.run_without_artifact(), "is no longer the head");
+    }
+}
+
+#[test]
+fn a_result_for_the_same_commits_outlives_a_run_without_one() {
+    // The commits are the same, so the result is still true. The failed run
+    // can be one for a second pull request of the branch, opened and closed
+    // to take a finding off the first.
+    let mut w = world(&honest());
+    for (run, attempt) in [(499, 1), (500, 1), (501, 1)] {
+        w.comments = json!([result_comment(90, run, attempt, HEAD)]);
+        let ran = w.run_without_artifact();
+        refused(&ran, &format!("the comment has the result of run {run}, attempt {attempt}"));
+    }
+    let mut elsewhere = receipt(vec![function("push", same())]);
+    elsewhere.base = LATER.into();
+    w.artifact = zipped(elsewhere.to_json().as_bytes());
+    w.comments = json!([result_comment(90, 499, 1, HEAD)]);
+    refused(&w.run(), "but the pull request starts at aaaa");
+
+    // And a result of any run replaces the notice, which is posted once.
+    let mut w = world(&honest());
+    let mut notice = own_comment(0, 0);
+    notice["body"] = json!(NO_RESULT);
+    w.comments = json!([notice]);
+    refused(&w.run_without_artifact(), "the comment says already that there is no result");
+    let ran = w.run();
+    assert!(wrote(&ran) == UPDATE && ran.body.unwrap().starts_with(MARK));
+}
+
+#[test]
+fn two_jobs_at_once_leave_one_comment() {
+    // Both are held until each has seen that there is no comment yet.
+    let race = |second_has_result: bool| {
+        let stored = Stored::new(&json!([]));
+        fs::create_dir(stored.0.path().join("barrier")).unwrap();
+        let first = world(&honest());
+        let mut second = world(&honest());
+        second.event["workflow_run"]["id"] = json!(501);
+        let answers = if second_has_result { second.answers() } else { second.answers_without_artifact() };
+        let jobs = [Job::new(&first.event, &first.answers(), &stored), Job::new(&second.event, &answers, &stored)];
+        let ran = std::thread::scope(|s| jobs.each_ref().map(|j| s.spawn(|| j.run())).map(|j| j.join().unwrap()));
+        for ran in &ran {
+            assert_eq!(ran.calls.iter().filter(|c| *c == CREATE).count(), 1, "both start one: {:?}", ran.calls);
+        }
+        let logs = format!("{}{}", ran[0].log, ran[1].log);
+        assert_eq!(ran.map(|r| r.code), [0, if second_has_result { 0 } else { 2 }], "{logs}");
+        let (id, body) = stored.only();
+        assert_eq!(id, 1000, "the oldest is the one that stays");
+        let newest = if second_has_result { "run=501 attempt=1" } else { "run=500 attempt=1" };
+        assert!(body.contains(newest) && body.contains("1 new_crash, 1 same"), "{logs}{body}");
+    };
+    std::thread::scope(|s| {
+        for k in 0..6 {
+            s.spawn(move || race(k % 2 == 0));
+        }
+    });
+}
+
+fn delete(id: u64) -> String {
+    format!("--method DELETE repos/o/r/issues/comments/{id}")
+}
+
+#[test]
+fn a_job_whose_comment_is_not_the_oldest_gives_it_up() {
+    let w = world(&honest());
+    // Another job's comment came first. This run is newer: its text moves there.
+    let stored = Stored::new(&json!([]));
+    let job = Job::new(&w.event, &w.answers(), &stored);
+    job.stored_after(1, &result_comment(90, 499, 1, HEAD));
+    let ran = job.run();
+    assert_eq!(ran.calls[7..], [COMMENTS, CREATE, COMMENTS, UPDATE, COMMENTS, &delete(1000)], "{}", ran.log);
+    let (id, body) = stored.only();
+    assert!(id == 90 && body.starts_with(MARK), "{body}");
+    // This run is older: it only takes its own away.
+    let stored = Stored::new(&json!([]));
+    let job = Job::new(&w.event, &w.answers(), &stored);
+    job.stored_after(1, &result_comment(90, 501, 1, HEAD));
+    let ran = job.run();
+    assert_eq!(ran.calls[7..], [COMMENTS, CREATE, COMMENTS, &delete(1000)], "{}", ran.log);
+    assert!(stored.only().1.contains("run=501"));
+}
+
+#[test]
+fn extra_comments_are_removed() {
+    let mut w = world(&honest());
+    let someone = json!({"id": 95, "user": {"login": "forker", "type": "User"}, "body": MARK});
+    w.comments =
+        json!([own_comment(498, 1), result_comment(91, 497, 1, OLDER), result_comment(92, 499, 1, OLDER), someone]);
+    // With a result and without one, whose mark is older than any run.
+    for answers in [w.answers(), w.answers_without_artifact()] {
+        let stored = Stored::new(&w.comments);
+        let ran = Job::new(&w.event, &answers, &stored).run();
+        assert_eq!(wrote(&ran), UPDATE);
+        assert_eq!(stored.left().iter().map(|c| c.0).collect::<Vec<_>>(), [90, 95], "{}", ran.log);
+        assert_eq!(stored.left()[0].1, ran.body.unwrap());
+    }
+    // One of a newer run stays until its own job has moved it, the older goes.
+    w.comments = json!([own_comment(498, 1), result_comment(91, 501, 1, HEAD), result_comment(92, 497, 1, OLDER)]);
+    let stored = Stored::new(&w.comments);
+    let ran = Job::new(&w.event, &w.answers(), &stored).run();
+    assert!(ran.log.contains("the comment has the result of run 501"), "{}", ran.log);
+    assert_eq!(stored.left().iter().map(|c| c.0).collect::<Vec<_>>(), [90, 91]);
+}
+
+#[test]
+fn a_comment_that_is_gone_or_not_listed_yet_is_no_error() {
+    let mut w = world(&honest());
+    // Another job removes the same extra first.
+    w.comments = json!([own_comment(498, 1), result_comment(91, 497, 1, OLDER)]);
+    let stored = Stored::new(&w.comments);
+    let job = Job::new(&w.event, &w.answers(), &stored);
+    job.gone_after(2, 91);
+    let ran = job.run();
+    assert_eq!((ran.code, ran.calls.last().unwrap()), (0, &delete(91)), "{}", ran.log);
+    assert_eq!(stored.only().0, 90);
+    // A list that does not show the new comment starts no second one.
+    let stored = Stored::new(&json!([]));
+    let job = Job::new(&w.event, &w.answers(), &stored);
+    job.gone_after(1, 1000);
+    let ran = job.run();
+    assert_eq!(ran.calls[7..], [COMMENTS, CREATE, COMMENTS], "{}", ran.log);
+    assert_eq!(ran.code, 0);
 }

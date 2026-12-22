@@ -188,21 +188,35 @@ impl GitHub {
         bail!("pull request {number} has more than {} comments", COMMENT_PAGES * PAGE)
     }
 
-    pub fn create_comment(&self, number: u64, body: &str) -> Result<()> {
+    /// Adds a comment to a pull request, and gives it back as GitHub stored it.
+    pub fn create_comment(&self, number: u64, body: &str) -> Result<Comment> {
         self.send("POST", &self.at(&format!("issues/{number}/comments")), body)
     }
 
-    pub fn update_comment(&self, id: u64, body: &str) -> Result<()> {
+    pub fn update_comment(&self, id: u64, body: &str) -> Result<Comment> {
         self.send("PATCH", &self.at(&format!("issues/comments/{id}")), body)
     }
 
+    /// Deletes a comment; one that is gone already is no error.
+    pub fn delete_comment(&self, id: u64) -> Result<()> {
+        match self.call(&["--method", "DELETE", &self.at(&format!("issues/comments/{id}"))], ANSWER_CAP) {
+            Err(e) if e.to_string().contains("(HTTP 404)") => Ok(()),
+            done => done.map(drop),
+        }
+    }
+
+    /// Where a person finds a run's log.
+    pub fn run_page(&self, run: u64) -> String {
+        format!("https://github.com/{}/actions/runs/{run}", self.repo)
+    }
+
     /// The body goes through a file: it can be longer than an argument.
-    fn send(&self, method: &str, path: &str, body: &str) -> Result<()> {
+    fn send(&self, method: &str, path: &str, body: &str) -> Result<Comment> {
         let dir = tempfile::tempdir()?;
         let file = dir.path().join("comment.json");
         fs::write(&file, serde_json::json!({ "body": body }).to_string())?;
         let file = file.to_str().context("the temporary folder's path is not UTF-8")?;
-        self.call(&["--method", method, path, "--input", file], ANSWER_CAP).map(drop)
+        self.json(&["--method", method, path, "--input", file])
     }
 
     fn at(&self, path: &str) -> String {

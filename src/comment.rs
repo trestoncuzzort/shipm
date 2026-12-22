@@ -7,15 +7,16 @@
 //! pull request starts, and written by a workflow the pull request did not
 //! change. The report is then rendered again from it.
 //!
-//! What it does ends in one of three ways: a comment is created or updated;
-//! nothing needs saying (exit code 0, with the reason in the log); or the
-//! receipt is refused or GitHub cannot be reached (exit code 2, and nothing
-//! is posted).
+//! A run that left no receipt to accept is said to have none, in fixed words,
+//! so that an older result does not stay on screen; nothing from the receipt
+//! or from an error goes into them. The exit code is 0 when a result was
+//! posted or nothing needs saying, and 2 when the receipt is refused or
+//! missing or GitHub cannot be reached; the log says why.
 
 use std::fs;
 use std::path::Path;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -29,6 +30,8 @@ pub const WORKFLOW: &str = ".github/workflows/shipm.yml";
 pub const ARTIFACT: &str = "shipm-receipt";
 pub const RECEIPT_FILE: &str = "receipt.json";
 
+/// How often a job writes its text again when another job takes it away.
+const TRIES: usize = 5;
 /// The login and account type of the workflow's own token.
 const AUTHOR: (&str, &str) = ("github-actions[bot]", "Bot");
 /// How shipm's comment starts, so that a later run finds it.
@@ -92,7 +95,7 @@ pub fn run(event: &Path, workflow: &str) -> u8 {
         match result {
             Ok(done) => eprintln!("{}", log_line(&done)),
             Err(e) => {
-                eprintln!("{}", log_line(&format!("nothing posted: {e:#}")));
+                eprintln!("{}", log_line(&format!("error: {e:#}")));
                 code = 2;
             }
         }
@@ -116,10 +119,6 @@ fn handle(event: &Path, workflow: &str) -> Result<Vec<Result<String>>> {
     let nothing = |why: String| Ok(vec![Ok(format!("nothing to post: {why}"))]);
     if event.action != "completed" || run.event != "pull_request" {
         return nothing(format!("run {} is not a finished run for a pull request", run.id));
-    }
-    let conclusion = run.conclusion.as_deref().unwrap_or("none");
-    if !matches!(conclusion, "success" | "failure" | "timed_out") {
-        return nothing(format!("run {} did not run to its end ({conclusion})", run.id));
     }
     if !is_sha(&run.head_sha) {
         bail!("the event's head is not a full commit SHA");
@@ -152,46 +151,124 @@ fn comment_on(github: &GitHub, run: &Run, pull: &Pull, workflow: &str, only: boo
     if !is_sha(&base) {
         bail!("GitHub named no commit the pull request starts from");
     }
-    let (body, worth_starting) = if changes_workflows(github, &base, &run.head_sha)? {
-        let c = |f: &String| f.ends_with(".c") || f.ends_with(".h");
-        (workflow_notice(&base, &run.head_sha), range.files.len() >= COMPARED_FILES || range.files.iter().any(c))
-    } else {
-        if run.path != workflow {
-            bail!("run {} is of {}, not of {workflow}", run.id, run.path);
+    let c = |f: &String| f.ends_with(".c") || f.ends_with(".h");
+    let changes_c = range.files.len() >= COMPARED_FILES || range.files.iter().any(c);
+    if changes_workflows(github, &base, &run.head_sha)? {
+        let body = workflow_notice(&base, &run.head_sha);
+        return post(github, run, pull, &base, Some(&body), changes_c);
+    }
+    if run.path != workflow {
+        bail!("run {} is of {}, not of {workflow}", run.id, run.path);
+    }
+    let why = match read_receipt(github, run) {
+        Ok(receipt) if receipt.base == base => {
+            return post(github, run, pull, &base, Some(&render(&receipt)), names_anything(&receipt));
         }
-        let receipt = receipt::from_untrusted(&github.artifact_file(run.id, ARTIFACT, RECEIPT_FILE)?)?;
-        if receipt.head != run.head_sha {
-            bail!("the receipt is for commit {}, but the run was for {}", receipt.head, run.head_sha);
-        }
-        if receipt.base != base {
+        Ok(receipt) => {
             let why = format!("the receipt compares from {}, but the pull request starts at {base}", receipt.base);
-            if only {
-                bail!(why);
+            if !only {
+                return Ok(format!("nothing to post: {why}"));
             }
-            return Ok(format!("nothing to post: {why}"));
+            anyhow!(why)
         }
-        (render(&receipt), names_anything(&receipt))
+        Err(why) => why,
     };
+    // A run that waits for approval, or that its workflow skips, checks
+    // nothing by design: it ends an older result, but starts no comment.
+    let conclusion = run.conclusion.as_deref().unwrap_or("none");
+    let start = changes_c && !matches!(conclusion, "action_required" | "skipped");
+    let done = post(github, run, pull, &base, None, start);
+    // A failed post is the smaller news, and still in the log.
+    let done = done.unwrap_or_else(|e| format!("the notice could not be posted: {e:#}"));
+    match conclusion {
+        "success" | "failure" | "timed_out" => Err(why.context(done)),
+        _ => Ok(format!("{done}; run {} ended as {conclusion}: {why:#}", run.id)),
+    }
+}
 
-    let comments = github.comments(pull.number)?;
-    let own = comments.iter().find(|c| is_own(c));
-    if own.is_none() && !worth_starting {
-        return Ok("nothing to post: it changes no C function".to_string());
+fn read_receipt(github: &GitHub, run: &Run) -> Result<Receipt> {
+    let receipt = receipt::from_untrusted(&github.artifact_file(run.id, ARTIFACT, RECEIPT_FILE)?)?;
+    if receipt.head != run.head_sha {
+        bail!("the receipt is for commit {}, but the run was for {}", receipt.head, run.head_sha);
     }
-    let this = (run.id, run.run_attempt);
-    if let Some(newer) = own.and_then(posted_by).filter(|by| *by > this) {
-        return Ok(format!("nothing to post: the comment is from the newer run {}, attempt {}", newer.0, newer.1));
-    }
-    // Last, so that a push made since the start is seen.
+    Ok(receipt)
+}
+
+/// Makes `result`, or without one the notice that there is none, shipm's one
+/// comment on the pull request, unless a comment that must stay is there;
+/// `start` is whether it is worth a first one.
+///
+/// Two jobs can do this at once, and GitHub has no way to write only if
+/// nothing changed. So all of them write to the oldest comment, which none
+/// deletes, and each looks again after it wrote: it removes the others, and
+/// writes again when its text did not stay.
+///
+/// The notice never replaces a result for the same two commits, and any
+/// result replaces the notice: the result is still true, and the run without
+/// one can have been for another pull request of the same branch, opened to
+/// hide it.
+fn post(github: &GitHub, run: &Run, pull: &Pull, base: &str, result: Option<&str>, start: bool) -> Result<String> {
     let now = github.pull(pull.number)?;
     if now.state != "open" || now.head.sha != run.head_sha || now.base.branch != pull.base.branch {
         return Ok(format!("nothing to post: it moved on from {} while this ran", run.head_sha));
     }
-    let body = format!("{MARKER}run={} attempt={} -->\n{body}", this.0, this.1);
-    match own {
-        Some(comment) => github.update_comment(comment.id, &body).map(|()| "comment updated".to_string()),
-        None => github.create_comment(pull.number, &body).map(|()| "comment created".to_string()),
+    let this = (run.id, run.run_attempt);
+    // The notice is written as from no run, so that every result is newer.
+    let mine = Mark { run: result.map_or((0, 0), |_| this), range: format!("{base}..{}", run.head_sha) };
+    let stays =
+        |other: &Mark| if result.is_some() { other.run > this } else { other.run > this || other.range == mine.range };
+    let text = result.map_or_else(|| no_receipt_notice(github, run, base), str::to_string);
+    let body = format!("{MARKER}run={} attempt={} range={} -->\n{text}", mine.run.0, mine.run.1, mine.range);
+    let mut created: Option<Comment> = None;
+    let mut done = None;
+    for _ in 0..TRIES {
+        let mut own = github.comments(pull.number)?;
+        own.retain(is_own);
+        // GitHub may list a comment only some time after it took it.
+        if let Some(new) = created.as_ref().filter(|new| own.iter().all(|c| c.id != new.id)) {
+            own.push(new.clone());
+        }
+        own.sort_by_key(|c| c.id);
+        let marks: Vec<Mark> = own.iter().map(mark_of).collect();
+        let written = done.is_some();
+        if let Some(newer) = marks.iter().find(|m| stays(m) && !(written && **m == mine)) {
+            remove_extras(github, &own, &marks, &mine, this)?;
+            return Ok(match newer.run {
+                (0, 0) => "nothing to post: the comment says already that there is no result".to_string(),
+                (id, attempt) => format!("nothing to post: the comment has the result of run {id}, attempt {attempt}"),
+            });
+        }
+        match own.first() {
+            Some(_) if written && marks[0] == mine => {
+                remove_extras(github, &own, &marks, &mine, this)?;
+                return Ok(done.unwrap_or_default());
+            }
+            Some(oldest) => {
+                github.update_comment(oldest.id, &body)?;
+                done = Some("comment updated".to_string());
+            }
+            None if !start => return Ok("nothing to post: it changes no C function that was checked".to_string()),
+            None => {
+                created = Some(github.create_comment(pull.number, &body)?);
+                done = Some("comment created".to_string());
+            }
+        }
     }
+    bail!("other jobs kept changing the comment")
+}
+
+/// Deletes shipm's comments but the oldest. One newer than all the others
+/// stays too, unless `this` run is newer and about other commits: its job
+/// still has to move that text to the oldest.
+fn remove_extras(github: &GitHub, own: &[Comment], marks: &[Mark], mine: &Mark, this: (u64, u64)) -> Result<()> {
+    let newest = marks.iter().map(|m| m.run).max().unwrap_or_default();
+    for (comment, mark) in own.iter().zip(marks).skip(1) {
+        let outdated = mark.run < this && mark.range != mine.range;
+        if mark.run <= marks[0].run || mark.run < newest || outdated {
+            github.delete_comment(comment.id).context("removing a second comment")?;
+        }
+    }
+    Ok(())
 }
 
 /// Whether the pull request changes a file workflows are read from. GitHub
@@ -221,11 +298,36 @@ fn is_own(comment: &Comment) -> bool {
         && comment.body.as_ref().is_some_and(|b| b.starts_with(MARKER))
 }
 
-/// The run and the attempt a comment of shipm's is from.
-fn posted_by(comment: &Comment) -> Option<(u64, u64)> {
-    let rest = comment.body.as_ref()?.strip_prefix(MARKER)?;
-    let (run, rest) = rest.strip_prefix("run=")?.split_once(" attempt=")?;
-    Some((run.parse().ok()?, rest.split_once(" -->")?.0.parse().ok()?))
+/// Which run and attempt a comment of shipm's is from (0 and 0 for the
+/// notice that there is no result), and the two commits it is about.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct Mark {
+    run: (u64, u64),
+    range: String,
+}
+
+/// The mark in a comment's first line; one that cannot be read is older than any run.
+fn mark_of(comment: &Comment) -> Mark {
+    let read = || {
+        let line = comment.body.as_ref()?.strip_prefix(MARKER)?.split_once(" -->")?.0;
+        let (run, rest) = line.strip_prefix("run=")?.split_once(" attempt=")?;
+        let (attempt, range) = rest.split_once(" range=")?;
+        Some(Mark { run: (run.parse().ok()?, attempt.parse().ok()?), range: range.to_string() })
+    };
+    read().unwrap_or_default()
+}
+
+/// Fixed words: why there is no result can be a stranger's text, so that is
+/// for the log.
+fn no_receipt_notice(github: &GitHub, run: &Run, base: &str) -> String {
+    let head = &run.head_sha[..12];
+    format!(
+        "**shipm** `{}..{head}`: no result for commit `{head}`. shipm got no receipt it accepts from \
+         [run {}]({}) of the check, so it says nothing about what this change does.\n",
+        &base[..12],
+        run.id,
+        github.run_page(run.id)
+    )
 }
 
 fn workflow_notice(base: &str, head: &str) -> String {
