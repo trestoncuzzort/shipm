@@ -577,6 +577,17 @@ fn says_nothing_when_no_c_function_changed_unless_it_commented_before() {
     let ran = w.run();
     assert_eq!(wrote(&ran), UPDATE);
     assert!(ran.body.unwrap().contains("no function in a `.c` file changed."));
+    // Neither does a change to the documentation, unless there is a comment.
+    let mut docs = receipt(vec![]);
+    let not_c = |path: String| UncheckedFile { path, reason: "not read as C".into() };
+    docs.unchecked_files = (0..5000).map(|k| not_c(format!("docs/{k:04}.md"))).collect();
+    let mut w = world(docs.to_json().as_bytes());
+    silent(&w.run(), "it changes no C function");
+    w.comments = json!([own_comment(499, 1)]);
+    // Nothing of the one line is left out, and it counts them all.
+    let body = w.run().body.unwrap();
+    assert!(body.contains("no function in a `.c` file changed; 5000 other files changed."), "{body}");
+    assert!(body.contains("`docs/0004.md` and 4995 more.") && !body.contains("Left out"), "{body}");
     // A changed header is C code that was not checked: silence would hide it.
     let mut r = receipt(vec![]);
     r.unchecked_headers = vec!["ring.h".into()];

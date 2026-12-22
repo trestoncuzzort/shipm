@@ -148,6 +148,10 @@ pub const SENTENCES: &[&str] = &[
     "a changed attributes file; its attributes could not be read: {}",
     "a changed build file; both versions were read with the flags and generated headers the check was given, and what \
      this change does to those was not checked",
+    "a changed symbolic link; what it leads to, which can be a whole folder, was not looked at",
+    "a changed submodule; the files it brings were not looked at",
+    "no function in it changed; a change outside them (a macro, a global variable, a type, a comment) is not traced to \
+     the functions that use it",
     "a symbolic link in the {rev} revision, not a file of C code",
     "a submodule in the {rev} revision, not a file of C code",
     "a Git LFS pointer in the {rev} revision, not C code",

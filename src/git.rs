@@ -38,6 +38,11 @@ const SETTINGS: &[&str] = &[
     "submodule.recurse=false",
 ];
 
+/// What every `git diff` that lists changed paths is given. A project's
+/// `.gitmodules` can tell git's diff to pass over a submodule (`ignore =
+/// all`), and its changed pointer would then be no changed path at all.
+const LISTING: &[&str] = &["--no-ext-diff", "--ignore-submodules=none"];
+
 /// Environment variables that hold the values `--config-env` reads.
 const EMPTY: (&str, &str) = ("SHIPM_GIT_EMPTY", "");
 const FALSE: (&str, &str) = ("SHIPM_GIT_FALSE", "false");
@@ -238,8 +243,19 @@ impl Repo {
     /// names whole, whatever they hold, and contents by object id, so that
     /// nothing after this asks git for a file by a name a pull request chose.
     pub fn changed_c_files(&self, base: &str, head: &str) -> Result<Vec<ChangedFile>> {
-        let args = ["diff", "--raw", "-z", "-M", "--no-abbrev", "--no-ext-diff", base, head, "--", "*.c"];
-        let out = self.git.bytes(&args)?;
+        self.changes(&["-M", base, head, "--", "*.c"])
+    }
+
+    /// Every path the range touches, sorted: files, links and submodules. A
+    /// renamed one is there by both names, gone and added.
+    pub fn changed_entries(&self, base: &str, head: &str) -> Result<Vec<ChangedFile>> {
+        let mut entries = self.changes(&["--no-renames", base, head])?;
+        entries.sort_by(|a, b| a.new.path.cmp(&b.new.path));
+        Ok(entries)
+    }
+
+    fn changes(&self, what: &[&str]) -> Result<Vec<ChangedFile>> {
+        let out = self.git.bytes(&[&[&["diff", "--raw", "-z", "--no-abbrev"], LISTING].concat(), what].concat())?;
         let mut fields = out.split(|b| *b == 0);
         let mut files = Vec::new();
         while let Some(meta) = fields.next().filter(|f| !f.is_empty()) {
@@ -293,7 +309,7 @@ impl Repo {
 
     /// Every file the range changes, by its path in `head`, sorted.
     pub fn changed_files(&self, base: &str, head: &str) -> Result<Vec<String>> {
-        let out = self.git.text(&["diff", "--name-only", "-M", "-z", "--no-ext-diff", base, head])?;
+        let out = self.git.text(&[&["diff", "--name-only", "-M", "-z"], LISTING, &[base, head]].concat())?;
         let mut files: Vec<String> = out.split('\0').filter(|p| !p.is_empty()).map(str::to_string).collect();
         files.sort();
         Ok(files)
@@ -301,7 +317,7 @@ impl Repo {
 
     /// Every path the range touches, sorted, a renamed file by both names.
     pub fn changed_paths(&self, base: &str, head: &str) -> Result<Vec<String>> {
-        let out = self.git.text(&["diff", "--name-only", "--no-renames", "-z", "--no-ext-diff", base, head])?;
+        let out = self.git.text(&[&["diff", "--name-only", "--no-renames", "-z"], LISTING, &[base, head]].concat())?;
         let mut paths: Vec<String> = out.split('\0').filter(|p| !p.is_empty()).map(str::to_string).collect();
         paths.sort();
         Ok(paths)
@@ -408,11 +424,19 @@ pub struct Side {
 }
 
 impl Side {
+    pub fn is_link(&self) -> bool {
+        self.mode == "120000"
+    }
+
+    pub fn is_submodule(&self) -> bool {
+        self.mode == "160000"
+    }
+
     /// What the entry is when it is no ordinary file.
     pub fn special(&self) -> Option<&'static str> {
-        match self.mode.as_str() {
-            "120000" => Some("a symbolic link"),
-            "160000" => Some("a submodule"),
+        match (self.is_link(), self.is_submodule()) {
+            (true, _) => Some("a symbolic link"),
+            (_, true) => Some("a submodule"),
             _ => None,
         }
     }

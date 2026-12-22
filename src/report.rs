@@ -16,12 +16,13 @@ mod reason;
 mod value;
 
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::fmt::Write as _;
 
-use crate::buildfiles::is_build_file;
 use crate::endings::{Ending, ENDINGS};
 use crate::model::{Difference, InputValue, Outcome, Part, END, RETURNED};
-use crate::receipt::{FunctionReceipt, FunctionRef, Parameter, Receipt, LIMITS, TEXT};
+use crate::others::FileKind;
+use crate::receipt::{FunctionReceipt, FunctionRef, Parameter, Receipt, UncheckedFile, LIMITS, TEXT};
 use inert::{code, number, own_words};
 pub use reason::SENTENCES;
 pub use value::decode;
@@ -43,8 +44,10 @@ const VALUES: usize = 3;
 const DETAIL_CHARS: usize = 8_000;
 /// The most elements of a buffer or an array that are shown.
 const ELEMENTS: usize = 32;
-/// The most functions that share a line.
+/// The most functions that share a line, and files with one reason.
 const TOGETHER: usize = 16;
+/// The most names in the line about files that are not C.
+const OTHERS_NAMED: usize = 5;
 
 /// Where a report is read.
 pub struct Place<'a> {
@@ -117,6 +120,10 @@ struct Entry {
 struct Report {
     first: String,
     entries: Vec<Entry>,
+    /// The line about files that are not C, never left out: it counts them.
+    others: String,
+    /// A name in that line was cut.
+    others_cut: bool,
     bounds: String,
     end: String,
 }
@@ -125,7 +132,10 @@ impl Report {
     fn new(r: &Receipt) -> Report {
         let w = Writer { r, cut: Cell::new(false) };
         let end = w.end();
-        Report { first: w.first_line(), entries: w.entries(), bounds: w.bounds(), end }
+        let (first, entries, bounds) = (w.first_line(), w.entries(), w.bounds());
+        w.cut.set(false);
+        let others = w.others();
+        Report { first, entries, others, others_cut: w.cut.take(), bounds, end }
     }
 
     /// The report with its first `kept` entries.
@@ -133,7 +143,7 @@ impl Report {
         let (shown, left) = self.entries.split_at(kept);
         let mut notes: Vec<String> = Vec::new();
         notes.extend((!place.note.is_empty()).then(|| place.note.clone()));
-        let cut = shown.iter().any(|e| e.cut);
+        let cut = self.others_cut || shown.iter().any(|e| e.cut);
         if !left.is_empty() {
             let counts: Vec<String> = left
                 .chunk_by(|a, b| a.word == b.word)
@@ -162,6 +172,7 @@ impl Report {
                 });
             }
         }
+        s.push_str(&self.others);
         s.push_str(&self.bounds);
         if shown.iter().any(|e| !e.details.is_empty()) {
             s.push_str("\n<details><summary>Inputs and results</summary>\n\n");
@@ -198,21 +209,34 @@ impl Writer<'_> {
         let summary =
             if counts.is_empty() { "no function in a `.c` file changed".to_string() } else { counts.join(", ") };
         let mut unchecked = Vec::new();
-        let builds = r.unchecked_files.iter().filter(|f| is_build_file(&f.path)).count();
-        match r.unchecked_files.len() - builds {
-            0 => {}
-            1 => unchecked.push("1 file not fully checked".to_string()),
-            n => unchecked.push(format!("{n} files not fully checked")),
-        }
-        match builds {
-            0 => {}
-            1 => unchecked.push("1 changed build file not checked".to_string()),
-            n => unchecked.push(format!("{n} changed build files not checked")),
+        let of = |kind: FileKind| r.unchecked_files.iter().filter(|f| FileKind::of(f) == kind).count();
+        for (kind, one, many) in [
+            (FileKind::File, "file not fully checked", "files not fully checked"),
+            (FileKind::Build, "changed build file not checked", "changed build files not checked"),
+            (FileKind::Submodule, "changed submodule not checked", "changed submodules not checked"),
+            (FileKind::Link, "changed link not checked", "changed links not checked"),
+            (
+                FileKind::Outside,
+                "`.c` file changed outside its functions",
+                "`.c` files changed outside their functions",
+            ),
+        ] {
+            match of(kind) {
+                0 => {}
+                1 => unchecked.push(format!("1 {one}")),
+                n => unchecked.push(format!("{n} {many}")),
+            }
         }
         match r.unchecked_headers.len() {
             0 => {}
             1 => unchecked.push("1 changed header not checked".to_string()),
             n => unchecked.push(format!("{n} changed headers not checked")),
+        }
+        // Beside a function these go without saying, up here.
+        match of(FileKind::Other) {
+            n if n == 0 || !counts.is_empty() => {}
+            1 => unchecked.push("1 other file changed".to_string()),
+            n => unchecked.push(format!("{n} other files changed")),
         }
         let unchecked = if unchecked.is_empty() { String::new() } else { format!("; {}", unchecked.join(", ")) };
         let range = self.code(&format!("{}..{}", short(&r.base), short(&r.head)));
@@ -273,27 +297,55 @@ impl Writer<'_> {
                 }
             }
         }
-        let mut other = |section: usize, word: &'static str, line: String| {
-            entries.push(Entry { section, line, details: String::new(), word, count: 1, cut: self.cut.take() });
+        let mut other = |section: usize, word: &'static str, line: String, count: usize| {
+            entries.push(Entry { section, line, details: String::new(), word, count, cut: self.cut.take() });
         };
         let (unchecked, not_compared) = (ORDER.len(), ORDER.len() + 1);
-        for f in &r.unchecked_files {
-            let line = format!("{}: {}.", self.code(&f.path), self.reason(&f.reason));
-            other(unchecked, "of the files not fully checked", line);
+        // Files with one reason share a line, where the first of them stands.
+        let mut shared: Vec<(&str, Vec<&str>)> = Vec::new();
+        let mut lines: HashMap<&str, usize> = HashMap::new();
+        for f in r.unchecked_files.iter().filter(|f| FileKind::of(f) != FileKind::Other) {
+            match lines.get(f.reason.as_str()) {
+                Some(&line) if shared[line].1.len() < TOGETHER => shared[line].1.push(&f.path),
+                _ => {
+                    lines.insert(&f.reason, shared.len());
+                    shared.push((&f.reason, vec![&f.path]));
+                }
+            }
+        }
+        for (reason, paths) in shared {
+            let names: Vec<String> = paths.iter().map(|path| self.code(path)).collect();
+            let line = format!("{}: {}.", names.join(", "), self.reason(reason));
+            other(unchecked, "of the files not fully checked", line, paths.len());
         }
         for path in &r.unchecked_headers {
             let line =
                 format!("{}: a changed header, not checked (shipm compares functions in `.c` files)", self.code(path));
-            other(not_compared, "of the changed headers", line);
+            other(not_compared, "of the changed headers", line, 1);
         }
         let named = |f: &FunctionRef, what: &str| format!("{} in {}: {what}", self.code(&f.name), self.code(&f.path));
         for f in &r.added {
-            other(not_compared, "added", named(f, "added"));
+            other(not_compared, "added", named(f, "added"), 1);
         }
         for f in &r.removed {
-            other(not_compared, "removed", named(f, "removed"));
+            other(not_compared, "removed", named(f, "removed"), 1);
         }
         entries
+    }
+
+    /// How many changed files shipm does not read as C, and a few names.
+    fn others(&self) -> String {
+        let files: Vec<&UncheckedFile> =
+            self.r.unchecked_files.iter().filter(|f| FileKind::of(f) == FileKind::Other).collect();
+        let mut names: Vec<String> = files.iter().take(OTHERS_NAMED).map(|f| self.code(&f.path)).collect();
+        if files.len() > OTHERS_NAMED {
+            names.push(format!("{} more", files.len() - OTHERS_NAMED));
+        }
+        match files.len() {
+            0 => String::new(),
+            1 => format!("\n1 other file changed, which shipm does not read as C: {}.\n", names[0]),
+            n => format!("\n{n} other files changed, which shipm does not read as C: {}.\n", and(&names)),
+        }
     }
 
     /// What the report says of a function, after its name and its file.

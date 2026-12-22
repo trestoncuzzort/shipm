@@ -23,7 +23,6 @@ use crate::asbuilt::{self, BuildMacros, Texts};
 use crate::attributes::Rewritten;
 use crate::audit::{self, Function, Known, Names};
 use crate::build::{self, BuildInfo, CompileDb, Preprocessed, Preprocessor, Values};
-use crate::buildfiles;
 use crate::cbmc::{self, CbmcResult, Status};
 use crate::cfuncs::{functions, unread_lines};
 use crate::changed::changed_functions;
@@ -37,6 +36,7 @@ use crate::model::{
     CFunction, ChangeStatus, ChangedFunction, FileChange, FunctionChange, InputValue, LineRange, Outcome, Unsupported,
 };
 use crate::names::{Tag, NEW_SUFFIX, OLD_SUFFIX};
+use crate::others;
 use crate::parsed::ParsedUnit;
 use crate::probe::{self, Probe};
 use crate::reach::{self, Questions};
@@ -143,14 +143,13 @@ pub fn check(opts: &Options, progress: &mut dyn FnMut(&str)) -> Result<Checked> 
     let mut removed = Vec::new();
     let mut harnesses = Vec::new();
     let mut unchecked_files = Vec::new();
-    let unchecked_headers: Vec<String> =
-        repo.changed_files(&base, &head)?.into_iter().filter(|p| build::is_header(p)).collect();
-    let changed_files = repo.changed_c_files(&base, &head)?;
-    let rewritten = Rewritten::read(&repo, &base, &head, &changed_files)?;
     // Listed before any function is checked: a check that uses its run cap up
     // leaves git no time, and would end without a receipt.
-    let build_files = buildfiles::changed(&repo, &base, &head)?;
-    for file in changed_files {
+    let entries = repo.changed_entries(&base, &head)?;
+    let unchecked_headers = others::headers(&entries);
+    let changed_files = repo.changed_c_files(&base, &head)?;
+    let rewritten = Rewritten::read(&repo, &base, &head, &changed_files)?;
+    for file in changed_files.iter().cloned() {
         if opts.only.as_ref().is_some_and(|only| only.path != file.new.path && only.path != file.old.path) {
             continue;
         }
@@ -241,7 +240,14 @@ pub fn check(opts: &Options, progress: &mut dyn FnMut(&str)) -> Result<Checked> 
     let known: BTreeSet<String> = unchecked_files.iter().map(|f| f.path.clone()).collect();
     let wanted = |path: &str| !known.contains(path) && opts.only.as_ref().is_none_or(|only| only.path == path);
     unchecked_files.extend(rewritten.unchecked(wanted));
-    unchecked_files.extend(build_files);
+    // Then every changed path nothing has spoken of yet.
+    let mut named: BTreeSet<String> = unchecked_files.iter().map(|f| f.path.clone()).collect();
+    if opts.only.is_none() {
+        let listed = [added.as_slice(), removed.as_slice()];
+        unchecked_files.extend(others::outside_functions(&changed_files, &functions_out, listed, &named));
+    }
+    named.extend(unchecked_headers.iter().cloned());
+    unchecked_files.extend(others::changed(&entries, &changed_files, &named));
     unchecked_files.sort_by(|a, b| (&a.path, &a.reason).cmp(&(&b.path, &b.reason)));
 
     let receipt = Receipt {

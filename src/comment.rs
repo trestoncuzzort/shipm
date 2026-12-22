@@ -30,6 +30,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use crate::github::{Comment, Folder, GitHub, Pull, Run};
+use crate::others::FileKind;
 use crate::receipt::{self, is_sha, Receipt};
 use crate::report::{markdown_for, Place, MOST_CHARS};
 
@@ -454,13 +455,14 @@ fn note(receipt: &Receipt, head: &str) -> String {
     )
 }
 
-/// Whether the receipt names a function or a file at all.
+/// Whether the receipt names a function or a file at all, those that are not
+/// C aside: a change to the documentation alone is worth no comment.
 fn names_anything(r: &Receipt) -> bool {
     !(r.functions.is_empty()
         && r.added.is_empty()
         && r.removed.is_empty()
         && r.unchecked_headers.is_empty()
-        && r.unchecked_files.is_empty())
+        && r.unchecked_files.iter().all(|f| FileKind::of(f) == FileKind::Other))
 }
 
 /// The comment for a receipt, without its marker: the report, which is cut

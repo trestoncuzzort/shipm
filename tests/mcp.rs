@@ -411,6 +411,8 @@ fn a_large_report_keeps_what_is_serious_and_counts_the_rest() {
     let mut r = receipt(functions);
     r.added = vec![FunctionRef { path: "src/a.c".into(), name: "fresh".into() }];
     r.unchecked_files = vec![UncheckedFile { path: "src/big.c".into(), reason: "larger than 32 MB".into() }];
+    let not_c = |k| UncheckedFile { path: format!("docs/{k:04}"), reason: "not read as C".into() };
+    r.unchecked_files.extend((0..3000).map(not_c));
 
     let text = mcp::report(&r, mcp::REPORT_BYTES);
     assert!(text.len() < mcp::REPORT_BYTES + 1000, "{} bytes", text.len());
@@ -423,6 +425,13 @@ fn a_large_report_keeps_what_is_serious_and_counts_the_rest() {
     );
     assert!(text.contains("`crashes` in `src/a.c`: the new version fails"), "{text}");
     assert!(text.contains(", ... (100000 in all)`"), "{text}");
+    assert!(text.contains("3000 other files changed, which shipm does not read as C: `docs/0000`"), "{text}");
+    // That line stays however little fits, and keeps to the limit.
+    let mut wide = r.clone();
+    wide.unchecked_files.iter_mut().for_each(|f| f.path = format!("{}{}", "\u{1f600}".repeat(400), f.path));
+    let text_of_wide = mcp::report(&wide, mcp::REPORT_BYTES);
+    assert!(text_of_wide.len() <= mcp::REPORT_BYTES, "{} bytes", text_of_wide.len());
+    assert!(text_of_wide.contains("3000 other files changed, which shipm does not read as C: "), "{text_of_wide}");
     // What is shown and what is left out add up.
     let shown = text.matches("- `unknown_").count();
     assert!(shown > 0 && shown < 200, "{shown}");

@@ -7,13 +7,9 @@
 //! in the report. It is known by its name, which cannot cover every build:
 //! any script can write a flag.
 
-use anyhow::Result;
-
-use crate::git::Repo;
-use crate::receipt::UncheckedFile;
-
 /// What the report says of a build file.
-const NOTE: &str = "a changed build file; both versions were read with the flags and generated headers the check was \
+pub const NOTE: &str =
+    "a changed build file; both versions were read with the flags and generated headers the check was \
                     given, and what this change does to those was not checked";
 
 /// Names in lower case; case is not looked at.
@@ -142,11 +138,4 @@ pub fn is_build_file(path: &str) -> bool {
         || STEMS.iter().any(stem)
         || ENDINGS.iter().any(|e| name.ends_with(e))
         || name.contains(".mak.")
-}
-
-/// The build files the range changes, adds, removes or renames.
-pub fn changed(repo: &Repo, base: &str, head: &str) -> Result<Vec<UncheckedFile>> {
-    let paths = repo.changed_paths(base, head)?;
-    let named = paths.into_iter().filter(|p| is_build_file(p));
-    Ok(named.map(|path| UncheckedFile { path, reason: NOTE.into() }).collect())
 }

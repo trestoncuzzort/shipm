@@ -53,10 +53,11 @@ fn only_build_files() {
     let receipt = common::receipt_of(pr.dir.path()).unwrap();
     let paths: Vec<&str> =
         receipt["unchecked_files"].as_array().unwrap().iter().map(|f| f["path"].as_str().unwrap()).collect();
-    assert_eq!(paths, ["Makefile", "a.mk", "lib/meson.build"]);
+    assert_eq!(paths, ["Makefile", "a.mk", "lib/meson.build", "notes"]);
     let report = std::fs::read_to_string(pr.dir.path().join("out/report.md")).unwrap();
     let first = report.lines().next().unwrap();
-    assert!(first.ends_with(": no function in a `.c` file changed; 3 changed build files not checked."), "{first}");
+    assert!(first
+        .ends_with(": no function in a `.c` file changed; 3 changed build files not checked, 1 other file changed."));
 }
 
 #[test]

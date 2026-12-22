@@ -24,6 +24,7 @@ pub const LIMITS: &[&str] = &[
     "Headers the build generated (a folder git tracks nothing in, or an untracked header beside tracked sources) are read from the checkout shipm runs in, so both versions see the same ones; nothing else of that checkout is visible to the code under check.",
     "__LINE__ is 0, and __DATE__, __TIME__ and __TIMESTAMP__ are fixed, in both versions, so moving code is not a change. A function that does more with one of them, or with __FILE__, than hand it to outside code is unknown, and so is one whose code the preprocessor chooses by it; a macro that makes names from __LINE__ may then not compile, which is unknown.",
     "The code is read as gcc compiles it for x86-64 without optimization, with the build's header, macro and language flags. A function whose code comes out different under the build's other flags (-O2, -fPIC, -march=) is unknown, and so is every function of a file whose build uses a flag that changes what code means, or one shipm does not know. When the build names another compiler, finding no difference is unknown, not same; a cc or gcc that is not on this machine is taken for the gcc used here. A file the compile database lists more than once is checked as its first entry compiles it; finding no difference is unknown unless every other entry gives the very same code.",
+    "Every changed path is in this receipt, a renamed .c file by its new name. A changed file that is no .c file and no header by its name is not read, also when C code includes it (a table under another ending); the report counts such files. What a submodule or a symbolic link leads to is not looked at.",
     "How a change to the build changes the flags is not checked: both versions are read with the flags and generated headers the check was given. A changed file is named in the report when its name is one a build system uses (CMakeLists.txt, Makefile, configure.ac, meson.build and others); a flag that comes from any other file goes unmentioned.",
     "A file that a git attribute rewrites on checkout (working-tree-encoding, filter, or ident where the file holds an Id keyword) is never the same, and is named; so is a changed .gitattributes. Line endings are not looked at, and neither is a header that a filter rewrites, or what git archive writes.",
     "Each pointer parameter points to its own buffer of buf_len elements: never NULL, never shared with another parameter.",
@@ -75,8 +76,12 @@ pub struct Receipt {
     pub unchecked_headers: Vec<String>,
     /// Changed files that were not checked, or not in full, sorted: `.c`
     /// files that could not be read, or that git writes to disk with other
-    /// text (a function changed in one may be missing from `functions`),
-    /// files that say how the project is built, and `.gitattributes`.
+    /// text (a function changed in one may be missing from `functions`) or
+    /// that changed outside their functions only, files that say how the
+    /// project is built, `.gitattributes`, submodules, links, and every other
+    /// changed file, which shipm does not read as C. With `functions`,
+    /// `added`, `removed` and `unchecked_headers`, no changed path is left out
+    /// (see [`crate::others`]).
     #[serde(default)]
     pub unchecked_files: Vec<UncheckedFile>,
 }

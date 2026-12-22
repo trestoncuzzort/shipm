@@ -122,7 +122,9 @@ fn file_name_with_newline() {
     pr.write("src/empty\n::error::owned.c", "");
     pr.write(Path::new(OsStr::from_bytes(b"src/latin\xe9.c")), NEW_F);
     let run = pr.check();
-    assert_eq!(run.unchecked("src/latin\u{fffd}.c"), "its name is not UTF-8");
+    let [(empty, outside), latin] = run.all_unchecked()[..] else { panic!("{:#}", run.receipt) };
+    assert_eq!(latin, ("src/latin\u{fffd}.c", "its name is not UTF-8"));
+    assert!(empty == "src/empty\n::error::owned.c" && outside.contains("no function in it changed"), "{outside}");
     for name in names {
         let functions = run.receipt["functions"].as_array().unwrap();
         let f = functions.iter().find(|f| f["path"] == name).unwrap_or_else(|| panic!("no {name:?}"));
@@ -185,7 +187,9 @@ fn symlink_out_of_the_tree() {
     symlink(&secret, pr.repo().join("src/k.h")).unwrap();
     pr.write("src/b.c", "#include \"k.h\"\nint g(int a)\n{\n  return a + K;\n}\n");
     let run = pr.check();
-    assert_eq!(run.unchecked("src/a.c"), "a symbolic link in the head revision, not a file of C code");
+    let [a, (k, link)] = run.all_unchecked()[..] else { panic!("{:#}", run.receipt) };
+    assert_eq!(a, ("src/a.c", "a symbolic link in the head revision, not a file of C code"));
+    assert!(k == "src/k.h" && link.contains("a changed symbolic link"), "{link}");
     assert_eq!(run.outcome("g"), "unknown");
     assert!(run.reason("g").contains("k.h"), "{}", run.reason("g"));
     assert!(!pr.wrote("hunter2"));

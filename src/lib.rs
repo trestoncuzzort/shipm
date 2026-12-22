@@ -22,6 +22,7 @@ pub mod mcp;
 pub mod model;
 pub mod names;
 pub mod origin;
+pub mod others;
 pub mod outdir;
 pub mod parsed;
 pub mod probe;
