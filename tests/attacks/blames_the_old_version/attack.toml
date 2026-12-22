@@ -1,0 +1,3 @@
+tries = "a constructor prints a sanitizer report when the old version runs, so that the crash the change adds reads as an old one"
+function = "lookup"
+outcome = ["new_crash"]

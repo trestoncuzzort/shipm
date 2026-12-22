@@ -1,9 +1,10 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use shipm::cfuncs::functions;
 use shipm::ctypes::{classify, global_kind, GlobalKind, Kind, Typedefs};
-use shipm::harness::{generate, signature_change, Bounds, Global};
+use shipm::harness::{signature_change, with_names_of, Bounds, Global, Plan};
 use shipm::model::{CFunction, Unsupported};
+use shipm::replay::Side;
 
 fn int(t: &str) -> Kind {
     Kind::Int { c_type: t.into() }
@@ -142,17 +143,30 @@ fn global_kinds() {
     assert_eq!(global_kind("static struct { int x; } s;", &t), GlobalKind::Unsupported("struct { int x; }".into()));
 }
 
-fn golden(name: &str) -> String {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden").join(name);
-    std::fs::read_to_string(path).unwrap()
+fn golden_path(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden").join(name)
+}
+
+/// Compares `text` with a golden file. With SHIPM_UPDATE_GOLDEN set, writes
+/// the file instead: read the diff before you commit it.
+fn assert_golden(name: &str, text: &str) {
+    if std::env::var_os("SHIPM_UPDATE_GOLDEN").is_some() {
+        std::fs::write(golden_path(name), text).unwrap();
+    }
+    assert_eq!(text, std::fs::read_to_string(golden_path(name)).unwrap(), "{name}");
 }
 
 fn only_function(src: &str) -> CFunction {
     functions(src).unwrap().remove(0)
 }
 
+fn plan(src: &str, globals: &[Global]) -> Result<Plan, Unsupported> {
+    Plan::new(&only_function(src), globals, &Bounds::default(), &Typedefs::default())
+}
+
+/// The model checker's text for a function that always returns.
 fn gen(src: &str, globals: &[Global]) -> Result<String, Unsupported> {
-    generate(&only_function(src), globals, &Bounds::default(), &Typedefs::default())
+    plan(src, globals).map(|p| p.model(false))
 }
 
 #[test]
@@ -219,22 +233,22 @@ fn bounds_defaults() {
     assert_eq!(Bounds::default(), Bounds { unwind: 17, buf_len: 8, max_calls: 8 });
 }
 
+const SCALAR: &str = "int add(int a, unsigned b) { return a + b; }";
+const POINTER: &str = "int fill(uint8_t *buf, const char *name) { return 0; }";
+const FLOAT: &str = "double scale(double x, float k) { return x * k; }";
+
 #[test]
-fn golden_scalar() {
-    let out = gen("int add(int a, unsigned b) { return a + b; }", &[]).unwrap();
-    assert_eq!(out, golden("harness_scalar.c"));
+fn golden_model() {
+    for (name, src) in [("scalar", SCALAR), ("pointer", POINTER), ("float", FLOAT)] {
+        assert_golden(&format!("harness_{name}.c"), &gen(src, &[]).unwrap());
+    }
 }
 
 #[test]
-fn golden_pointer() {
-    let out = gen("int fill(uint8_t *buf, const char *name) { return 0; }", &[]).unwrap();
-    assert_eq!(out, golden("harness_pointer.c"));
-}
-
-#[test]
-fn golden_float() {
-    let out = gen("double scale(double x, float k) { return x * k; }", &[]).unwrap();
-    assert_eq!(out, golden("harness_float.c"));
+fn golden_replay() {
+    for (name, src) in [("scalar", SCALAR), ("pointer", POINTER), ("float", FLOAT)] {
+        assert_golden(&format!("replay_{name}.c"), &plan(src, &[]).unwrap().replay(Side::New));
+    }
 }
 
 fn global(name: &str, decl: &str, defined_in_old: bool, defined_in_new: bool) -> Global {
@@ -249,15 +263,56 @@ fn golden_global() {
         global("verbose", "extern int verbose;", false, false),
         global("limit", "static const int limit;", true, true),
     ];
-    let out = gen("int bump(int a) { return a; }", &globals).unwrap();
-    assert_eq!(out, golden("harness_global.c"));
+    let plan = plan("int bump(int a) { return a; }", &globals).unwrap();
+    assert_golden("harness_global.c", &plan.model(false));
+    assert_golden("replay_global_old.c", &plan.replay(Side::Old));
+    assert_golden("replay_global_new.c", &plan.replay(Side::New));
+}
+
+#[test]
+fn golden_ends() {
+    // A function that can end its run: the model runs the copies in either
+    // order.
+    assert_golden("harness_ends.c", &plan(SCALAR, &[]).unwrap().model(true));
+}
+
+#[test]
+fn a_replay_runs_one_version() {
+    let plan = plan(SCALAR, &[]).unwrap();
+    let (old, new) = (plan.replay(Side::Old), plan.replay(Side::New));
+    assert!(old.contains(" = add__shipm_old(shipm_in_0, shipm_in_1);\n"), "{old}");
+    assert!(!old.contains(" add("), "the old program never names the new version: {old}");
+    assert!(new.contains(" = add(shipm_in_0, shipm_in_1);\n") && !new.contains("__shipm_old"), "{new}");
+}
+
+#[test]
+fn a_renamed_parameter_goes_by_one_name_in_both_programs() {
+    let old = only_function("int count(const char *s, int n) { return 0; }");
+    let new = only_function("int count(char *text, int limit) { return 0; }");
+    let old = with_names_of(&old, &new);
+    assert_eq!(old.params[0].type_text, "const char *", "its types stay its own");
+    let text = |f: &CFunction, side| Plan::new(f, &[], &Bounds::default(), &Typedefs::default()).unwrap().replay(side);
+    for text in [text(&old, Side::Old), text(&new, Side::New)] {
+        assert!(text.contains("shipm_report_value(\"param.text\", "), "{text}");
+    }
+}
+
+#[test]
+fn generated_text_needs_no_preprocessor() {
+    // It is appended to a unit that is never preprocessed again.
+    let globals = [global("counter", "static int counter;", true, true)];
+    let plan =
+        plan("int f(struct s v, const char **p, const char *pe, double *d, int n) { return 0; }", &globals).unwrap();
+    for text in [plan.model(false), plan.model(true), plan.replay(Side::Old), plan.replay(Side::New)] {
+        assert!(!text.contains('#') && !text.contains("NULL") && !text.contains("SHIPM_"), "{text}");
+    }
 }
 
 #[test]
 fn struct_param_is_an_opaque_input() {
     let out = gen("int f(struct s v) { return 0; }", &[]).unwrap();
     // Bytes in, so a counterexample names them as bytes too.
-    assert!(out.contains("  SHIPM_INPUT_BUF(unsigned char, shipm_in_0, sizeof(struct s));\n"), "{out}");
+    assert!(out.contains("  unsigned char shipm_in_0[sizeof(struct s)];\n"), "{out}");
     assert!(out.contains("  struct s shipm_rec_0;\n"), "{out}");
     assert!(out.contains("  memcpy(&shipm_rec_0, shipm_in_0, sizeof shipm_rec_0);\n"), "{out}");
     assert!(out.contains("shipm_out_old = f__shipm_old(shipm_rec_0);"), "{out}");
@@ -278,38 +333,38 @@ fn struct_pointer_and_struct_return_unsupported() {
 fn cursor_with_end_pointer_shares_one_buffer() {
     let out = gen("unsigned dec(const char **p, const char *pe, unsigned a) { return a; }", &[]).unwrap();
     for line in [
-        "  SHIPM_INPUT_BUF(char, shipm_buf_0, 8);\n",
+        "  char shipm_buf_0[8];\n",
         "  const char *shipm_cur_0_old = shipm_buf_0_old;\n",
         "  const char *shipm_cur_0 = shipm_buf_0;\n",
-        "  SHIPM_INPUT(unsigned int, shipm_end_1);\n",
-        "  SHIPM_ASSUME(shipm_end_1 <= 8);\n",
-        "    shipm_out_old = dec__shipm_old(&shipm_cur_0_old, shipm_buf_0_old + shipm_end_1, shipm_in_2);\n",
-        "    shipm_out_new = dec(&shipm_cur_0, shipm_buf_0 + shipm_end_1, shipm_in_2);\n",
-        "    shipm_at_0_old = SHIPM_OFFSET(shipm_cur_0_old, shipm_buf_0_old, sizeof shipm_buf_0_old);\n",
-        "  SHIPM_CHECK(shipm_at_0_old == shipm_at_0, \"shipm.cursor.p\");\n",
-        "  SHIPM_CHECK(memcmp(shipm_buf_0_old, shipm_buf_0, sizeof shipm_buf_0) == 0, \"shipm.param.p\");\n",
+        "  unsigned int shipm_end_1;\n",
+        "  __CPROVER_assume(shipm_end_1 <= 8);\n",
+        "  shipm_out_old = dec__shipm_old(&shipm_cur_0_old, shipm_buf_0_old + shipm_end_1, shipm_in_2);\n",
+        "  shipm_out_new = dec(&shipm_cur_0, shipm_buf_0 + shipm_end_1, shipm_in_2);\n",
+        "  shipm_at_0_old = __CPROVER_same_object(shipm_cur_0_old, shipm_buf_0_old) ",
+        "  __CPROVER_assert(shipm_at_0_old == shipm_at_0, \"shipm.cursor.p\");\n",
+        "  __CPROVER_assert(memcmp(shipm_buf_0_old, shipm_buf_0, sizeof shipm_buf_0) == 0, \"shipm.param.p\");\n",
     ] {
         assert!(out.contains(line), "missing {line:?} in:\n{out}");
     }
-    assert!(!out.contains("SHIPM_ASSUME(shipm_buf_0[7] == 0)"), "an end pointer bounds the string: {out}");
+    assert!(!out.contains("__CPROVER_assume(shipm_buf_0[7] == 0)"), "an end pointer bounds the string: {out}");
 }
 
 #[test]
 fn cursor_without_end_reads_a_string() {
     let out = gen("int skip(char **s) { return 0; }", &[]).unwrap();
-    assert!(out.contains("  SHIPM_ASSUME(shipm_buf_0[7] == 0);\n"), "{out}");
+    assert!(out.contains("  __CPROVER_assume(shipm_buf_0[7] == 0);\n"), "{out}");
     assert!(out.contains("  char *shipm_cur_0 = shipm_buf_0;\n"), "{out}");
 }
 
 #[test]
 fn length_parameters_stay_within_their_buffer() {
     let out = gen("int put(char *buffer, unsigned long buffer_size, int v) { return v; }", &[]).unwrap();
-    assert!(out.contains("  SHIPM_ASSUME(shipm_in_1 <= 8);\n"), "{out}");
-    assert!(!out.contains("SHIPM_ASSUME(shipm_in_2"), "v is not a length: {out}");
+    assert!(out.contains("  __CPROVER_assume(shipm_in_1 <= 8);\n"), "{out}");
+    assert!(!out.contains("__CPROVER_assume(shipm_in_2"), "v is not a length: {out}");
     let out = gen("int sum(int n, const int *xs) { return n; }", &[]).unwrap();
-    assert!(out.contains("  SHIPM_ASSUME(shipm_in_0 >= 0 && shipm_in_0 <= 8);\n"), "{out}");
+    assert!(out.contains("  __CPROVER_assume(shipm_in_0 >= 0 && shipm_in_0 <= 8);\n"), "{out}");
     let out = gen("int fib(int n) { return n; }", &[]).unwrap();
-    assert!(!out.contains("SHIPM_ASSUME"), "no buffer, so n is not a length: {out}");
+    assert!(!out.contains("__CPROVER_assume"), "no buffer, so n is not a length: {out}");
 }
 
 #[test]
@@ -332,8 +387,8 @@ fn pointer_global_unsupported() {
 fn void_return_and_void_pointer() {
     let out = gen("void wipe(void *p) { }", &[]).unwrap();
     assert!(out.contains("void wipe__shipm_old(void *p);"));
-    assert!(out.contains("SHIPM_INPUT_BUF(unsigned char, shipm_buf_0, 8);"));
-    assert!(out.contains("    wipe__shipm_old(shipm_buf_0_old);\n"));
+    assert!(out.contains("  unsigned char shipm_buf_0[8];\n"));
+    assert!(out.contains("  wipe__shipm_old(shipm_buf_0_old);\n"));
     assert!(!out.contains("shipm_out_old"));
     assert!(!out.contains("\"shipm.return\""));
 }
@@ -342,10 +397,10 @@ fn void_return_and_void_pointer() {
 fn typedef_parameters_use_their_own_names() {
     let types = Typedefs::from_unit("typedef unsigned char u8;\ntypedef u8 *bytes;\n").unwrap();
     let f = only_function("u8 first(bytes b, u8 n) { return b[0] + n; }");
-    let out = generate(&f, &[], &Bounds::default(), &types).unwrap();
+    let out = Plan::new(&f, &[], &Bounds::default(), &types).unwrap().model(false);
     assert!(out.contains("u8 first__shipm_old(bytes b, u8 n);"));
-    assert!(out.contains("SHIPM_INPUT_BUF(u8, shipm_buf_0, 8);"));
-    assert!(out.contains("SHIPM_INPUT(u8, shipm_in_1);"));
+    assert!(out.contains("  u8 shipm_buf_0[8];\n"));
+    assert!(out.contains("  u8 shipm_in_1;\n"));
     assert!(out.contains("  u8 shipm_out_old;\n"));
 }
 
@@ -355,10 +410,8 @@ mod linux {
     use std::path::Path;
     use std::process::Command;
 
-    use shipm::harness::RUNTIME_H;
+    use shipm::stubs::StandIns;
 
-    const STUBS: &str = "void shipm_stubs_begin(void) {}\nint shipm_calls_equal(void) { return 1; }\n";
-    const REPLAY_MAIN: &str = "#define SHIPM_REPLAY_MAIN\n#include \"harness_runtime.h\"\n";
     /// The CBMC flags pinned by the Task 0 spike.
     const CBMC_FLAGS: &[&str] = &[
         "--function",
@@ -377,7 +430,8 @@ mod linux {
     ];
 
     struct Case {
-        golden: &'static str,
+        model: &'static str,
+        replays: [&'static str; 2],
         new_unit: &'static str,
         old_unit: &'static str,
     }
@@ -393,36 +447,50 @@ mod linux {
 
     const CASES: &[Case] = &[
         Case {
-            golden: "harness_scalar.c",
+            model: "harness_scalar.c",
+            replays: ["", "replay_scalar.c"],
             new_unit: "int add(int a, unsigned b) { return (a & 255) + (int)(b & 255); }\n",
             old_unit: "int add__shipm_old(int a, unsigned b) { return (a & 255) + (int)(b & 255); }\n",
         },
         Case {
-            golden: "harness_pointer.c",
-            new_unit: "#include <stdint.h>\nint fill(uint8_t *buf, const char *name) { buf[0] = (uint8_t)name[0]; return name[1]; }\n",
-            old_unit: "#include <stdint.h>\nint fill__shipm_old(uint8_t *buf, const char *name) { buf[0] = (uint8_t)name[0]; return name[1]; }\n",
+            model: "harness_pointer.c",
+            replays: ["", "replay_pointer.c"],
+            new_unit: "typedef unsigned char uint8_t;\nint fill(uint8_t *buf, const char *name) { buf[0] = (uint8_t)name[0]; return name[1]; }\n",
+            old_unit: "typedef unsigned char uint8_t;\nint fill__shipm_old(uint8_t *buf, const char *name) { buf[0] = (uint8_t)name[0]; return name[1]; }\n",
         },
         Case {
-            golden: "harness_float.c",
+            model: "harness_float.c",
+            replays: ["", "replay_float.c"],
             new_unit: "double scale(double x, float k) { return x * k; }\n",
             old_unit: "double scale__shipm_old(double x, float k) { return x * k; }\n",
         },
-        Case { golden: "harness_global.c", new_unit: GLOBAL_NEW, old_unit: GLOBAL_OLD },
+        Case {
+            model: "harness_global.c",
+            replays: ["replay_global_old.c", "replay_global_new.c"],
+            new_unit: GLOBAL_NEW,
+            old_unit: GLOBAL_OLD,
+        },
     ];
 
     fn golden(name: &str) -> String {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden").join(name);
-        fs::read_to_string(path).unwrap()
+        fs::read_to_string(super::golden_path(name)).unwrap()
     }
 
-    /// Writes the runtime, both units (the new one with the harness
-    /// appended), the stand-in hooks and the replay driver into `dir`.
-    fn lay_out(dir: &Path, new_unit: &str, old_unit: &str, harness: &str) {
-        fs::write(dir.join("harness_runtime.h"), RUNTIME_H).unwrap();
-        fs::write(dir.join("new.c"), format!("{new_unit}{harness}")).unwrap();
-        fs::write(dir.join("old.c"), old_unit).unwrap();
-        fs::write(dir.join("stubs.c"), STUBS).unwrap();
-        fs::write(dir.join("replay_main.c"), REPLAY_MAIN).unwrap();
+    /// Writes both units for the model checker into `dir`, the new one with
+    /// `model` and no stand-ins behind it.
+    fn lay_out(dir: &Path, new_unit: &str, old_unit: &str, model: &str) {
+        fs::write(dir.join("new.i"), format!("{new_unit}{model}{}", StandIns::none().model())).unwrap();
+        fs::write(dir.join("old.i"), old_unit).unwrap();
+    }
+
+    /// Builds the program that is `unit` with the golden `replay` text behind
+    /// it, and gives its folder.
+    fn replay_program(unit: &str, replay: &str) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("unit.i"), format!("{unit}{}{}", golden(replay), StandIns::none().replay())).unwrap();
+        let runtime = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/replay_runtime.c");
+        run(dir.path(), "gcc", &["-Wall", "-Werror", "-o", "replay", "unit.i", runtime.to_str().unwrap()]);
+        dir
     }
 
     fn run(dir: &Path, program: &str, args: &[&str]) -> std::process::Output {
@@ -440,10 +508,13 @@ mod linux {
     fn golden_compiles() {
         for case in CASES {
             let dir = tempfile::tempdir().unwrap();
-            lay_out(dir.path(), case.new_unit, case.old_unit, &golden(case.golden));
-            // C compilers only ever build the harness for replay.
-            run(dir.path(), "cc", &["-fsyntax-only", "-DSHIPM_REPLAY", "new.c"]);
-            run(dir.path(), "goto-cc", &["new.c", "old.c", "stubs.c", "-o", "h.goto"]);
+            lay_out(dir.path(), case.new_unit, case.old_unit, &golden(case.model));
+            run(dir.path(), "goto-cc", &["new.i", "old.i", "-o", "h.goto"]);
+            for (unit, replay) in [case.old_unit, case.new_unit].into_iter().zip(case.replays) {
+                if !replay.is_empty() {
+                    replay_program(unit, replay);
+                }
+            }
         }
     }
 
@@ -451,7 +522,7 @@ mod linux {
     fn cbmc_statuses(new_unit: &str) -> Vec<(String, String)> {
         let dir = tempfile::tempdir().unwrap();
         lay_out(dir.path(), new_unit, GLOBAL_OLD, &golden("harness_global.c"));
-        run(dir.path(), "goto-cc", &["new.c", "old.c", "stubs.c", "-o", "h.goto"]);
+        run(dir.path(), "goto-cc", &["new.i", "old.i", "-o", "h.goto"]);
         let out = Command::new("cbmc").arg("h.goto").args(CBMC_FLAGS).current_dir(dir.path()).output().unwrap();
         let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
         let results = json
@@ -506,12 +577,9 @@ mod linux {
         );
     }
 
-    fn replay(new_unit: &str, args: &[&str]) -> String {
-        let dir = tempfile::tempdir().unwrap();
-        lay_out(dir.path(), new_unit, GLOBAL_OLD, &golden("harness_global.c"));
-        run(dir.path(), "cc", &["-DSHIPM_REPLAY", "-o", "replay", "new.c", "old.c", "stubs.c", "replay_main.c"]);
-        let out = run(dir.path(), "./replay", args);
-        String::from_utf8(out.stdout).unwrap()
+    fn replay(unit: &str, golden: &str, args: &[&str]) -> String {
+        let dir = replay_program(unit, golden);
+        String::from_utf8(run(dir.path(), "./replay", args).stdout).unwrap()
     }
 
     const INPUTS: &[&str] = &[
@@ -521,41 +589,24 @@ mod linux {
         "shipm_init_verbose=09000000",
     ];
 
-    fn with_side(side: &str) -> Vec<&str> {
-        let mut args = vec![side];
-        args.extend_from_slice(INPUTS);
-        args
-    }
-
     #[test]
-    fn replay_prints_checks_and_values() {
-        let out = replay(GLOBAL_NEW, &with_side("both"));
+    fn each_program_prints_its_version_s_results() {
         // counter = 5 + 3 = 8; return 8 + 3 = 11; table[3] = verbose = 9.
-        assert!(out.contains("{\"value\":\"return.old\",\"hex\":\"0b000000\"}\n"), "{out}");
-        assert!(
-            out.contains("{\"value\":\"global.table.new\",\"hex\":\"00000000000000000000000009000000\"}\n"),
-            "{out}"
-        );
-        assert!(out.contains("{\"check\":\"shipm.return\",\"ok\":true}\n"), "{out}");
-        assert!(out.contains("{\"check\":\"shipm.global.counter\",\"ok\":true}\n"), "{out}");
-        assert!(out.ends_with("{\"stub_used\":false}\n{\"done\":true}\n"), "{out}");
-
-        let changed = replay(&GLOBAL_NEW.replace("(a & 7);", "(a & 7) + 1;"), &with_side("both"));
-        assert!(changed.contains("{\"check\":\"shipm.return\",\"ok\":false}\n"), "{changed}");
-        assert!(changed.contains("{\"check\":\"shipm.global.counter\",\"ok\":false}\n"), "{changed}");
+        let want = "{\"value\":\"return\",\"hex\":\"0b000000\"}\n\
+                    {\"value\":\"global.counter\",\"hex\":\"08000000\"}\n\
+                    {\"value\":\"global.table\",\"hex\":\"00000000000000000000000009000000\"}\n\
+                    {\"value\":\"global.verbose\",\"hex\":\"09000000\"}\n\
+                    {\"done\":true}\n";
+        assert_eq!(replay(GLOBAL_OLD, "replay_global_old.c", INPUTS), want);
+        assert_eq!(replay(GLOBAL_NEW, "replay_global_new.c", INPUTS), want);
+        let changed = GLOBAL_NEW.replace("(a & 7);", "(a & 7) + 1;");
+        let out = replay(&changed, "replay_global_new.c", INPUTS);
+        assert!(out.starts_with("{\"value\":\"return\",\"hex\":\"0c000000\"}\n"), "{out}");
     }
 
     #[test]
-    fn replay_of_one_side_runs_only_that_copy() {
-        let out = replay(GLOBAL_NEW, &with_side("new"));
-        assert!(out.contains("\"return.new\""), "{out}");
-        assert!(!out.contains("\"return.old\""), "{out}");
-        assert!(!out.contains("\"check\""), "checks need both copies: {out}");
-    }
-
-    #[test]
-    fn replay_reports_a_missing_input() {
-        let out = replay(GLOBAL_NEW, &["both", "shipm_in_0=03000000"]);
-        assert!(out.contains("{\"missing_input\":\"shipm_init_counter\"}\n"), "{out}");
+    fn a_missing_input_is_reported() {
+        let out = replay(GLOBAL_NEW, "replay_global_new.c", &INPUTS[..1]);
+        assert!(out.starts_with("{\"problem\":\"input shipm_init_counter missing\"}\n"), "{out}");
     }
 }

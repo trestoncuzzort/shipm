@@ -1,14 +1,16 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use anyhow::{anyhow, Result};
 use shipm::cbmc::{CbmcResult, Property, Status};
 use shipm::model::{InputValue, Outcome};
-use shipm::replay::{ReplayRun, Side};
+use shipm::replay::{Call, End, ReplayRun, Side};
 use shipm::verdict::{decide, deepen, unwind_schedule};
 
+/// A property, and for a failed one an input that names it: the property's
+/// id as hex, so that a canned replay can tell which input it was given.
 fn prop(id: &str, description: &str, function: &str, status: Status) -> Property {
     let inputs = if status == Status::Failure {
-        vec![InputValue { name: "shipm_in_0".into(), bytes_hex: format!("{:08x}", id.len()) }]
+        vec![InputValue { name: "shipm_in_0".into(), bytes_hex: hex::encode(id) }]
     } else {
         Vec::new()
     };
@@ -19,50 +21,89 @@ fn check(n: u32, description: &str, status: Status) -> Property {
     prop(&format!("shipm_harness.assertion.{n}"), description, "shipm_harness", status)
 }
 
+fn overflow() -> Property {
+    prop("f.overflow.3", "arithmetic overflow on signed + in g + a", "f", Status::Failure)
+}
+
 fn result(properties: Vec<Property>) -> CbmcResult {
     CbmcResult { properties, timed_out: false }
 }
 
-fn clean(failed: &[&str]) -> ReplayRun {
-    ReplayRun {
-        failed_checks: failed.iter().map(|s| s.to_string()).collect(),
-        finished: true,
-        old_return_hex: Some("0f000000".into()),
-        new_return_hex: Some("10000000".into()),
-        ..ReplayRun::default()
-    }
+fn run(end: End) -> ReplayRun {
+    ReplayRun { end, values: Vec::new(), calls: Vec::new(), problems: Vec::new() }
+}
+
+/// A run that returned `hex`.
+fn returned(hex: &str) -> ReplayRun {
+    ReplayRun { values: vec![("return".into(), hex.into())], ..run(End::Returned) }
 }
 
 fn crashed(sanitizer: &str) -> ReplayRun {
-    ReplayRun { sanitizer_error: Some(sanitizer.into()), ..ReplayRun::default() }
+    run(End::Crashed(sanitizer.into()))
 }
 
-/// Decides with canned replays: `answer` gets the property's id and the side.
+fn stopped(why: &str) -> ReplayRun {
+    run(End::Stopped(why.into()))
+}
+
+/// `run`, on a stand-in's answer.
+fn on_an_answer(run: ReplayRun) -> ReplayRun {
+    ReplayRun { calls: vec![Call { name: "ext".into(), args: vec![] }], ..run }
+}
+
+/// Decides with canned replays: `answer` gets the id of the property whose
+/// input it is given, and the side.
 fn decide_with(cbmc: &CbmcResult, answer: impl Fn(&str, Side) -> Result<ReplayRun>) -> (Outcome, Vec<(String, Side)>) {
     let calls = RefCell::new(Vec::new());
-    let replay = |p: &Property, side: Side| {
-        calls.borrow_mut().push((p.id.clone(), side));
-        answer(&p.id, side)
+    let replay = |inputs: &[InputValue], side: Side| {
+        let id = property_of(inputs);
+        calls.borrow_mut().push((id.clone(), side));
+        answer(&id, side)
     };
     let outcome = decide(cbmc, &[&replay], None);
     (outcome, calls.into_inner())
+}
+
+fn property_of(inputs: &[InputValue]) -> String {
+    String::from_utf8(hex::decode(&inputs[0].bytes_hex).unwrap()).unwrap()
+}
+
+/// What `decide` says when every input makes the two versions do this.
+fn decide_pair(cbmc: &CbmcResult, old: ReplayRun, new: ReplayRun) -> Outcome {
+    decide_with(cbmc, |_, side| Ok(if side == Side::Old { old.clone() } else { new.clone() })).0
 }
 
 /// Decides with two replays: first `library` (the real C library in place
 /// of stand-ins), then `stand_ins`.
 fn decide_with_two(
     cbmc: &CbmcResult,
-    library: impl Fn(&str, Side) -> Result<ReplayRun>,
-    stand_ins: impl Fn(&str, Side) -> Result<ReplayRun>,
+    library: impl Fn(Side) -> Result<ReplayRun>,
+    stand_ins: impl Fn(Side) -> Result<ReplayRun>,
 ) -> Outcome {
-    let first = |p: &Property, side: Side| library(&p.id, side);
-    let second = |p: &Property, side: Side| stand_ins(&p.id, side);
-    decide(cbmc, &[&first, &second], None)
+    decide(cbmc, &[&|_, side| library(side), &|_, side| stand_ins(side)], None)
 }
 
 fn no_replay(_: &str, _: Side) -> Result<ReplayRun> {
     panic!("nothing to replay")
 }
+
+fn is_not_reproduced(outcome: &Outcome) -> bool {
+    matches!(outcome, Outcome::Unknown { reason } if reason.starts_with("not reproduced: shipm_in_0 = "))
+}
+
+/// One property of each kind CBMC reports: a check of the harness, an end of
+/// one copy's run, and a safety check in either copy.
+fn every_kind() -> Vec<Property> {
+    vec![
+        check(1, "shipm.return", Status::Failure),
+        prop("shipm_assert_fail.assertion.1", "shipm.assert.new", "shipm_assert_fail", Status::Failure),
+        prop("shipm_assert_fail.assertion.2", "shipm.assert.old", "shipm_assert_fail", Status::Failure),
+        overflow(),
+        prop("f__shipm_old.overflow.1", "arithmetic overflow on signed +", "f__shipm_old", Status::Failure),
+    ]
+}
+
+const OVERFLOW: &str = "UndefinedBehaviorSanitizer: signed integer overflow (new.c:7)";
 
 #[test]
 fn no_failures_is_same_unbounded() {
@@ -81,41 +122,100 @@ fn only_bound_failures_is_same_bounded() {
 }
 
 #[test]
-fn reproduced_difference_is_changed() {
-    let failed = check(1, "shipm.return", Status::Failure);
-    let inputs = failed.inputs.clone();
-    let cbmc = result(vec![failed, check(2, "shipm.calls", Status::Success)]);
-    let (outcome, calls) = decide_with(&cbmc, |_, _| Ok(clean(&["shipm.return"])));
-    assert_eq!(
-        outcome,
-        Outcome::Changed {
-            checks: vec!["shipm.return".into()],
-            inputs,
-            old_return_hex: Some("0f000000".into()),
-            new_return_hex: Some("10000000".into()),
-            old_crashes: false,
-        }
-    );
-    assert_eq!(calls, vec![("shipm_harness.assertion.1".to_string(), Side::Both)]);
+fn both_return_and_differ_is_changed_whatever_the_property() {
+    for p in every_kind() {
+        let inputs = p.inputs.clone();
+        let outcome = decide_pair(&result(vec![p]), returned("0f000000"), returned("10000000"));
+        assert_eq!(
+            outcome,
+            Outcome::Changed {
+                checks: vec!["shipm.return".into()],
+                inputs,
+                old_return_hex: Some("0f000000".into()),
+                new_return_hex: Some("10000000".into()),
+                old_crashes: false,
+            }
+        );
+    }
+}
+
+#[test]
+fn old_returns_and_new_crashes_is_new_crash_whatever_the_property() {
+    for p in every_kind() {
+        let inputs = p.inputs.clone();
+        let outcome = decide_pair(&result(vec![p]), returned("00"), crashed(OVERFLOW));
+        assert_eq!(outcome, Outcome::NewCrash { inputs, sanitizer: OVERFLOW.into() });
+    }
+}
+
+#[test]
+fn neither_differs_is_not_reproduced_and_names_the_input() {
+    for p in every_kind() {
+        let want = format!("not reproduced: shipm_in_0 = {}", &p.inputs[0].bytes_hex[..24]);
+        let Outcome::Unknown { reason } = decide_pair(&result(vec![p]), returned("00"), returned("00")) else {
+            panic!("a proposal that does not replay is unknown")
+        };
+        assert!(reason.starts_with(&want), "{reason}");
+    }
+}
+
+#[test]
+fn a_reason_names_long_inputs_by_their_start() {
+    let input = |name: &str, bytes: usize| InputValue { name: name.into(), bytes_hex: "ab".repeat(bytes) };
+    let mut p = check(1, "shipm.return", Status::Failure);
+    p.inputs = vec![input("shipm_in_0", 4), input("shipm_init_table", 400)];
+    let same = |_: &[InputValue], _: Side| Ok(returned("00"));
+    let reason = |p: Property| match decide(&result(vec![p]), &[&same], None) {
+        Outcome::Unknown { reason } => reason,
+        other => panic!("{other:?}"),
+    };
+    let start = "ab".repeat(16);
+    assert_eq!(reason(p.clone()), format!("not reproduced: shipm_in_0 = abababab, shipm_init_table = {start}..."));
+    p.inputs = (0..8).map(|k| input(&format!("shipm_in_{k}"), 1)).collect();
+    assert!(reason(p.clone()).ends_with(", shipm_in_5 = ab, 2 more"), "{}", reason(p.clone()));
+    p.inputs = Vec::new();
+    assert_eq!(reason(p), "not reproduced: the function takes no input");
+}
+
+#[test]
+fn the_old_version_runs_again_before_a_finding_counts() {
+    let cbmc = result(vec![check(1, "shipm.return", Status::Failure)]);
+    let (_, calls) = decide_with(&cbmc, |_, side| Ok(returned(if side == Side::Old { "00" } else { "01" })));
+    let sides: Vec<Side> = calls.into_iter().map(|(_, side)| side).collect();
+    assert_eq!(sides, [Side::Old, Side::New, Side::Old]);
+}
+
+#[test]
+fn a_version_that_differs_from_itself_shows_nothing() {
+    // Code that reads the clock: every run gives another value.
+    let cbmc = result(vec![check(1, "shipm.return", Status::Failure)]);
+    let clock = Cell::new(0u8);
+    let (outcome, _) = decide_with(&cbmc, |_, _| {
+        clock.set(clock.get() + 1);
+        Ok(returned(&format!("{:02x}", clock.get())))
+    });
+    assert!(is_not_reproduced(&outcome), "{outcome:?}");
 }
 
 #[test]
 fn difference_that_needs_a_stand_in_is_conditional() {
     let failed = check(1, "shipm.return", Status::Failure);
-    let inputs = failed.inputs.clone();
+    let want = Outcome::Conditional { checks: vec!["shipm.return".into()], inputs: failed.inputs.clone() };
     let cbmc = result(vec![failed]);
-    let (outcome, _) = decide_with(&cbmc, |_, _| Ok(ReplayRun { stub_used: true, ..clean(&["shipm.return"]) }));
-    assert_eq!(outcome, Outcome::Conditional { checks: vec!["shipm.return".into()], inputs });
+    assert_eq!(decide_pair(&cbmc, on_an_answer(returned("00")), on_an_answer(returned("01"))), want);
+    // A call only one version makes is an answer the difference may rest on.
+    let Outcome::Conditional { checks, .. } = decide_pair(&cbmc, returned("00"), on_an_answer(returned("01"))) else {
+        panic!("the new version used an answer")
+    };
+    assert_eq!(checks, ["shipm.return", "shipm.calls"]);
 }
 
 #[test]
-fn unreproduced_difference_is_unknown() {
+fn a_doubtful_run_shows_nothing() {
     let cbmc = result(vec![check(1, "shipm.return", Status::Failure)]);
-    assert_eq!(decide_with(&cbmc, |_, _| Ok(clean(&[]))).0, Outcome::Unknown { reason: "not reproduced".into() });
-    // A replay that reports the check but had to guess an input proves nothing.
-    let doubtful =
-        |_: &str, _| Ok(ReplayRun { problems: vec!["input shipm_in_0 missing".into()], ..clean(&["shipm.return"]) });
-    assert_eq!(decide_with(&cbmc, doubtful).0, Outcome::Unknown { reason: "not reproduced".into() });
+    let doubtful = ReplayRun { problems: vec!["input shipm_in_0 missing".into()], ..returned("01") };
+    let outcome = decide_pair(&cbmc, returned("00"), doubtful);
+    assert!(is_not_reproduced(&outcome), "{outcome:?}");
 }
 
 #[test]
@@ -125,121 +225,101 @@ fn replay_error_is_unknown_with_its_reason() {
     assert_eq!(outcome, Outcome::Unknown { reason: "replay failed: gcc is missing".into() });
 }
 
-const OVERFLOW: &str = "UndefinedBehaviorSanitizer: signed integer overflow (new.c:7)";
-
-#[test]
-fn crash_only_in_the_new_copy_is_new_crash() {
-    let failed =
-        prop("f.pointer_dereference.5", "dereference failure: pointer outside object bounds", "f", Status::Failure);
-    let inputs = failed.inputs.clone();
-    let cbmc = result(vec![failed]);
-    let (outcome, calls) = decide_with(&cbmc, |_, side| {
-        Ok(if side == Side::New {
-            crashed("AddressSanitizer: stack-buffer-overflow in f (new.c:9)")
-        } else {
-            clean(&[])
-        })
-    });
-    assert_eq!(
-        outcome,
-        Outcome::NewCrash { inputs, sanitizer: "AddressSanitizer: stack-buffer-overflow in f (new.c:9)".into() }
-    );
-    let sides: Vec<Side> = calls.into_iter().map(|(_, side)| side).collect();
-    assert_eq!(sides, vec![Side::Old, Side::New]);
-}
-
 #[test]
 fn crash_in_both_copies_is_both_misbehave() {
-    let failed = prop("f.overflow.3", "arithmetic overflow on signed + in g + a", "f", Status::Failure);
-    let inputs = failed.inputs.clone();
-    let cbmc = result(vec![failed]);
-    let (outcome, _) = decide_with(&cbmc, |_, _| Ok(crashed(OVERFLOW)));
-    assert_eq!(outcome, Outcome::BothMisbehave { inputs, sanitizer: OVERFLOW.into() });
+    for p in every_kind() {
+        let inputs = p.inputs.clone();
+        let outcome = decide_pair(&result(vec![p]), crashed("UBSan: old"), crashed(OVERFLOW));
+        assert_eq!(outcome, Outcome::BothMisbehave { inputs, sanitizer: OVERFLOW.into() });
+    }
 }
 
 #[test]
 fn crash_only_in_the_old_copy_is_a_change_that_fixes_it() {
-    let failed = prop(
-        "f__shipm_old.overflow.1",
-        "arithmetic overflow on signed + in g__shipm_old + a",
-        "f__shipm_old",
-        Status::Failure,
-    );
+    // The words are the old program's own, whatever CBMC called the
+    // property, and without the suffix its functions carry.
+    for p in every_kind() {
+        let inputs = p.inputs.clone();
+        let old = crashed("AddressSanitizer: stack-buffer-overflow in f__shipm_old (old.c:9)");
+        assert_eq!(
+            decide_pair(&result(vec![p]), old, returned("10000000")),
+            Outcome::Changed {
+                checks: vec!["AddressSanitizer: stack-buffer-overflow in f (old.c:9)".into()],
+                inputs,
+                old_return_hex: None,
+                new_return_hex: Some("10000000".into()),
+                old_crashes: true,
+            }
+        );
+    }
+}
+
+#[test]
+fn an_assert_only_one_version_fails() {
+    let failed = check(1, "shipm.assert.new", Status::Failure);
     let inputs = failed.inputs.clone();
     let cbmc = result(vec![failed]);
-    let (outcome, _) = decide_with(&cbmc, |_, side| Ok(if side == Side::Old { crashed(OVERFLOW) } else { clean(&[]) }));
     assert_eq!(
-        outcome,
+        decide_pair(&cbmc, returned("00"), stopped("assert(n > 0)")),
+        Outcome::NewCrash { inputs: inputs.clone(), sanitizer: "assert(n > 0)".into() }
+    );
+    assert_eq!(
+        decide_pair(&cbmc, stopped("assert(n > 0)"), returned("00")),
         Outcome::Changed {
-            checks: vec!["arithmetic overflow on signed + in g + a".into()],
-            inputs,
+            checks: vec!["assert(n > 0)".into()],
+            inputs: inputs.clone(),
             old_return_hex: None,
-            new_return_hex: Some("10000000".into()),
+            new_return_hex: Some("00".into()),
             old_crashes: true,
         }
     );
-}
-
-/// A replay stopped at its time cap: it never finished, and no sanitizer
-/// stopped it.
-fn hung() -> ReplayRun {
-    ReplayRun { timed_out: true, ..ReplayRun::default() }
-}
-
-#[test]
-fn a_new_crash_needs_the_old_copy_to_finish() {
-    let cbmc = result(vec![prop("f.overflow.3", "arithmetic overflow", "f", Status::Failure)]);
-    let not_reproduced = Outcome::Unknown { reason: "not reproduced".into() };
-    let (outcome, _) = decide_with(&cbmc, |_, side| Ok(if side == Side::New { crashed(OVERFLOW) } else { hung() }));
-    assert_eq!(outcome, not_reproduced);
-    // An old copy that stopped short (abort, exit) did not finish either.
-    let (outcome, _) =
-        decide_with(&cbmc, |_, side| Ok(if side == Side::New { crashed(OVERFLOW) } else { ReplayRun::default() }));
-    assert_eq!(outcome, not_reproduced);
-    // The same holds when the crash needs a stand-in's answer.
-    let (outcome, _) = decide_with(&cbmc, |_, side| {
-        Ok(if side == Side::New { ReplayRun { stub_used: true, ..crashed(OVERFLOW) } } else { hung() })
-    });
-    assert_eq!(outcome, not_reproduced);
+    // Both end their run: they end alike.
+    let both = decide_pair(&cbmc, stopped("assert(n > 0)"), stopped("assert(n >= 0)"));
+    assert!(is_not_reproduced(&both), "{both:?}");
+    // An assert is no memory error: a sanitizer's report still counts.
+    let worse = decide_pair(&cbmc, stopped("assert(n > 0)"), crashed(OVERFLOW));
+    assert_eq!(worse, Outcome::NewCrash { inputs, sanitizer: OVERFLOW.into() });
+    let conditional = decide_pair(&cbmc, returned("00"), on_an_answer(stopped("die()")));
+    assert!(matches!(conditional, Outcome::Conditional { .. }), "{conditional:?}");
 }
 
 #[test]
-fn a_fix_needs_the_new_copy_to_finish() {
-    let cbmc = result(vec![prop("f__shipm_old.overflow.1", "arithmetic overflow", "f__shipm_old", Status::Failure)]);
-    let (outcome, _) = decide_with(&cbmc, |_, side| Ok(if side == Side::Old { crashed(OVERFLOW) } else { hung() }));
-    assert_eq!(outcome, Outcome::Unknown { reason: "not reproduced".into() });
+fn a_finding_needs_both_versions_to_settle() {
+    // A version stopped at its time cap, or cut short (abort, exit), says
+    // nothing about what it would have done.
+    let cbmc = result(vec![overflow()]);
+    for unsettled in [run(End::TimedOut), run(End::Cut("stopped before the end (exit status: 1)".into()))] {
+        for other in [crashed(OVERFLOW), on_an_answer(crashed(OVERFLOW)), returned("00"), stopped("die()")] {
+            for (old, new) in [(&unsettled, &other), (&other, &unsettled)] {
+                let outcome = decide_pair(&cbmc, old.clone(), new.clone());
+                assert!(is_not_reproduced(&outcome), "{old:?} {new:?}: {outcome:?}");
+            }
+        }
+    }
 }
 
 const DOUBT: &str = "structure s holds pointers, which shipm fills with arbitrary bytes, so a crash is not a finding";
 
 #[test]
 fn a_crash_is_not_a_finding_when_an_input_holds_arbitrary_pointers() {
-    let deref = || prop("f.pointer_dereference.1", "dereference failure: pointer invalid", "f", Status::Failure);
-    let cbmc = result(vec![deref()]);
-    let never = |_: &Property, _: Side| -> Result<ReplayRun> { panic!("a crash candidate is not replayed") };
-    assert_eq!(decide(&cbmc, &[&never], Some(DOUBT)), Outcome::Unknown { reason: DOUBT.into() });
+    let doubted = |cbmc: &CbmcResult, answer: &dyn Fn(&str, Side) -> ReplayRun| {
+        decide(cbmc, &[&|inputs, side| Ok(answer(&property_of(inputs), side))], Some(DOUBT))
+    };
+    for p in every_kind() {
+        let cbmc = result(vec![p]);
+        let one = |_: &str, side| if side == Side::New { crashed(OVERFLOW) } else { returned("00") };
+        assert_eq!(doubted(&cbmc, &one), Outcome::Unknown { reason: DOUBT.into() });
+        assert_eq!(doubted(&cbmc, &|_, _| crashed(OVERFLOW)), Outcome::Unknown { reason: DOUBT.into() });
+    }
 
-    // A difference both copies show on a clean run still counts.
-    let failed = check(1, "shipm.return", Status::Failure);
-    let inputs = failed.inputs.clone();
-    let cbmc = result(vec![failed, deref()]);
-    let clean_return = |_: &Property, _: Side| -> Result<ReplayRun> { Ok(clean(&["shipm.return"])) };
-    assert_eq!(
-        decide(&cbmc, &[&clean_return], Some(DOUBT)),
-        Outcome::Changed {
-            checks: vec!["shipm.return".into()],
-            inputs,
-            old_return_hex: Some("0f000000".into()),
-            new_return_hex: Some("10000000".into()),
-            old_crashes: false,
-        }
-    );
-}
-
-#[test]
-fn crash_that_does_not_replay_is_dropped() {
-    let cbmc = result(vec![prop("f.overflow.3", "arithmetic overflow", "f", Status::Failure)]);
-    assert_eq!(decide_with(&cbmc, |_, _| Ok(clean(&[]))).0, Outcome::Unknown { reason: "not reproduced".into() });
+    // A difference when both return still counts.
+    let cbmc = result(vec![check(1, "shipm.return", Status::Failure), overflow()]);
+    let outcome = doubted(&cbmc, &|id, side| match (id, side) {
+        ("f.overflow.3", Side::New) => crashed(OVERFLOW),
+        (_, Side::New) => returned("01"),
+        _ => returned("00"),
+    });
+    assert!(matches!(outcome, Outcome::Changed { old_crashes: false, .. }), "{outcome:?}");
 }
 
 #[test]
@@ -256,15 +336,12 @@ fn undecided_check_is_never_same() {
 
 #[test]
 fn precedence_new_crash_over_changed() {
-    let cbmc = result(vec![
-        check(1, "shipm.return", Status::Failure),
-        prop("f.pointer_dereference.5", "dereference failure", "f", Status::Failure),
-    ]);
+    let cbmc = result(vec![check(1, "shipm.return", Status::Failure), overflow()]);
     let (outcome, _) = decide_with(&cbmc, |id, side| {
         Ok(match (id, side) {
-            ("shipm_harness.assertion.1", _) => clean(&["shipm.return"]),
-            (_, Side::New) => crashed("AddressSanitizer: stack-buffer-overflow in f (new.c:9)"),
-            _ => clean(&[]),
+            (_, Side::Old) => returned("00"),
+            ("f.overflow.3", _) => crashed(OVERFLOW),
+            _ => returned("01"),
         })
     });
     assert!(matches!(outcome, Outcome::NewCrash { .. }), "{outcome:?}");
@@ -272,76 +349,74 @@ fn precedence_new_crash_over_changed() {
 
 #[test]
 fn precedence_changed_over_both_misbehave_over_conditional() {
-    let cbmc = result(vec![
-        check(1, "shipm.return", Status::Failure),
-        prop("f.overflow.3", "arithmetic overflow", "f", Status::Failure),
-    ]);
-    let changed_and_both =
-        |id: &str, _| Ok(if id == "f.overflow.3" { crashed(OVERFLOW) } else { clean(&["shipm.return"]) });
-    assert!(matches!(decide_with(&cbmc, changed_and_both).0, Outcome::Changed { .. }));
-    let conditional_and_both = |id: &str, _| {
-        Ok(if id == "f.overflow.3" {
-            crashed(OVERFLOW)
-        } else {
-            ReplayRun { stub_used: true, ..clean(&["shipm.return"]) }
-        })
+    let cbmc = result(vec![check(1, "shipm.return", Status::Failure), overflow()]);
+    let with_both = |other: [ReplayRun; 2]| {
+        let answer = |id: &str, side| {
+            let [old, new] = &other;
+            Ok(match (id, side) {
+                ("f.overflow.3", _) => crashed(OVERFLOW),
+                (_, Side::Old) => old.clone(),
+                _ => new.clone(),
+            })
+        };
+        decide_with(&cbmc, answer).0
     };
-    assert!(matches!(decide_with(&cbmc, conditional_and_both).0, Outcome::BothMisbehave { .. }));
+    assert!(matches!(with_both([returned("00"), returned("01")]), Outcome::Changed { .. }));
+    let conditional = [on_an_answer(returned("00")), on_an_answer(returned("01"))];
+    assert!(matches!(with_both(conditional), Outcome::BothMisbehave { .. }));
 }
 
 #[test]
 fn crash_that_needs_a_stand_in_is_conditional() {
-    let cbmc = result(vec![prop("f.pointer_dereference.1", "dereference failure", "f", Status::Failure)]);
-    let (outcome, _) = decide_with(&cbmc, |_, side| {
-        Ok(match side {
-            Side::New => {
-                ReplayRun { stub_used: true, ..crashed("AddressSanitizer: heap-buffer-overflow in f (new.c:9)") }
-            }
-            _ => clean(&[]),
-        })
-    });
+    let cbmc = result(vec![overflow()]);
+    let crash = "AddressSanitizer: heap-buffer-overflow in f (new.c:9)";
+    let outcome = decide_pair(&cbmc, returned("00"), on_an_answer(crashed(crash)));
     let Outcome::Conditional { checks, .. } = &outcome else { panic!("{outcome:?}") };
-    assert_eq!(checks, &vec!["AddressSanitizer: heap-buffer-overflow in f (new.c:9)".to_string()]);
+    assert_eq!(checks, &[crash]);
+    // An answer only the version that did not crash used changes nothing.
+    let outcome = decide_pair(&cbmc, on_an_answer(returned("00")), crashed(crash));
+    assert!(matches!(outcome, Outcome::NewCrash { .. }), "{outcome:?}");
 }
 
 #[test]
 fn crash_in_both_with_a_stand_in_is_conditional() {
-    let cbmc = result(vec![prop("f.overflow.1", "arithmetic overflow", "f", Status::Failure)]);
-    let (outcome, _) = decide_with(&cbmc, |_, _| Ok(ReplayRun { stub_used: true, ..crashed("UBSan: overflow") }));
+    let cbmc = result(vec![overflow()]);
+    let outcome = decide_pair(&cbmc, crashed("UBSan: overflow"), on_an_answer(crashed("UBSan: overflow")));
     assert!(matches!(outcome, Outcome::Conditional { .. }), "{outcome:?}");
+}
+
+/// Old returns 0; new returns 1.
+fn differ(side: Side) -> Result<ReplayRun> {
+    Ok(returned(if side == Side::Old { "00" } else { "01" }))
+}
+
+fn differ_on_an_answer(side: Side) -> Result<ReplayRun> {
+    differ(side).map(on_an_answer)
 }
 
 #[test]
 fn a_difference_the_library_replay_shows_is_changed() {
     let cbmc = result(vec![check(1, "shipm.return", Status::Failure)]);
-    let outcome = decide_with_two(
-        &cbmc,
-        |_, _| Ok(clean(&["shipm.return"])),
-        |_, _| panic!("the library replay already reproduced it"),
-    );
+    let outcome = decide_with_two(&cbmc, differ, |_| panic!("the library replay already reproduced it"));
     assert!(matches!(outcome, Outcome::Changed { old_crashes: false, .. }), "{outcome:?}");
 }
 
 #[test]
 fn a_difference_only_the_stand_ins_show_stays_conditional() {
     let cbmc = result(vec![check(1, "shipm.return", Status::Failure)]);
-    let outcome = decide_with_two(
-        &cbmc,
-        |_, _| Ok(clean(&[])),
-        |_, _| Ok(ReplayRun { stub_used: true, ..clean(&["shipm.return"]) }),
-    );
+    let outcome = decide_with_two(&cbmc, |_| Ok(returned("00")), differ_on_an_answer);
     assert!(matches!(outcome, Outcome::Conditional { .. }), "{outcome:?}");
 }
 
 #[test]
-fn one_replay_decides_both_sides_of_a_crash() {
-    let cbmc = result(vec![prop("f.overflow.1", "arithmetic overflow", "f", Status::Failure)]);
-    // The library replay crashes only the new copy; the stand-ins would crash
-    // both. The library's pair of runs decides.
+fn one_pair_of_programs_decides_both_sides_of_a_crash() {
+    let cbmc = result(vec![overflow()]);
+    // The library's programs crash only in the new version; the stand-ins'
+    // would crash in both. The library's pair of runs decides.
     let outcome = decide_with_two(
         &cbmc,
-        |_, side| Ok(if side == Side::New { crashed("UBSan: overflow") } else { clean(&[]) }),
-        |_, _| Ok(ReplayRun { stub_used: true, ..crashed("UBSan: overflow") }),
+        |side| Ok(if side == Side::New { crashed("UBSan: overflow") } else { returned("00") }),
+        |_| Ok(on_an_answer(crashed("UBSan: overflow"))),
     );
     assert!(matches!(outcome, Outcome::NewCrash { .. }), "{outcome:?}");
 }
@@ -349,11 +424,7 @@ fn one_replay_decides_both_sides_of_a_crash() {
 #[test]
 fn a_library_replay_error_falls_back_to_the_stand_ins() {
     let cbmc = result(vec![check(1, "shipm.return", Status::Failure)]);
-    let outcome = decide_with_two(
-        &cbmc,
-        |_, _| Err(anyhow!("timed out")),
-        |_, _| Ok(ReplayRun { stub_used: true, ..clean(&["shipm.return"]) }),
-    );
+    let outcome = decide_with_two(&cbmc, |_| Err(anyhow!("timed out")), differ_on_an_answer);
     assert!(matches!(outcome, Outcome::Conditional { .. }), "{outcome:?}");
 }
 
@@ -437,7 +508,8 @@ fn an_unconfirmed_difference_looks_deeper() {
 #[cfg(target_os = "linux")]
 mod common;
 
-/// CBMC, the sanitizer replay and the rules together, on the spike's programs.
+/// CBMC, the two replay programs and the rules together, on the spike's
+/// programs.
 #[cfg(target_os = "linux")]
 mod linux {
     use super::common;
@@ -445,18 +517,21 @@ mod linux {
 
     use shipm::cbmc;
     use shipm::harness::Bounds;
-    use shipm::model::Outcome;
-    use shipm::replay;
+    use shipm::model::{InputValue, Outcome};
+    use shipm::replay::{self, Side};
     use shipm::tools::Toolchain;
     use shipm::verdict::decide;
 
     fn outcome(variant: u32) -> Outcome {
-        let dir = common::spike_dir(variant);
+        let pair = common::spike(variant);
         let tc = Toolchain::detect().unwrap();
-        let files = common::spike_files();
-        let found = cbmc::run(&tc, dir.path(), &files, &Bounds::default(), Duration::from_secs(300)).unwrap();
-        let bin = replay::build(&tc, dir.path(), &files, Duration::from_secs(120)).unwrap();
-        decide(&found, &[&|p, side| replay::run(&tc, &bin, &p.inputs, side, Duration::from_secs(60), 4096)], None)
+        let files = common::model_files();
+        let found = cbmc::run(&tc, &pair.model_dir(), &files, &Bounds::default(), Duration::from_secs(300)).unwrap();
+        let programs = pair.programs(&tc);
+        let run = |inputs: &[InputValue], side: Side| {
+            replay::run(&tc, programs.get(side, Duration::from_secs(120))?, inputs, Duration::from_secs(60), 4096)
+        };
+        decide(&found, &[&run], None)
     }
 
     #[test]

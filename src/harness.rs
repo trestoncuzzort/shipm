@@ -1,19 +1,23 @@
-//! The differential harness: C text appended to the new unit that calls the
-//! old copy and the new copy on the same inputs and compares what they did.
+//! The generated C that calls a changed function.
 //!
-//! The harness is written once and built two ways (see `harness_runtime.h`):
-//! for the model checker, where its inputs are any value, and for replay,
-//! where they are concrete bytes from a counterexample.
+//! A [`Plan`] says what to call it with and what to look at afterwards. Two
+//! kinds of text come from it. The *model* goes to the model checker: it calls
+//! the old and the new version on the same inputs, which are any value, and
+//! asserts that they did the same. The *replay* goes into a real program: it
+//! calls one version on the bytes of a counterexample and reports what that
+//! version did (see `replay_runtime.c`), so the old and the new version never
+//! share a program.
+//!
+//! Both are appended to a unit that is already preprocessed and is never
+//! preprocessed again, so they hold no `#include`, no macro and no name that
+//! only a header defines.
 
 use std::fmt::Write as _;
 
 use crate::ctypes::{declare, global_kind, is_length_name, is_unsigned, unqualified, GlobalKind, Kind, Typedefs};
 use crate::model::{CFunction, Unsupported};
 use crate::rename::OLD_SUFFIX;
-
-/// The runtime every harness includes, written beside it as
-/// `harness_runtime.h`.
-pub const RUNTIME_H: &str = include_str!("harness_runtime.h");
+use crate::replay::Side;
 
 /// The limits a check runs within; "same" is only ever claimed within them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -40,16 +44,17 @@ pub struct Global {
     pub name: String,
     /// A declaration of it standing alone, from the new unit.
     pub decl: String,
-    /// Whether each unit defines it; the harness defines it for a side
+    /// Whether each unit defines it; the generated text defines it for a side
     /// whose unit only declares it `extern`.
     pub defined_in_old: bool,
     pub defined_in_new: bool,
 }
 
+#[derive(Debug, Clone)]
 enum Arg {
-    /// One input passed by value to both copies: an integer or a float.
-    /// Nothing to compare after the call.
-    Scalar { c_type: String },
+    /// An integer or a float passed by value. Nothing to compare after the
+    /// call. `length`: an integer named like a length, beside a buffer.
+    Scalar { c_type: String, length: bool },
     /// A structure or union passed by value, read as bytes (CBMC then
     /// names a counterexample's bytes, not its members) and copied in.
     Record { c_type: String },
@@ -63,6 +68,13 @@ enum Arg {
     /// A pointer right after a cursor, of the same element type: the end of
     /// the cursor's buffer, at offset input `shipm_end_<k>` from its start.
     End { cursor: usize },
+}
+
+/// What a function returns, when it returns something.
+#[derive(Debug, Clone)]
+struct Returned {
+    c_type: String,
+    float: bool,
 }
 
 /// The element type a buffer of `elem` is made of: bytes for `void`.
@@ -119,266 +131,395 @@ fn param_list(f: &CFunction) -> String {
     params.join(", ")
 }
 
-/// The harness for `f`. Parameters that are integers or floats get one
-/// shared input each, pointers to them a buffer per copy with the same
-/// starting bytes; tracked globals start from the same value in both
-/// copies. After both copies run, the return values, the buffers, the
-/// tracked globals and the outside calls are compared.
-pub fn generate(f: &CFunction, globals: &[Global], bounds: &Bounds, types: &Typedefs) -> Result<String, Unsupported> {
-    generate_with(f, globals, bounds, types, false)
+/// `old` with the parameter names of `new`. The two may name a parameter
+/// differently, and a result must go by one name in both programs; every type
+/// stays the old version's own.
+pub fn with_names_of(old: &CFunction, new: &CFunction) -> CFunction {
+    let mut old = old.clone();
+    for (p, q) in old.params.iter_mut().zip(&new.params) {
+        p.name.clone_from(&q.name);
+    }
+    old
 }
 
-/// [`generate`], for a function that reaches `assert` when `asserts` is
-/// set. A failed assert ends a copy's run (`shipm_assert_fail`), so the
-/// harness runs the copies in either order, chosen by the input
-/// `shipm_new_first`: an assert only the copy that runs second fails, on an
-/// input the first returned from, is a finding (a new crash with the old copy
-/// first, a fix with the new one first). Inputs on which both fail an assert
-/// end both runs alike.
-pub fn generate_with(
-    f: &CFunction,
-    globals: &[Global],
-    bounds: &Bounds,
-    types: &Typedefs,
-    asserts: bool,
-) -> Result<String, Unsupported> {
-    let n = bounds.buf_len;
-    let mut args = Vec::new();
-    for (k, p) in f.params.iter().enumerate() {
-        if p.type_text == "..." {
-            return Err(Unsupported("variadic parameters".into()));
-        }
-        let label = if p.name.is_empty() { format!("p{k}") } else { p.name.clone() };
-        let arg = match types.classify(&p.type_text) {
-            Kind::Int { c_type } | Kind::Float { c_type } => Arg::Scalar { c_type },
-            Kind::Record { c_type } => Arg::Record { c_type },
-            Kind::Ptr { elem } => {
-                let elem = buffer_elem(&elem);
-                match args.last_mut() {
-                    // The end of the cursor's buffer: the cursor needs no
-                    // final zero then.
-                    Some(Arg::Cursor { elem: cursor_elem, nul, .. }) if *cursor_elem == elem => {
-                        *nul = false;
-                        Arg::End { cursor: k - 1 }
+/// How to call one function and what to compare afterwards. Integers and
+/// floats are one input each; a pointer to them gets a buffer; the tracked
+/// globals start from an input each. What the function returned, its buffers,
+/// the tracked globals and its outside calls are its results.
+#[derive(Debug, Clone)]
+pub struct Plan {
+    name: String,
+    /// The return type and the parameters as the definition writes them.
+    return_type: String,
+    params: String,
+    args: Vec<Arg>,
+    returned: Option<Returned>,
+    tracked: Vec<Global>,
+    bounds: Bounds,
+}
+
+impl Plan {
+    /// The plan for `f`, whose types are read from its own unit (`types`).
+    /// `globals` are the file-scope variables either version reaches.
+    pub fn new(f: &CFunction, globals: &[Global], bounds: &Bounds, types: &Typedefs) -> Result<Plan, Unsupported> {
+        let mut args = Vec::new();
+        for (k, p) in f.params.iter().enumerate() {
+            if p.type_text == "..." {
+                return Err(Unsupported("variadic parameters".into()));
+            }
+            let label = if p.name.is_empty() { format!("p{k}") } else { p.name.clone() };
+            let arg = match types.classify(&p.type_text) {
+                Kind::Int { c_type } => Arg::Scalar { c_type, length: is_length_name(&p.name) },
+                Kind::Float { c_type } => Arg::Scalar { c_type, length: false },
+                Kind::Record { c_type } => Arg::Record { c_type },
+                Kind::Ptr { elem } => {
+                    let elem = buffer_elem(&elem);
+                    match args.last_mut() {
+                        // The end of the cursor's buffer: the cursor needs no
+                        // final zero then.
+                        Some(Arg::Cursor { elem: cursor_elem, nul, .. }) if *cursor_elem == elem => {
+                            *nul = false;
+                            Arg::End { cursor: k - 1 }
+                        }
+                        _ => Arg::Buffer { nul: elem == "char", elem, label },
                     }
-                    _ => Arg::Buffer { nul: elem == "char", elem, label },
+                }
+                Kind::Cursor { elem } => {
+                    let elem = buffer_elem(&elem);
+                    Arg::Cursor { nul: elem == "char", elem, label, decl_type: p.type_text.clone() }
+                }
+                Kind::Void | Kind::Unsupported(_) => {
+                    return Err(Unsupported(format!("parameter {label}: {}", p.type_text)));
+                }
+            };
+            args.push(arg);
+        }
+        // An integer named like a length (n, len, size...) stays within the
+        // buffers, so the function never reads past them because of it.
+        // Without a buffer it is a number like any other.
+        if !args.iter().any(|a| matches!(a, Arg::Buffer { .. } | Arg::Cursor { .. })) {
+            for arg in &mut args {
+                if let Arg::Scalar { length, .. } = arg {
+                    *length = false;
                 }
             }
-            Kind::Cursor { elem } => {
-                let elem = buffer_elem(&elem);
-                Arg::Cursor { nul: elem == "char", elem, label, decl_type: p.type_text.clone() }
-            }
-            Kind::Void | Kind::Unsupported(_) => {
-                return Err(Unsupported(format!("parameter {label}: {}", p.type_text)));
-            }
+        }
+        let returned = match types.classify(&f.return_type) {
+            Kind::Int { c_type } => Some(Returned { c_type, float: false }),
+            Kind::Float { c_type } => Some(Returned { c_type, float: true }),
+            Kind::Void => None,
+            _ => return Err(Unsupported(format!("return type {}", f.return_type))),
         };
-        args.push(arg);
-    }
-    // An integer named like a length (n, len, size...) stays within the
-    // buffers, so the function never reads past them because of it.
-    let has_buffer = args.iter().any(|a| matches!(a, Arg::Buffer { .. } | Arg::Cursor { .. }));
-    let lengths: Vec<(usize, bool)> = f
-        .params
-        .iter()
-        .enumerate()
-        .filter(|_| has_buffer)
-        .filter_map(|(k, p)| match types.classify(&p.type_text) {
-            Kind::Int { c_type } if is_length_name(&p.name) => Some((k, is_unsigned(&c_type))),
-            _ => None,
+        let mut tracked = Vec::new();
+        for g in globals {
+            match global_kind(&g.decl, types) {
+                GlobalKind::Tracked => tracked.push(g.clone()),
+                GlobalKind::Constant => {}
+                GlobalKind::Unsupported(why) => return Err(Unsupported(format!("global {}: {why}", g.name))),
+            }
+        }
+        Ok(Plan {
+            name: f.name.clone(),
+            return_type: f.return_type.clone(),
+            params: param_list(f),
+            args,
+            returned,
+            tracked,
+            bounds: *bounds,
         })
-        .collect();
-    let ret = types.classify(&f.return_type);
-    let out_type = match &ret {
-        Kind::Int { c_type } | Kind::Float { c_type } => Some(c_type.clone()),
-        Kind::Void => None,
-        _ => return Err(Unsupported(format!("return type {}", f.return_type))),
-    };
-    let mut tracked = Vec::new();
-    for g in globals {
-        match global_kind(&g.decl, types) {
-            GlobalKind::Tracked => tracked.push(g),
-            GlobalKind::Constant => {}
-            GlobalKind::Unsupported(why) => return Err(Unsupported(format!("global {}: {why}", g.name))),
+    }
+
+    /// What must hold of argument `k`'s input for it to be tried at all.
+    fn assumption(&self, k: usize) -> Option<String> {
+        let n = self.bounds.buf_len;
+        match &self.args[k] {
+            Arg::Scalar { c_type, length: true } if is_unsigned(c_type) => Some(format!("shipm_in_{k} <= {n}")),
+            Arg::Scalar { length: true, .. } => Some(format!("shipm_in_{k} >= 0 && shipm_in_{k} <= {n}")),
+            Arg::Buffer { nul: true, .. } | Arg::Cursor { nul: true, .. } => {
+                Some(format!("shipm_buf_{k}[{}] == 0", n.saturating_sub(1)))
+            }
+            Arg::End { .. } => Some(format!("shipm_end_{k} <= {n}")),
+            _ => None,
         }
     }
 
-    let mut s = String::new();
-    s.push('\n');
-    let _ = writeln!(
-        s,
-        "/* shipm: differential harness for {} (generated; the old copy is renamed with {OLD_SUFFIX}) */",
-        f.name
-    );
-    s.push_str("#include \"harness_runtime.h\"\nint shipm_side;\nint shipm_stub_used;\n");
-    if asserts {
-        s.push_str("int shipm_second;\n");
-    }
-    let _ = writeln!(s, "{} {}{OLD_SUFFIX}({});", f.return_type, f.name, param_list(f));
-    for g in &tracked {
-        let name = &g.name;
-        if !g.defined_in_new {
-            let _ = writeln!(s, "__typeof__({name}) {name};");
-        }
-        let storage = if g.defined_in_old { "extern " } else { "" };
-        let _ = writeln!(s, "{storage}__typeof__({name}) {name}{OLD_SUFFIX};");
+    /// The call of one version. `suffix` ends that version's names, and
+    /// `buf_suffix` the names of its own buffers.
+    fn call(&self, suffix: &str, buf_suffix: &str) -> String {
+        let args: Vec<String> = self
+            .args
+            .iter()
+            .enumerate()
+            .map(|(k, arg)| match arg {
+                Arg::Scalar { .. } => format!("shipm_in_{k}"),
+                Arg::Record { .. } => format!("shipm_rec_{k}"),
+                Arg::Buffer { .. } => format!("shipm_buf_{k}{buf_suffix}"),
+                Arg::Cursor { .. } => format!("&shipm_cur_{k}{buf_suffix}"),
+                Arg::End { cursor } => format!("shipm_buf_{cursor}{buf_suffix} + shipm_end_{k}"),
+            })
+            .collect();
+        format!("{}{suffix}({})", self.name, args.join(", "))
     }
 
-    s.push_str("\nvoid shipm_harness(void)\n{\n");
-    for (k, arg) in args.iter().enumerate() {
-        match arg {
-            Arg::Scalar { c_type } => {
-                let _ = writeln!(s, "  SHIPM_INPUT({c_type}, shipm_in_{k});");
-                if let Some((_, unsigned)) = lengths.iter().find(|(j, _)| *j == k) {
-                    if *unsigned {
-                        let _ = writeln!(s, "  SHIPM_ASSUME(shipm_in_{k} <= {n});");
-                    } else {
-                        let _ = writeln!(s, "  SHIPM_ASSUME(shipm_in_{k} >= 0 && shipm_in_{k} <= {n});");
-                    }
-                }
-            }
-            Arg::Buffer { elem, nul, .. } | Arg::Cursor { elem, nul, .. } => {
-                let _ = writeln!(s, "  SHIPM_INPUT_BUF({elem}, shipm_buf_{k}, {n});");
-                if *nul {
-                    let _ = writeln!(s, "  SHIPM_ASSUME(shipm_buf_{k}[{}] == 0);", n.saturating_sub(1));
-                }
-                let _ = writeln!(s, "  {elem} shipm_buf_{k}_old[{n}];");
-                if let Arg::Cursor { decl_type, .. } = arg {
-                    let _ = writeln!(
-                        s,
-                        "  {} = shipm_buf_{k}_old;",
-                        cursor_local(decl_type, &format!("shipm_cur_{k}_old"))
-                    );
-                    let _ = writeln!(s, "  {} = shipm_buf_{k};", cursor_local(decl_type, &format!("shipm_cur_{k}")));
-                }
-            }
-            Arg::End { .. } => {
-                let _ = writeln!(s, "  SHIPM_INPUT(unsigned int, shipm_end_{k});");
-                let _ = writeln!(s, "  SHIPM_ASSUME(shipm_end_{k} <= {n});");
-            }
-            Arg::Record { c_type } => {
-                let _ = writeln!(s, "  SHIPM_INPUT_BUF(unsigned char, shipm_in_{k}, sizeof({c_type}));");
-                let _ = writeln!(s, "  {c_type} shipm_rec_{k};");
-                let _ = writeln!(s, "  memcpy(&shipm_rec_{k}, shipm_in_{k}, sizeof shipm_rec_{k});");
-            }
-        }
-    }
-    for g in &tracked {
-        let _ = writeln!(s, "  SHIPM_INPUT(__typeof__({0}), shipm_init_{0});", g.name);
-    }
-    if let Some(t) = &out_type {
-        let _ = writeln!(s, "  {t} shipm_out_old;\n  {t} shipm_out_new;");
-    }
-    for (k, arg) in args.iter().enumerate() {
-        if let Arg::Cursor { .. } = arg {
-            let _ = writeln!(s, "  long shipm_at_{k}_old;\n  long shipm_at_{k};");
-        }
-    }
-    for (k, arg) in args.iter().enumerate() {
-        if let Arg::Buffer { .. } | Arg::Cursor { .. } = arg {
-            let _ = writeln!(s, "  memcpy(shipm_buf_{k}_old, shipm_buf_{k}, sizeof shipm_buf_{k});");
-        }
-    }
-    for g in &tracked {
-        let name = &g.name;
-        let _ = writeln!(s, "  memcpy(&{name}{OLD_SUFFIX}, &shipm_init_{name}, sizeof {name});");
-        let _ = writeln!(s, "  memcpy(&{name}, &shipm_init_{name}, sizeof {name});");
-    }
-    s.push_str("  shipm_stubs_begin();\n");
-    if asserts {
-        // The new copy first: an assert the old copy then fails is a fix.
-        // Nothing else is compared in this order.
-        s.push_str("  SHIPM_INPUT(unsigned char, shipm_new_first);\n  if (shipm_new_first) {\n");
-        run_side(&mut s, Copy::New, f, &args, out_type.is_some(), &tracked);
-        s.push_str("  shipm_second = 1;\n");
-        run_side(&mut s, Copy::Old, f, &args, out_type.is_some(), &tracked);
-        s.push_str("  return;\n  }\n");
-    }
-    run_side(&mut s, Copy::Old, f, &args, out_type.is_some(), &tracked);
-    if asserts {
-        s.push_str("  shipm_second = 1;\n");
-    }
-    run_side(&mut s, Copy::New, f, &args, out_type.is_some(), &tracked);
-
-    match ret {
-        Kind::Int { .. } => s.push_str("  SHIPM_CHECK(shipm_out_old == shipm_out_new, \"shipm.return\");\n"),
-        Kind::Float { .. } => {
-            s.push_str("  SHIPM_CHECK(SHIPM_EQ_FP(shipm_out_old, shipm_out_new), \"shipm.return\");\n")
-        }
-        _ => {}
-    }
-    for (k, arg) in args.iter().enumerate() {
-        if let Arg::Buffer { label, .. } | Arg::Cursor { label, .. } = arg {
-            let _ = writeln!(
-                s,
-                "  SHIPM_CHECK(memcmp(shipm_buf_{k}_old, shipm_buf_{k}, sizeof shipm_buf_{k}) == 0, \"shipm.param.{label}\");"
-            );
-        }
-        if let Arg::Cursor { label, .. } = arg {
-            let _ = writeln!(s, "  SHIPM_CHECK(shipm_at_{k}_old == shipm_at_{k}, \"shipm.cursor.{label}\");");
-        }
-    }
-    for g in &tracked {
-        let name = &g.name;
+    /// The text for the model checker, for the end of the new unit: both
+    /// versions run on the same inputs, which are locals nothing assigns
+    /// (CBMC tries every value), and each result is asserted to be equal.
+    ///
+    /// `ends`: the function can end its run without returning (a failed
+    /// `assert`, a call that does not return). Such an end ends the path, so
+    /// the versions then run in either order, chosen by the input
+    /// `shipm_new_first`: an end only the version that runs second reaches,
+    /// on an input the first returned from, is worth a replay. Inputs on
+    /// which both end end both runs alike.
+    pub fn model(&self, ends: bool) -> String {
+        let n = self.bounds.buf_len;
+        let mut s = String::new();
+        s.push('\n');
         let _ = writeln!(
             s,
-            "  SHIPM_CHECK(memcmp(&{name}{OLD_SUFFIX}, &{name}, sizeof {name}) == 0, \"shipm.global.{name}\");"
+            "/* shipm: differential harness for {} (generated; the old copy is renamed with {OLD_SUFFIX}) */",
+            self.name
         );
+        let _ = writeln!(s, "void *memcpy(void *, const void *, {SIZE});");
+        let _ = writeln!(s, "int memcmp(const void *, const void *, {SIZE});");
+        s.push_str("void shipm_stubs_begin(void);\nint shipm_calls_equal(void);\n");
+        s.push_str("/* 0 while the old copy runs, 1 while the new copy runs. */\nint shipm_side;\n");
+        if ends {
+            s.push_str("/* 1 while the copy that runs second runs. */\nint shipm_second;\n");
+        }
+        let _ = writeln!(s, "{} {}{OLD_SUFFIX}({});", self.return_type, self.name, self.params);
+        for g in &self.tracked {
+            let name = &g.name;
+            if !g.defined_in_new {
+                let _ = writeln!(s, "__typeof__({name}) {name};");
+            }
+            let storage = if g.defined_in_old { "extern " } else { "" };
+            let _ = writeln!(s, "{storage}__typeof__({name}) {name}{OLD_SUFFIX};");
+        }
+
+        s.push_str("\nvoid shipm_harness(void)\n{\n");
+        for (k, arg) in self.args.iter().enumerate() {
+            match arg {
+                Arg::Scalar { c_type, .. } => {
+                    let _ = writeln!(s, "  {c_type} shipm_in_{k};");
+                }
+                Arg::Buffer { elem, .. } | Arg::Cursor { elem, .. } => {
+                    let _ = writeln!(s, "  {elem} shipm_buf_{k}[{n}];");
+                }
+                Arg::End { .. } => {
+                    let _ = writeln!(s, "  unsigned int shipm_end_{k};");
+                }
+                Arg::Record { c_type } => {
+                    let _ = writeln!(s, "  unsigned char shipm_in_{k}[sizeof({c_type})];");
+                    let _ = writeln!(s, "  {c_type} shipm_rec_{k};");
+                    let _ = writeln!(s, "  memcpy(&shipm_rec_{k}, shipm_in_{k}, sizeof shipm_rec_{k});");
+                }
+            }
+            if let Some(holds) = self.assumption(k) {
+                let _ = writeln!(s, "  __CPROVER_assume({holds});");
+            }
+            if let Arg::Buffer { elem, .. } | Arg::Cursor { elem, .. } = arg {
+                let _ = writeln!(s, "  {elem} shipm_buf_{k}_old[{n}];");
+            }
+            if let Arg::Cursor { decl_type, .. } = arg {
+                for copy in ["_old", ""] {
+                    let local = cursor_local(decl_type, &format!("shipm_cur_{k}{copy}"));
+                    let _ = writeln!(s, "  {local} = shipm_buf_{k}{copy};");
+                }
+            }
+        }
+        for g in &self.tracked {
+            let _ = writeln!(s, "  __typeof__({0}) shipm_init_{0};", g.name);
+        }
+        if let Some(r) = &self.returned {
+            let _ = writeln!(s, "  {0} shipm_out_old;\n  {0} shipm_out_new;", r.c_type);
+        }
+        for (k, arg) in self.args.iter().enumerate() {
+            if let Arg::Cursor { .. } = arg {
+                let _ = writeln!(s, "  long shipm_at_{k}_old;\n  long shipm_at_{k};");
+            }
+        }
+        for (k, arg) in self.args.iter().enumerate() {
+            if let Arg::Buffer { .. } | Arg::Cursor { .. } = arg {
+                let _ = writeln!(s, "  memcpy(shipm_buf_{k}_old, shipm_buf_{k}, sizeof shipm_buf_{k});");
+            }
+        }
+        for Global { name, .. } in &self.tracked {
+            let _ = writeln!(s, "  memcpy(&{name}{OLD_SUFFIX}, &shipm_init_{name}, sizeof {name});");
+            let _ = writeln!(s, "  memcpy(&{name}, &shipm_init_{name}, sizeof {name});");
+        }
+        s.push_str("  shipm_stubs_begin();\n");
+        if ends {
+            // The new copy first: an end only the old copy then reaches is a
+            // fix. Nothing else is compared in this order.
+            s.push_str("  unsigned char shipm_new_first;\n  if (shipm_new_first) {\n");
+            self.model_run(&mut s, Side::New);
+            s.push_str("  shipm_second = 1;\n");
+            self.model_run(&mut s, Side::Old);
+            s.push_str("  return;\n  }\n");
+        }
+        self.model_run(&mut s, Side::Old);
+        if ends {
+            s.push_str("  shipm_second = 1;\n");
+        }
+        self.model_run(&mut s, Side::New);
+
+        let mut check = |holds: String, id: String| {
+            let _ = writeln!(s, "  __CPROVER_assert({holds}, \"shipm.{id}\");");
+        };
+        match &self.returned {
+            Some(r) if r.float => check(equal_floats("shipm_out_old", "shipm_out_new"), "return".into()),
+            Some(_) => check("shipm_out_old == shipm_out_new".into(), "return".into()),
+            None => {}
+        }
+        for (k, arg) in self.args.iter().enumerate() {
+            if let Arg::Buffer { label, .. } | Arg::Cursor { label, .. } = arg {
+                let same = format!("memcmp(shipm_buf_{k}_old, shipm_buf_{k}, sizeof shipm_buf_{k}) == 0");
+                check(same, format!("param.{label}"));
+            }
+            if let Arg::Cursor { label, .. } = arg {
+                check(format!("shipm_at_{k}_old == shipm_at_{k}"), format!("cursor.{label}"));
+            }
+        }
+        for Global { name, .. } in &self.tracked {
+            check(format!("memcmp(&{name}{OLD_SUFFIX}, &{name}, sizeof {name}) == 0"), format!("global.{name}"));
+        }
+        check("shipm_calls_equal()".into(), "calls".into());
+        s.push_str("}\n");
+        s
     }
-    s.push_str("  SHIPM_CHECK(shipm_calls_equal(), \"shipm.calls\");\n}\n");
-    Ok(s)
-}
 
-#[derive(Clone, Copy)]
-enum Copy {
-    Old,
-    New,
-}
-
-/// One copy's run: the call, then every output it produced.
-fn run_side(s: &mut String, copy: Copy, f: &CFunction, args: &[Arg], has_out: bool, tracked: &[&Global]) {
-    let (cond, side, tag, suffix, buf_suffix) = match copy {
-        Copy::Old => ("SHIPM_RUN_OLD", 0, "old", OLD_SUFFIX, "_old"),
-        Copy::New => ("SHIPM_RUN_NEW", 1, "new", "", ""),
-    };
-    let out = format!("shipm_out_{tag}");
-    let call_args: Vec<String> = args
-        .iter()
-        .enumerate()
-        .map(|(k, arg)| match arg {
-            Arg::Scalar { .. } => format!("shipm_in_{k}"),
-            Arg::Record { .. } => format!("shipm_rec_{k}"),
-            Arg::Buffer { .. } => format!("shipm_buf_{k}{buf_suffix}"),
-            Arg::Cursor { .. } => format!("&shipm_cur_{k}{buf_suffix}"),
-            Arg::End { cursor } => format!("shipm_buf_{cursor}{buf_suffix} + shipm_end_{k}"),
-        })
-        .collect();
-    let call = format!("{}{suffix}({})", f.name, call_args.join(", "));
-
-    let _ = writeln!(s, "  if ({cond}) {{\n    shipm_side = {side};");
-    if has_out {
-        let _ = writeln!(s, "    {out} = {call};");
-        let _ = writeln!(s, "    SHIPM_VALUE(\"return.{tag}\", &{out}, sizeof {out});");
-    } else {
-        let _ = writeln!(s, "    {call};");
+    /// One copy's run in the model: the call, then where each cursor stopped.
+    fn model_run(&self, s: &mut String, side: Side) {
+        let (number, tag, suffix, buf_suffix) = match side {
+            Side::Old => (0, "old", OLD_SUFFIX, "_old"),
+            Side::New => (1, "new", "", ""),
+        };
+        let _ = writeln!(s, "  shipm_side = {number};");
+        let out = if self.returned.is_some() { format!("shipm_out_{tag} = ") } else { String::new() };
+        let _ = writeln!(s, "  {out}{};", self.call(suffix, buf_suffix));
+        for (k, arg) in self.args.iter().enumerate() {
+            if let Arg::Cursor { .. } = arg {
+                let (cur, buf) = (format!("shipm_cur_{k}{buf_suffix}"), format!("shipm_buf_{k}{buf_suffix}"));
+                // Its offset in the buffer, or -1 when it left it.
+                let _ = writeln!(
+                    s,
+                    "  shipm_at_{k}{buf_suffix} = __CPROVER_same_object({cur}, {buf}) && __CPROVER_POINTER_OFFSET({cur}) >= 0 \
+                     && __CPROVER_POINTER_OFFSET({cur}) <= (long)sizeof {buf} ? (long)__CPROVER_POINTER_OFFSET({cur}) : -1L;"
+                );
+            }
+        }
     }
-    for (k, arg) in args.iter().enumerate() {
-        if let Arg::Cursor { label, .. } = arg {
-            let (at, cur, buf) = (
-                format!("shipm_at_{k}{buf_suffix}"),
-                format!("shipm_cur_{k}{buf_suffix}"),
-                format!("shipm_buf_{k}{buf_suffix}"),
+
+    /// The text for one version's replay program, for the end of that
+    /// version's unit: it reads each input by name, runs that version alone
+    /// and reports each result by the name the model's assertion has.
+    ///
+    /// The old version's text must come from a plan made from the old
+    /// version's own unit, so that nothing the pull request wrote is in the
+    /// program that says what the old version does.
+    pub fn replay(&self, side: Side) -> String {
+        let n = self.bounds.buf_len;
+        let (suffix, defined): (&str, fn(&Global) -> bool) = match side {
+            Side::Old => (OLD_SUFFIX, |g| g.defined_in_old),
+            Side::New => ("", |g| g.defined_in_new),
+        };
+        let mut s = String::new();
+        s.push('\n');
+        let _ = writeln!(s, "/* shipm: runs {}{suffix} once and reports what it did (generated) */", self.name);
+        s.push_str(RUNTIME_DECLARATIONS);
+        for g in self.tracked.iter().filter(|g| !defined(g)) {
+            let _ = writeln!(s, "__typeof__({0}{suffix}) {0}{suffix};", g.name);
+        }
+
+        s.push_str("\nvoid shipm_harness(void)\n{\n");
+        for (k, arg) in self.args.iter().enumerate() {
+            match arg {
+                Arg::Scalar { c_type, .. } => {
+                    let _ = writeln!(s, "  {c_type} shipm_in_{k};");
+                    let _ = writeln!(s, "  shipm_read_input(\"shipm_in_{k}\", &shipm_in_{k}, sizeof shipm_in_{k});");
+                }
+                Arg::Buffer { elem, .. } | Arg::Cursor { elem, .. } => {
+                    let _ = writeln!(s, "  {elem} shipm_buf_{k}[{n}];");
+                    let _ = writeln!(s, "  shipm_read_input(\"shipm_buf_{k}\", shipm_buf_{k}, sizeof shipm_buf_{k});");
+                }
+                Arg::End { .. } => {
+                    let _ = writeln!(s, "  unsigned int shipm_end_{k};");
+                    let _ = writeln!(s, "  shipm_read_input(\"shipm_end_{k}\", &shipm_end_{k}, sizeof shipm_end_{k});");
+                }
+                Arg::Record { c_type } => {
+                    let _ = writeln!(s, "  {c_type} shipm_rec_{k};");
+                    let _ = writeln!(s, "  shipm_read_input(\"shipm_in_{k}\", &shipm_rec_{k}, sizeof shipm_rec_{k});");
+                }
+            }
+            if let Some(holds) = self.assumption(k) {
+                let _ = writeln!(s, "  shipm_report_assume(\"{holds}\", {holds});");
+            }
+            if let Arg::Cursor { decl_type, .. } = arg {
+                let _ = writeln!(s, "  {} = shipm_buf_{k};", cursor_local(decl_type, &format!("shipm_cur_{k}")));
+            }
+        }
+        for Global { name, .. } in &self.tracked {
+            // The cast is for a volatile one.
+            let _ = writeln!(
+                s,
+                "  shipm_read_input(\"shipm_init_{name}\", (void *)&{name}{suffix}, sizeof {name}{suffix});"
             );
-            let _ = writeln!(s, "    {at} = SHIPM_OFFSET({cur}, {buf}, sizeof {buf});");
-            let _ = writeln!(s, "    SHIPM_VALUE(\"cursor.{label}.{tag}\", &{at}, sizeof {at});");
         }
-        if let Arg::Buffer { label, .. } | Arg::Cursor { label, .. } = arg {
-            let buf = format!("shipm_buf_{k}{buf_suffix}");
-            let _ = writeln!(s, "    SHIPM_VALUE(\"param.{label}.{tag}\", {buf}, sizeof {buf});");
+        s.push_str("  shipm_stubs_begin();\n");
+        let call = self.call(suffix, "");
+        match &self.returned {
+            Some(r) => {
+                let report = if r.float { "shipm_report_float" } else { "shipm_report_value" };
+                let _ = writeln!(s, "  {} shipm_out = {call};", r.c_type);
+                let _ = writeln!(s, "  {report}(\"return\", &shipm_out, sizeof shipm_out);");
+            }
+            None => {
+                let _ = writeln!(s, "  {call};");
+            }
         }
+        for (k, arg) in self.args.iter().enumerate() {
+            if let Arg::Buffer { label, .. } | Arg::Cursor { label, .. } = arg {
+                let _ = writeln!(s, "  shipm_report_value(\"param.{label}\", shipm_buf_{k}, sizeof shipm_buf_{k});");
+            }
+            if let Arg::Cursor { label, .. } = arg {
+                let _ = writeln!(
+                    s,
+                    "  long shipm_at_{k} = shipm_offset(shipm_cur_{k}, shipm_buf_{k}, sizeof shipm_buf_{k});"
+                );
+                let _ = writeln!(s, "  shipm_report_value(\"cursor.{label}\", &shipm_at_{k}, sizeof shipm_at_{k});");
+            }
+        }
+        for Global { name, .. } in &self.tracked {
+            let _ =
+                writeln!(s, "  shipm_report_value(\"global.{name}\", (void *)&{name}{suffix}, sizeof {name}{suffix});");
+        }
+        s.push_str("}\n");
+        s
     }
-    for g in tracked {
-        let var = format!("{}{suffix}", g.name);
-        let _ = writeln!(s, "    SHIPM_VALUE(\"global.{}.{tag}\", &{var}, sizeof {var});", g.name);
-    }
-    s.push_str("  }\n");
+}
+
+/// `size_t`, spelled without the header that defines it.
+const SIZE: &str = "__typeof__(sizeof 0)";
+
+/// What a replay's generated text calls in `replay_runtime.c`.
+const RUNTIME_DECLARATIONS: &str = "\
+void shipm_read_input(const char *name, void *to, unsigned long size);
+void shipm_report_assume(const char *what, int holds);
+void shipm_report_bound(const char *id);
+void shipm_report_value(const char *what, const void *from, unsigned long size);
+void shipm_report_float(const char *what, const void *from, unsigned long size);
+void shipm_report_call(const char *name);
+void shipm_report_arg(const void *from, unsigned long size);
+void shipm_report_float_arg(const void *from, unsigned long size);
+void shipm_report_call_end(void);
+void shipm_report_assert(const char *assertion) __attribute__((__noreturn__));
+void shipm_report_no_return(const char *name) __attribute__((__noreturn__));
+long shipm_offset(const void *p, const void *base, unsigned long size);
+void shipm_stubs_begin(void);
+";
+
+/// Two floats are equal bit for bit, except that any NaN equals any NaN.
+pub(crate) fn equal_floats(a: &str, b: &str) -> String {
+    format!("({a} != {a} && {b} != {b}) || memcmp(&{a}, &{b}, sizeof {a}) == 0")
 }

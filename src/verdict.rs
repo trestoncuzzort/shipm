@@ -1,33 +1,34 @@
 //! From CBMC's properties and their replays to one outcome per function.
 //!
-//! CBMC finds candidates; only a replay on real compiled code turns one into
-//! a finding. A check of the harness (`shipm.return`, `shipm.calls`...) that
-//! fails is replayed with both copies; a safety property (overflow, bounds,
-//! division) that fails is replayed with each copy alone, to tell which copy
-//! the sanitizers stop. A difference or a crash that needs a stand-in's
-//! answer is `conditional`. When several findings apply, the most serious
-//! wins: a new crash, then a change, then both misbehaving, then a
+//! CBMC only proposes inputs. For each property it says can fail, the old
+//! and the new version run as two real programs on that property's input, and
+//! what the two programs do is the finding, whichever property it was: both
+//! return and a result differs, only one crashes, or both do. A finding that
+//! needs a stand-in's answer is `conditional`. When several apply, the most
+//! serious wins: a new crash, then a change, then both misbehaving, then a
 //! conditional one.
 
 use anyhow::Result;
 
 use crate::cbmc::{CbmcResult, Property, Status};
-use crate::model::Outcome;
+use crate::model::{InputValue, Outcome};
 use crate::rename::OLD_SUFFIX;
-use crate::replay::{ReplayRun, Side};
+use crate::replay::{differences, End, ReplayRun, Side};
 
-/// A way to run a property's counterexample on the given side.
-pub type Replay<'a> = &'a dyn Fn(&Property, Side) -> Result<ReplayRun>;
+/// A way to run one version on an input. It is given the input and nothing
+/// else CBMC said.
+pub type Replay<'a> = &'a dyn Fn(&[InputValue], Side) -> Result<ReplayRun>;
 
 /// The outcome for one function. For each failed property the `replays`
-/// are tried in order, and the first whose runs show a finding decides it:
-/// the replay with the real C library in place of stand-ins comes first, so
-/// a difference that holds with the real library is not `conditional`.
+/// are tried in order, and the first whose two programs show a finding
+/// decides it: the replay with the real C library in place of stand-ins comes
+/// first, so a difference that holds with the real library is not
+/// `conditional`.
 ///
 /// `crash_doubt`, when given, says why no crash is a finding for this
-/// function (an input holds pointers that point nowhere real): crash
-/// candidates are then not replayed, and if nothing else is found the
-/// outcome is `unknown` for that reason, never `same`.
+/// function (an input holds pointers that point nowhere real): if nothing
+/// but crashes is found the outcome is `unknown` for that reason, never
+/// `same`.
 pub fn decide(cbmc: &CbmcResult, replays: &[Replay], crash_doubt: Option<&str>) -> Outcome {
     if cbmc.timed_out {
         return Outcome::Unknown { reason: "time cap".into() };
@@ -36,23 +37,20 @@ pub fn decide(cbmc: &CbmcResult, replays: &[Replay], crash_doubt: Option<&str>) 
     props.sort_by(|a, b| a.id.cmp(&b.id));
 
     let mut best: Option<(u8, Outcome)> = None;
-    let mut not_reproduced = false;
+    let mut not_reproduced: Option<&Property> = None;
     let mut replay_error = None;
     let mut doubted = false;
 
     for p in props.iter().filter(|p| p.failed() && !p.is_bound()) {
-        if crash_doubt.is_some() && !is_check(p) {
-            doubted = true;
-            continue;
-        }
         let (mut found, mut ran, mut error) = (None, false, None);
         for replay in replays {
-            match classify(p, *replay) {
-                Ok(Some(outcome)) => {
+            match compare(&p.inputs, *replay, crash_doubt.is_some()) {
+                Ok(Shown::Finding(outcome)) => {
                     found = Some(outcome);
                     break;
                 }
-                Ok(None) => ran = true,
+                Ok(Shown::Doubtful) => (doubted, ran) = (true, true),
+                Ok(Shown::Nothing) => ran = true,
                 // The last replay's error: the one every other falls back to.
                 Err(e) => error = Some(e.to_string()),
             }
@@ -63,8 +61,12 @@ pub fn decide(cbmc: &CbmcResult, replays: &[Replay], crash_doubt: Option<&str>) 
                 if best.as_ref().is_none_or(|(r, _)| rank < *r) {
                     best = Some((rank, outcome));
                 }
+                // Nothing is more serious.
+                if rank == 0 {
+                    break;
+                }
             }
-            None if ran => not_reproduced = true,
+            None if ran => not_reproduced = not_reproduced.or(Some(p)),
             None => replay_error = replay_error.or(error),
         }
     }
@@ -75,8 +77,8 @@ pub fn decide(cbmc: &CbmcResult, replays: &[Replay], crash_doubt: Option<&str>) 
     if let (true, Some(why)) = (doubted, crash_doubt) {
         return Outcome::Unknown { reason: why.to_string() };
     }
-    if not_reproduced {
-        return Outcome::Unknown { reason: "not reproduced".into() };
+    if let Some(p) = not_reproduced {
+        return Outcome::Unknown { reason: format!("not reproduced: {}", named(&p.inputs)) };
     }
     if let Some(e) = replay_error {
         return Outcome::Unknown { reason: format!("replay failed: {e}") };
@@ -124,87 +126,84 @@ pub fn deepen(schedule: &[u32], mut run: impl FnMut(u32) -> Result<Outcome>) -> 
     Outcome::Unknown { reason: "no unwind bound to run".into() }
 }
 
-/// What one replay's runs show for `p`: a finding, or `None` when they do
-/// not reproduce it. A failed harness check runs both copies; a failed
-/// safety property runs each copy alone, to tell which one crashes.
-fn classify(p: &Property, replay: Replay) -> Result<Option<Outcome>> {
-    if let Some(copy) = p.description.strip_prefix("shipm.assert.") {
-        return classify_assert(p, replay, copy == "new");
-    }
-    if is_check(p) {
-        let run = replay(p, Side::Both)?;
-        if !clean(&run) || !run.failed_checks.contains(&p.description) {
-            return Ok(None);
-        }
-        return Ok(Some(if run.stub_used {
-            Outcome::Conditional { checks: run.failed_checks, inputs: p.inputs.clone() }
-        } else {
-            Outcome::Changed {
-                checks: run.failed_checks,
-                inputs: p.inputs.clone(),
-                old_return_hex: run.old_return_hex,
-                new_return_hex: run.new_return_hex,
-                old_crashes: false,
-            }
-        }));
-    }
-    let old = replay(p, Side::Old)?;
-    let new = replay(p, Side::New)?;
-    // Each copy either finished or a sanitizer stopped it: a copy that hung
-    // or stopped short says nothing about what it would have done.
-    if !settled(&old) || !settled(&new) {
-        return Ok(None);
-    }
-    // A crash on a stand-in's answer holds only if the outside code can
-    // give that answer.
-    let needs_stand_in = |run: &ReplayRun| run.stub_used && crash(run).is_some();
-    if needs_stand_in(&old) || needs_stand_in(&new) {
-        let sanitizer = crash(&new).or_else(|| crash(&old)).unwrap_or_default();
-        return Ok(Some(Outcome::Conditional { checks: vec![sanitizer], inputs: p.inputs.clone() }));
-    }
-    Ok(match (crash(&old), crash(&new)) {
-        (None, Some(sanitizer)) => Some(Outcome::NewCrash { inputs: p.inputs.clone(), sanitizer }),
-        (Some(_), Some(sanitizer)) => Some(Outcome::BothMisbehave { inputs: p.inputs.clone(), sanitizer }),
-        (Some(_), None) => Some(Outcome::Changed {
-            checks: vec![p.description.replace(OLD_SUFFIX, "")],
-            inputs: p.inputs.clone(),
-            old_return_hex: None,
-            new_return_hex: new.new_return_hex,
-            old_crashes: true,
-        }),
-        (None, None) => None,
-    })
+/// What the two programs show on one input.
+enum Shown {
+    Finding(Outcome),
+    /// A crash, for a function whose crashes are in doubt.
+    Doubtful,
+    Nothing,
 }
 
-/// What one replay's runs show for an assert that only one copy fails (the
-/// new one when `new_fails`), on an input the other returns from: each copy
-/// runs alone, and the assert must end the one run while the other finishes.
-/// The new copy failing it is a new crash, the old one a fix; either is
-/// `conditional` when the failing run used a stand-in's answer.
-fn classify_assert(p: &Property, replay: Replay, new_fails: bool) -> Result<Option<Outcome>> {
-    let old = replay(p, Side::Old)?;
-    let new = replay(p, Side::New)?;
-    let (failing, returning) = if new_fails { (&new, &old) } else { (&old, &new) };
-    let Some(assertion) = failing.assert_failed.clone().filter(|_| failing.problems.is_empty()) else {
-        return Ok(None);
+/// Runs the old and the new version on `inputs` and says what the pair
+/// shows. Both runs must be settled: a version that hung or was cut short
+/// says nothing about what it would have done.
+fn compare(inputs: &[InputValue], replay: Replay, crashes_doubted: bool) -> Result<Shown> {
+    let old = replay(inputs, Side::Old)?;
+    let new = replay(inputs, Side::New)?;
+    if !old.is_settled() || !new.is_settled() {
+        return Ok(Shown::Nothing);
+    }
+    let Some(outcome) = finding(inputs, &old, &new) else {
+        return Ok(Shown::Nothing);
     };
-    if !clean(returning) {
-        return Ok(None);
+    if crashes_doubted && [&old, &new].iter().any(|run| matches!(run.end, End::Crashed(_))) {
+        return Ok(Shown::Doubtful);
     }
-    if failing.stub_used {
-        return Ok(Some(Outcome::Conditional { checks: vec![assertion], inputs: p.inputs.clone() }));
+    // The two programs ran one after the other. Code that reads the clock,
+    // or anything else that changes from run to run, would show a difference
+    // that is not the change's: the old version must do the same again.
+    if replay(inputs, Side::Old)? != old {
+        return Ok(Shown::Nothing);
     }
-    Ok(Some(if new_fails {
-        Outcome::NewCrash { inputs: p.inputs.clone(), sanitizer: assertion }
-    } else {
-        Outcome::Changed {
-            checks: vec![assertion],
-            inputs: p.inputs.clone(),
-            old_return_hex: None,
-            new_return_hex: new.new_return_hex.clone(),
-            old_crashes: true,
+    Ok(Shown::Finding(outcome))
+}
+
+/// The finding in two settled runs, if there is one.
+fn finding(inputs: &[InputValue], old: &ReplayRun, new: &ReplayRun) -> Option<Outcome> {
+    let inputs = inputs.to_vec();
+    let returned_hex = |run: &ReplayRun| run.value("return").map(str::to_string);
+    if (&old.end, &new.end) == (&End::Returned, &End::Returned) {
+        let checks: Vec<String> = differences(old, new).into_iter().map(|d| d.check).collect();
+        return match checks.is_empty() {
+            true => None,
+            false if old.used_stand_in() || new.used_stand_in() => Some(Outcome::Conditional { checks, inputs }),
+            false => Some(Outcome::Changed {
+                checks,
+                inputs,
+                old_return_hex: returned_hex(old),
+                new_return_hex: returned_hex(new),
+                old_crashes: false,
+            }),
+        };
+    }
+    // The old version's program names its functions with the suffix.
+    let fix = |why: &String| Outcome::Changed {
+        checks: vec![why.replace(OLD_SUFFIX, "")],
+        inputs: inputs.clone(),
+        old_return_hex: None,
+        new_return_hex: returned_hex(new),
+        old_crashes: true,
+    };
+    let new_crash = |why: &String| Outcome::NewCrash { inputs: inputs.clone(), sanitizer: why.clone() };
+    // The outcome, what ended the run or runs it rests on, and those runs.
+    let (outcome, why, rests_on): (Outcome, &String, &[&ReplayRun]) = match (&old.end, &new.end) {
+        (End::Crashed(_), End::Crashed(why)) => {
+            (Outcome::BothMisbehave { inputs: inputs.clone(), sanitizer: why.clone() }, why, &[old, new])
         }
-    }))
+        (_, End::Crashed(why)) => (new_crash(why), why, &[new]),
+        (End::Crashed(why), _) => (fix(why), why, &[old]),
+        // A failed assert, or a call that does not return, in one version
+        // where the other returns. In both, they end alike.
+        (End::Returned, End::Stopped(why)) => (new_crash(why), why, &[new]),
+        (End::Stopped(why), End::Returned) => (fix(why), why, &[old]),
+        _ => return None,
+    };
+    // A crash on a stand-in's answer holds only if the outside code can
+    // give that answer.
+    if rests_on.iter().any(|run| run.used_stand_in()) {
+        return Some(Outcome::Conditional { checks: vec![why.replace(OLD_SUFFIX, "")], inputs });
+    }
+    Some(outcome)
 }
 
 /// A check the harness makes (not a bound).
@@ -212,25 +211,29 @@ fn is_check(p: &Property) -> bool {
     p.description.starts_with("shipm.") && !p.is_bound()
 }
 
-/// The replay ran to its end on exactly the inputs given.
-fn clean(run: &ReplayRun) -> bool {
-    run.finished && run.sanitizer_error.is_none() && run.problems.is_empty()
-}
+/// The most digits of one input's value, and the most inputs, that a reason
+/// names.
+const NAMED_DIGITS: usize = 32;
+const NAMED_INPUTS: usize = 6;
 
-/// The run finished, or a sanitizer or a failed assert stopped it, on
-/// exactly the inputs given.
-fn settled(run: &ReplayRun) -> bool {
-    clean(run) || crash(run).is_some() || (run.assert_failed.is_some() && run.problems.is_empty())
-}
-
-/// The sanitizer report of a run that a sanitizer stopped, on exactly the
-/// inputs given.
-fn crash(run: &ReplayRun) -> Option<String> {
-    if run.problems.is_empty() {
-        run.sanitizer_error.clone()
-    } else {
-        None
+/// `inputs` for a reason: `shipm_in_0 = 4d000000, shipm_buf_1 = 0000...`,
+/// by the names and bytes the receipt lists inputs with.
+fn named(inputs: &[InputValue]) -> String {
+    if inputs.is_empty() {
+        return "the function takes no input".into();
     }
+    let mut words: Vec<String> = inputs
+        .iter()
+        .take(NAMED_INPUTS)
+        .map(|i| match i.bytes_hex.get(..NAMED_DIGITS) {
+            Some(start) if i.bytes_hex.len() > NAMED_DIGITS => format!("{} = {start}...", i.name),
+            _ => format!("{} = {}", i.name, i.bytes_hex),
+        })
+        .collect();
+    if inputs.len() > NAMED_INPUTS {
+        words.push(format!("{} more", inputs.len() - NAMED_INPUTS));
+    }
+    words.join(", ")
 }
 
 /// Lower is more serious.

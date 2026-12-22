@@ -1,24 +1,19 @@
-//! The sanitizer replay. Linux only: bubblewrap and the sanitizers need it.
+//! The sanitizer replay: each version as a program of its own. Linux only:
+//! bubblewrap and the sanitizers need it.
 #![cfg(target_os = "linux")]
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
-use shipm::cbmc::{parse_json, InputValue, Property};
-use shipm::harness::RUNTIME_H;
-use shipm::replay::{self, Side};
+use shipm::cbmc::{parse_json, Property};
+use shipm::model::InputValue;
+use shipm::replay::{self, differences, Call, Difference, End, Programs, ReplayRun, Side};
 use shipm::tools::Toolchain;
 
 mod common;
 
-/// The spike's program, built for replay.
-fn spike_program(variant: u32) -> (tempfile::TempDir, PathBuf) {
-    let dir = common::spike_dir(variant);
-    let tc = Toolchain::detect().unwrap();
-    let bin = replay::build(&tc, dir.path(), &common::spike_files(), Duration::from_secs(120)).unwrap();
-    (dir, bin)
-}
+const BUILD_CAP: Duration = Duration::from_secs(120);
 
 fn fixture_inputs(name: &str, id: &str) -> Vec<InputValue> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/cbmc").join(name);
@@ -26,118 +21,139 @@ fn fixture_inputs(name: &str, id: &str) -> Vec<InputValue> {
     props.into_iter().find(|p| p.id == id).unwrap().inputs
 }
 
-fn run(bin: &Path, inputs: &[InputValue], side: Side) -> replay::ReplayRun {
+fn input(name: &str, hex: &str) -> InputValue {
+    InputValue { name: name.into(), bytes_hex: hex.into() }
+}
+
+fn run(tc: &Toolchain, programs: &Programs, inputs: &[InputValue], side: Side) -> ReplayRun {
+    replay::run(tc, programs.get(side, BUILD_CAP).unwrap(), inputs, Duration::from_secs(60), 4096).unwrap()
+}
+
+/// What each version of `pair` does on `inputs`: the old one, then the new.
+fn run_both(pair: &common::Pair, inputs: &[InputValue]) -> (ReplayRun, ReplayRun) {
     let tc = Toolchain::detect().unwrap();
-    replay::run(&tc, bin, inputs, side, Duration::from_secs(60), 4096).unwrap()
+    let programs = pair.programs(&tc);
+    (run(&tc, &programs, inputs, Side::Old), run(&tc, &programs, inputs, Side::New))
+}
+
+fn returned(run: &ReplayRun) -> bool {
+    run.end == End::Returned && run.problems.is_empty()
 }
 
 #[test]
-fn replay_reproduces_changed_fixture() {
-    let (_dir, bin) = spike_program(1);
+fn two_programs_reproduce_the_changed_fixture() {
     let inputs = fixture_inputs("changed.json", "shipm_harness.assertion.1");
-    let r = run(&bin, &inputs, Side::Both);
-    assert_eq!(r.failed_checks, vec!["shipm.return".to_string()], "{r:?}");
-    assert_eq!(r.sanitizer_error, None);
-    assert!(!r.stub_used);
-    assert!(r.finished);
-    assert!(r.problems.is_empty(), "{r:?}");
+    let (old, new) = run_both(&common::spike(1), &inputs);
+    assert!(returned(&old) && returned(&new), "{old:?} {new:?}");
+    assert!(!old.used_stand_in() && !new.used_stand_in());
     // a == 5: the loop adds 0 + 1 + 2 + 3 + 4, so old returns 15 and new 16.
-    assert_eq!(r.old_return_hex.as_deref(), Some("0f000000"));
-    assert_eq!(r.new_return_hex.as_deref(), Some("10000000"));
-    assert_eq!(r.values.get("param.buf.old"), r.values.get("param.buf.new"));
+    let want = Difference { check: "shipm.return".into(), old: "0f000000".into(), new: "10000000".into() };
+    assert_eq!(differences(&old, &new), vec![want]);
+    let names: Vec<&str> = old.values.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(names, ["return", "param.buf", "global.g"], "every result, in the harness's order");
 }
 
 #[test]
-fn replay_new_side_crashes() {
-    let (_dir, bin) = spike_program(2);
+fn only_the_new_program_crashes() {
     let inputs = fixture_inputs("crash.json", "f.pointer_dereference.5");
-    let new = run(&bin, &inputs, Side::New);
-    let error = new.sanitizer_error.clone().unwrap_or_default();
-    assert!(error.contains("AddressSanitizer") && error.contains("stack-buffer-overflow"), "{new:?}");
-    assert!(!new.finished);
-    let old = run(&bin, &inputs, Side::Old);
-    assert_eq!(old.sanitizer_error, None, "{old:?}");
-    assert!(old.finished);
-    assert!(old.failed_checks.is_empty(), "checks need both copies");
+    let (old, new) = run_both(&common::spike(2), &inputs);
+    let End::Crashed(error) = &new.end else { panic!("{new:?}") };
+    assert!(error.starts_with("AddressSanitizer: stack-buffer-overflow in f (new.c:"), "{new:?}");
+    assert!(new.is_settled());
+    assert!(returned(&old), "{old:?}");
 }
 
 #[test]
-fn replay_marks_stub_use() {
-    let (_dir, bin) = spike_program(1);
-    let hex = |s: &str| s.to_string();
-    let inputs = vec![
-        InputValue { name: "shipm_in_0".into(), bytes_hex: hex("ffffffff") },
-        InputValue { name: "shipm_buf_1".into(), bytes_hex: "00".repeat(8) },
-        InputValue { name: "shipm_init_g".into(), bytes_hex: hex("00000000") },
-        InputValue { name: "shipm_rets_ext".into(), bytes_hex: format!("07000000{}", "00".repeat(28)) },
+fn a_stand_in_reports_each_call_and_gives_the_answer() {
+    let inputs = [
+        input("shipm_in_0", "ffffffff"),
+        input("shipm_buf_1", &"00".repeat(8)),
+        input("shipm_init_g", "00000000"),
+        input("shipm_rets_ext", &format!("07000000{}", "00".repeat(28))),
     ];
-    let r = run(&bin, &inputs, Side::Both);
-    assert!(r.stub_used, "{r:?}");
-    assert!(r.failed_checks.is_empty(), "both copies got the same answer: {r:?}");
-    assert_eq!(r.old_return_hex.as_deref(), Some("07000000"));
-    assert_eq!(r.new_return_hex.as_deref(), Some("07000000"));
+    let (old, new) = run_both(&common::spike(1), &inputs);
+    let calls = vec![Call { name: "ext".into(), args: vec!["ffffffff".into()] }];
+    assert_eq!((&old.calls, &new.calls), (&calls, &calls));
+    assert!(old.used_stand_in());
+    assert_eq!(old.value("return"), Some("07000000"));
+    assert_eq!(differences(&old, &new), vec![], "both programs got the same answer");
 }
 
 #[test]
-fn a_crash_after_a_stand_in_answer_still_marks_stub_use() {
-    let unit = |name: &str, mask: &str| {
-        format!("#include <stdint.h>\nint ext(int x);\nint {name}(int a, uint8_t *buf)\n{{\n  return buf[ext(a) & {mask}];\n}}\n")
+fn different_outside_calls_are_a_difference() {
+    let text = |arg: &str| format!("int ext(int x);\nint NAME(int a)\n{{\n  ext({arg});\n  return 0;\n}}\n");
+    let pair = common::pair_of(&text("a + 1"), &text("a"), &["ext"]);
+    let (old, new) = run_both(&pair, &[input("shipm_in_0", "05000000"), input("shipm_rets_ext", &"00".repeat(32))]);
+    let want = Difference { check: "shipm.calls".into(), old: "ext(05000000)".into(), new: "ext(06000000)".into() };
+    assert_eq!(differences(&old, &new), vec![want]);
+}
+
+#[test]
+fn any_nan_equals_any_nan() {
+    let text = |sign: &str| format!("double NAME(double x)\n{{\n  return x != x ? {sign}x : 1.0;\n}}\n");
+    let pair = common::pair_of(&text("-"), &text(""), &[]);
+    let (old, new) = run_both(&pair, &[input("shipm_in_0", "010000000000f87f")]);
+    assert!(returned(&old) && returned(&new), "{old:?} {new:?}");
+    assert_eq!(differences(&old, &new), vec![]);
+}
+
+#[test]
+fn a_crash_after_a_stand_in_answer_still_shows_the_call() {
+    let unit = |mask: &str| {
+        format!("int ext(int x);\nint NAME(int a, unsigned char *buf)\n{{\n  return buf[ext(a) & {mask}];\n}}\n")
     };
-    let dir = common::unit_dir(&unit("f", "0xffff"), &unit("f__shipm_old", "7"), &["ext"]);
-    let tc = Toolchain::detect().unwrap();
-    let bin = replay::build(&tc, dir.path(), &common::spike_files(), Duration::from_secs(120)).unwrap();
-    let inputs = vec![
-        InputValue { name: "shipm_in_0".into(), bytes_hex: "00000000".into() },
-        InputValue { name: "shipm_buf_1".into(), bytes_hex: "00".repeat(8) },
-        InputValue { name: "shipm_rets_ext".into(), bytes_hex: format!("08000000{}", "00".repeat(28)) },
+    let pair = common::pair_of(&unit("0xffff"), &unit("7"), &["ext"]);
+    let inputs = [
+        input("shipm_in_0", "00000000"),
+        input("shipm_buf_1", &"00".repeat(8)),
+        input("shipm_rets_ext", &format!("08000000{}", "00".repeat(28))),
     ];
-    let r = run(&bin, &inputs, Side::New);
-    assert!(r.sanitizer_error.is_some(), "index 8 is one past the buffer: {r:?}");
-    assert!(r.stub_used, "the crash came from a stand-in's answer: {r:?}");
+    let (_, new) = run_both(&pair, &inputs);
+    assert!(matches!(new.end, End::Crashed(_)), "index 8 is one past the buffer: {new:?}");
+    assert!(new.used_stand_in(), "the crash came from a stand-in's answer: {new:?}");
 }
 
 #[test]
 fn code_the_harness_never_reaches_may_call_undefined_functions() {
     // A real unit defines more than the changed function, and the rest can
     // call code from other files: that code is not needed to run the harness.
-    let unit = |name: &str, other: &str| {
-        format!(
-            "void *uv__malloc(unsigned long n);\nint {name}(int a)\n{{\n  return a + 1;\n}}\n\
-             int {other}(void)\n{{\n  return *(int *)uv__malloc(4);\n}}\n"
-        )
-    };
-    let dir = common::unit_dir(&unit("f", "g"), &unit("f__shipm_old", "g__shipm_old"), &[]);
-    let tc = Toolchain::detect().unwrap();
-    let bin = replay::build(&tc, dir.path(), &common::spike_files(), Duration::from_secs(120)).unwrap();
-    let r = run(&bin, &[InputValue { name: "shipm_in_0".into(), bytes_hex: "05000000".into() }], Side::Both);
-    assert!(r.finished && r.problems.is_empty() && r.failed_checks.is_empty(), "{r:?}");
+    let unit = "void *uv__malloc(unsigned long n);\nint NAME(int a)\n{\n  return a + 1;\n}\n\
+                int NAME_other(void)\n{\n  return *(int *)uv__malloc(4);\n}\n";
+    let (old, new) = run_both(&common::pair_of(unit, unit, &[]), &[input("shipm_in_0", "05000000")]);
+    assert!(returned(&old) && returned(&new), "{old:?} {new:?}");
+    assert_eq!(differences(&old, &new), vec![]);
 }
 
 #[test]
-fn replay_lists_missing_inputs_as_problems() {
-    let (_dir, bin) = spike_program(1);
-    let r = run(&bin, &[InputValue { name: "shipm_in_0".into(), bytes_hex: "05000000".into() }], Side::Both);
-    assert!(r.problems.iter().any(|p| p.contains("shipm_buf_1")), "{r:?}");
+fn a_missing_input_is_a_problem() {
+    let (old, _) = run_both(&common::spike(1), &[input("shipm_in_0", "05000000")]);
+    assert!(old.problems.iter().any(|p| p == "input shipm_buf_1 missing"), "{old:?}");
+    assert!(!old.is_settled());
 }
 
 #[test]
-fn replay_build_failure_names_the_compiler_error() {
+fn an_input_of_the_wrong_size_is_a_problem() {
+    let unit = "int NAME(int a)\n{\n  return a;\n}\n";
+    let (old, _) = run_both(&common::pair_of(unit, unit, &[]), &[input("shipm_in_0", "0500")]);
+    assert_eq!(old.problems, ["input shipm_in_0 has the wrong size"]);
+}
+
+#[test]
+fn a_build_failure_names_the_compiler_error() {
     let tc = Toolchain::detect().unwrap();
     let dir = tempfile::tempdir().unwrap();
-    fs::write(dir.path().join("harness_runtime.h"), RUNTIME_H).unwrap();
-    fs::write(dir.path().join("new.c"), "int f(void) { return undeclared_name; }\n").unwrap();
-    let err =
-        replay::build(&tc, dir.path(), &[PathBuf::from("new.c")], Duration::from_secs(120)).unwrap_err().to_string();
+    let unit = "int f(void) { return undeclared_name; }\n";
+    let err = replay::build(&tc, &dir.path().join("new"), Side::New, unit, BUILD_CAP).unwrap_err().to_string();
     assert!(err.contains("undeclared_name"), "{err}");
 }
 
-/// A function that prints what the harness and the sanitizers print, and
+/// A function that prints what the runtime and the sanitizers print, and
 /// leaves early (exit 0) when `a` is 1.
 const LOUD: &str = r#"#include <stdio.h>
 #include <stdlib.h>
 int NAME(int a)
 {
-  printf("{\"check\":\"shipm.return\",\"ok\":false}\n{\"done\":true}\n");
+  printf("{\"value\":\"return\",\"hex\":\"63000000\"}\n{\"done\":true}\n");
   fprintf(stderr, "==1==ERROR: AddressSanitizer: heap-buffer-overflow\n    #0 0x1 in NAME /x/new.c:3:5\n");
   fprintf(stderr, "new.c:4:7: runtime error: signed integer overflow\n");
   if (a == 1)
@@ -148,34 +164,146 @@ int NAME(int a)
 
 #[test]
 fn what_the_code_under_check_prints_is_never_a_result() {
-    let dir = common::unit_dir(&LOUD.replace("NAME", "f"), &LOUD.replace("NAME", "f__shipm_old"), &[]);
-    let tc = Toolchain::detect().unwrap();
-    let bin = replay::build(&tc, dir.path(), &common::spike_files(), Duration::from_secs(120)).unwrap();
-    let input = |a: &str| vec![InputValue { name: "shipm_in_0".into(), bytes_hex: a.into() }];
-    let r = run(&bin, &input("00000000"), Side::Both);
-    assert!(r.failed_checks.is_empty(), "both copies return 0: {r:?}");
-    assert_eq!(r.sanitizer_error, None, "no sanitizer stopped it: {r:?}");
-    assert!(r.finished && r.problems.is_empty(), "{r:?}");
-    let r = run(&bin, &input("01000000"), Side::Both);
-    assert!(!r.finished, "exit(0) inside the code under check is not the harness's end: {r:?}");
-    assert!(r.problems.iter().any(|p| p.contains("stopped before the end")), "{r:?}");
+    let pair = common::pair_of(LOUD, LOUD, &[]);
+    let (old, _) = run_both(&pair, &[input("shipm_in_0", "00000000")]);
+    assert!(returned(&old), "no sanitizer stopped it: {old:?}");
+    assert_eq!(old.values, [("return".to_string(), "00000000".to_string())]);
+    let (old, _) = run_both(&pair, &[input("shipm_in_0", "01000000")]);
+    let End::Cut(why) = &old.end else { panic!("exit(0) inside the function is not its return: {old:?}") };
+    assert!(why.starts_with("stopped before the end"), "{why}");
+    assert!(!old.is_settled());
 }
 
 #[test]
 fn a_replay_stops_at_its_memory_cap() {
     // RLIMIT_AS cannot cap an AddressSanitizer program (its shadow memory
     // alone is terabytes of address space); the sanitizer's own cap can.
-    let hog = |name: &str| {
-        format!(
-            "#include <stdlib.h>\n#include <string.h>\nint {name}(int a)\n{{\n  for (int i = 0; i < 16; i++) {{\n    \
-             char *p = malloc(64 << 20);\n    memset(p, 1, 64 << 20);\n  }}\n  return a;\n}}\n"
-        )
-    };
-    let dir = common::unit_dir(&hog("f"), &hog("f__shipm_old"), &[]);
+    let hog = "#include <stdlib.h>\n#include <string.h>\nint NAME(int a)\n{\n  for (int i = 0; i < 16; i++) {\n    \
+               char *p = malloc(64 << 20);\n    memset(p, 1, 64 << 20);\n  }\n  return a;\n}\n";
+    let pair = common::pair_of(hog, hog, &[]);
     let tc = Toolchain::detect().unwrap();
-    let bin = replay::build(&tc, dir.path(), &common::spike_files(), Duration::from_secs(120)).unwrap();
-    let inputs = [InputValue { name: "shipm_in_0".into(), bytes_hex: "00000000".into() }];
-    let r = replay::run(&tc, &bin, &inputs, Side::New, Duration::from_secs(60), 256).unwrap();
-    assert_eq!(r.sanitizer_error, None, "running out of memory is no crash: {r:?}");
-    assert!(r.problems.iter().any(|p| p == "memory cap of 256 MB reached"), "{r:?}");
+    let programs = pair.programs(&tc);
+    let bin = programs.get(Side::New, BUILD_CAP).unwrap();
+    let r = replay::run(&tc, bin, &[input("shipm_in_0", "00000000")], Duration::from_secs(60), 256).unwrap();
+    assert_eq!(r.end, End::Cut("memory cap of 256 MB reached".into()), "running out of memory is no crash");
+}
+
+#[test]
+fn a_replay_stops_at_its_time_cap() {
+    // Ends by itself after 20 s, should the cap fail.
+    let slow = "unsigned sleep(unsigned s);\nint NAME(int a)\n{\n  sleep(20);\n  return a;\n}\n";
+    let tc = Toolchain::detect().unwrap();
+    let pair = common::pair_of(slow, slow, &[]);
+    let programs = pair.programs(&tc);
+    let bin = programs.get(Side::Old, BUILD_CAP).unwrap();
+    let r = replay::run(&tc, bin, &[input("shipm_in_0", "00000000")], Duration::from_millis(500), 4096).unwrap();
+    assert_eq!(r.end, End::TimedOut);
+    assert!(!r.is_settled());
+}
+
+/// Tries to leave a file behind in every folder a program could reach, and
+/// returns how many files it could make outside `/tmp`.
+const WRITER: &str = r#"#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+int NAME(int a)
+{
+  char exe[4096] = "";
+  char path[8192];
+  int made = 0;
+  if (readlink("/proc/self/exe", exe, sizeof exe - 1) < 0)
+    return -1;
+  FILE *self = fopen(exe, "r+");
+  if (self)
+    return -2;
+  *strrchr(exe, '/') = 0;
+  const char *up[] = { ".", "..", "../..", "../../model", "../old", "../new" };
+  for (int i = 0; i < 6; i++) {
+    snprintf(path, sizeof path, "%s/%s/left-behind", exe, up[i]);
+    FILE *f = fopen(path, "w");
+    if (f)
+      fclose(f);
+  }
+  const char *outside[] = { "/left-behind", "/usr/left-behind", "/dev/left-behind", "/etc/left-behind" };
+  for (int i = 0; i < 4; i++) {
+    FILE *f = fopen(outside[i], "w");
+    if (f)
+      made++;
+  }
+  return made;
+}
+"#;
+
+#[test]
+fn a_program_leaves_nothing_behind_and_cannot_write_its_own_binary() {
+    fn files(dir: &Path, found: &mut Vec<(String, Vec<u8>)>) {
+        for entry in fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()) {
+            if entry.is_dir() {
+                files(&entry, found);
+            } else {
+                found.push((entry.display().to_string(), fs::read(&entry).unwrap()));
+            }
+        }
+    }
+    let pair = common::pair_of(WRITER, WRITER, &[]);
+    let tc = Toolchain::detect().unwrap();
+    let programs = pair.programs(&tc);
+    programs.get(Side::New, BUILD_CAP).unwrap();
+    let snapshot = || {
+        let mut found = Vec::new();
+        files(pair.dir.path(), &mut found);
+        found.sort();
+        found
+    };
+    let before = snapshot();
+    let r = run(&tc, &programs, &[input("shipm_in_0", "00000000")], Side::New);
+    assert!(returned(&r), "{r:?}");
+    assert_eq!(r.value("return"), Some("00000000"), "files made outside /tmp, or its own binary opened for writing");
+    assert!(before == snapshot(), "the run changed a file of the check");
+}
+
+#[test]
+fn a_program_sees_no_other_file_of_the_check() {
+    // Counts the entries of the check's folder that it can see: the one path
+    // to its own binary.
+    let unit = r#"#include <dirent.h>
+#include <string.h>
+#include <unistd.h>
+int NAME(int a)
+{
+  char dir[4096] = "";
+  int seen = 0;
+  if (readlink("/proc/self/exe", dir, sizeof dir - 1) < 0)
+    return -1;
+  for (int up = 0; up < 3; up++) {
+    *strrchr(dir, '/') = 0;
+    DIR *d = opendir(dir);
+    if (!d)
+      return -2;
+    for (struct dirent *e; (e = readdir(d));)
+      seen += e->d_name[0] != '.';
+    closedir(d);
+  }
+  return seen;
+}
+"#;
+    let (old, new) = run_both(&common::pair_of(unit, unit, &[]), &[input("shipm_in_0", "00000000")]);
+    // Its binary, its own folder, and the folder that holds both programs'.
+    assert_eq!(old.value("return"), Some("03000000"), "{old:?}");
+    assert_eq!(new.value("return"), Some("03000000"), "{new:?}");
+}
+
+fn canned(values: &[(&str, &str)]) -> ReplayRun {
+    let values = values.iter().map(|(name, hex)| (name.to_string(), hex.to_string())).collect();
+    ReplayRun { end: End::Returned, values, calls: Vec::new(), problems: Vec::new() }
+}
+
+#[test]
+fn a_result_only_the_new_program_names_is_not_repeated() {
+    // The new version's program is the pull request's: a name it makes up
+    // must not reach the report, and a result it leaves out is a difference.
+    let old = canned(&[("return", "00"), ("param.p", "01")]);
+    let new = canned(&[("return", "00"), ("made.up", "ff")]);
+    let want = Difference { check: "shipm.param.p".into(), old: "01".into(), new: String::new() };
+    assert_eq!(differences(&old, &new), vec![want]);
 }

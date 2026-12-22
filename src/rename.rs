@@ -184,6 +184,19 @@ impl Unit {
         out
     }
 
+    /// The unit with every identifier `from` written as `to`.
+    pub fn rename(&self, from: &str, to: &str) -> String {
+        let mut out = String::with_capacity(self.text.len());
+        let mut last = 0;
+        for ident in self.idents.iter().filter(|i| &self.text[i.start..i.end] == from) {
+            out.push_str(&self.text[last..ident.start]);
+            out.push_str(to);
+            last = ident.end;
+        }
+        out.push_str(&self.text[last..]);
+        out
+    }
+
     /// The unit with `static` and `inline` removed from every file-scope
     /// declaration of each name in `names` (prototypes, definitions and
     /// variables), so code in another unit can link to them. Other names

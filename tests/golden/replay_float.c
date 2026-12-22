@@ -1,0 +1,26 @@
+
+/* shipm: runs scale once and reports what it did (generated) */
+void shipm_read_input(const char *name, void *to, unsigned long size);
+void shipm_report_assume(const char *what, int holds);
+void shipm_report_bound(const char *id);
+void shipm_report_value(const char *what, const void *from, unsigned long size);
+void shipm_report_float(const char *what, const void *from, unsigned long size);
+void shipm_report_call(const char *name);
+void shipm_report_arg(const void *from, unsigned long size);
+void shipm_report_float_arg(const void *from, unsigned long size);
+void shipm_report_call_end(void);
+void shipm_report_assert(const char *assertion) __attribute__((__noreturn__));
+void shipm_report_no_return(const char *name) __attribute__((__noreturn__));
+long shipm_offset(const void *p, const void *base, unsigned long size);
+void shipm_stubs_begin(void);
+
+void shipm_harness(void)
+{
+  double shipm_in_0;
+  shipm_read_input("shipm_in_0", &shipm_in_0, sizeof shipm_in_0);
+  float shipm_in_1;
+  shipm_read_input("shipm_in_1", &shipm_in_1, sizeof shipm_in_1);
+  shipm_stubs_begin();
+  double shipm_out = scale(shipm_in_0, shipm_in_1);
+  shipm_report_float("return", &shipm_out, sizeof shipm_out);
+}

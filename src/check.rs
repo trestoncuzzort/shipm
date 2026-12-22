@@ -3,9 +3,9 @@
 //! For each C function the range changes: preprocess its file at both
 //! revisions (inside the sandbox), rename the old unit so it links beside
 //! the new one, append the harness and the stand-ins to the new unit, run
-//! CBMC, replay what it finds under the sanitizers, and decide.
+//! CBMC, run each version as a program of its own on the inputs it proposes,
+//! and decide by what the two programs do.
 
-use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -18,20 +18,22 @@ use anyhow::{anyhow, bail, Context, Result};
 use sha2::{Digest, Sha256};
 
 use crate::build::{self, BuildInfo, CompileDb, Preprocessed};
-use crate::cbmc::{self, Property};
+use crate::cbmc;
 use crate::cfuncs::{functions, unread_lines};
 use crate::changed::changed_functions;
 use crate::ctypes::{global_kind, GlobalKind, Kind};
 use crate::diffparse::parse_unified_zero;
 use crate::git::{ChangedFile, CheckoutFiles, Repo, TempWorktree};
-use crate::harness::{self, Bounds, Global, RUNTIME_H};
-use crate::model::{CFunction, ChangeStatus, ChangedFunction, FileChange, FunctionChange, LineRange, Outcome};
+use crate::harness::{self, Bounds, Global, Plan};
+use crate::model::{
+    CFunction, ChangeStatus, ChangedFunction, FileChange, FunctionChange, InputValue, LineRange, Outcome, Unsupported,
+};
 use crate::parsed::ParsedUnit;
 use crate::receipt::{FunctionReceipt, FunctionRef, Parameter, Receipt, Tools, UncheckedFile, LIMITS, SCHEMA};
 use crate::rename::{Unit, OLD_SUFFIX};
-use crate::replay::{self, ReplayRun, Side};
+use crate::replay::{self, Programs, Side};
 use crate::report::outcome_word;
-use crate::stubs;
+use crate::stubs::{self, StandIns};
 use crate::text::{self, log_line, shorten, without_temp_names};
 use crate::tools::{Toolchain, PINNED_CBMC};
 use crate::verdict::{decide, deepen, unwind_schedule, Replay};
@@ -429,10 +431,15 @@ impl Run<'_> {
             new_unit.defined_functions().into_iter().chain(old_unit.defined_functions()).collect();
         no_return.retain(|n| used.contains(n) && !defined_functions.contains(n));
         let ends_runs = asserts || !stubs::outside_functions(&no_return, &used).is_empty();
-        let harness_text = match harness::generate_with(f, &globals, bounds, types, ends_runs) {
-            Ok(text) => text,
+        // The model and the new version's program are written from the new
+        // unit, and the old version's program from the old unit alone.
+        let plans = Plan::new(f, &globals, bounds, types)
+            .and_then(|new| Ok((new, Plan::new(&harness::with_names_of(old_f, f), &globals, bounds, &old.types)?)));
+        let (new_plan, old_plan) = match plans {
+            Ok(plans) => plans,
             Err(u) => return Ok(Compared::unknown(format!("unsupported type: {}", u.0))),
         };
+        let harness_text = new_plan.model(ends_runs);
 
         // The old unit: the target and the tracked globals lose `static` so
         // the harness in the other unit reaches them, then every function
@@ -444,24 +451,26 @@ impl Run<'_> {
         let old_text = Unit::parse(old_unit.strip_static(&strip))?.rename_old(OLD_SUFFIX, &renamed);
         // A non-static `inline` target has no external definition at -O0.
         let new_text = new_unit.strip_static(&[name]);
-        let (old_text, new_text, assert_text) = if asserts {
-            (
-                format!("{}{old_text}", stubs::ASSERT_RENAME),
-                format!("{}{new_text}", stubs::ASSERT_RENAME),
-                stubs::ASSERT_STAND_IN,
-            )
+        let (old_text, new_text) = if asserts {
+            let to_stand_in =
+                |text| Unit::parse(text).map(|unit| unit.rename(stubs::ASSERT_FAIL, stubs::ASSERT_STAND_IN));
+            (to_stand_in(old_text)?, to_stand_in(new_text)?)
         } else {
-            (old_text, new_text, "")
+            (old_text, new_text)
         };
 
-        let files = [PathBuf::from("new.c"), PathBuf::from("old.c")];
-        fs::write(dir.join("harness_runtime.h"), RUNTIME_H)?;
-        fs::write(dir.join("old.c"), &old_text)?;
-        fs::write(dir.join("new.c"), format!("{new_text}{harness_text}"))?;
+        // CBMC's tools get a folder that no program of either version is
+        // given. The names end in .i: the units are preprocessed already, and
+        // a second time a `#define` that a macro printed would take effect.
+        let model_dir = dir.join("model");
+        let files = [PathBuf::from("new.i"), PathBuf::from("old.i")];
+        fs::create_dir(&model_dir)?;
+        fs::write(model_dir.join("old.i"), &old_text)?;
+        fs::write(model_dir.join("new.i"), format!("{new_text}{harness_text}"))?;
 
         // The first link of both units: where a type that differs between
         // the versions shows.
-        let undefined = match cbmc::undefined_functions(&self.tc, dir, &files, left()) {
+        let undefined = match cbmc::undefined_functions(&self.tc, &model_dir, &files, left()) {
             Ok(Some(undefined)) => undefined,
             Ok(None) => return Ok(Compared::unknown("time cap")),
             Err(e) => match cbmc::type_conflict(&format!("{e:#}"), name) {
@@ -471,54 +480,42 @@ impl Run<'_> {
         };
         let outside = stubs::outside_functions(&undefined, &used);
         let library_models = stubs::library_models(&undefined, &used);
-        let stand_in_text = match stubs::generate_with(&outside, &new.prototypes, bounds, types, &no_return) {
-            Ok(text) => format!("{text}{assert_text}"),
+        let stand_in_text = match StandIns::new(&outside, &new.prototypes, bounds, types, &no_return) {
+            Ok(stand_ins) => stand_ins.with_assert(asserts).model(),
             Err(u) => return Ok(Compared::unknown(format!("unsupported: {}", u.0))),
         };
-        fs::write(dir.join("new.c"), format!("{new_text}{harness_text}{stand_in_text}"))?;
+        fs::write(model_dir.join("new.i"), format!("{new_text}{harness_text}{stand_in_text}"))?;
 
-        // Each replay is built the first time a finding needs it. The
-        // library replay leaves the stand-ins out, so outside calls reach the
-        // real C library; it links only when that is all the outside code
-        // there is, and it goes first: what it shows needs no stand-in.
-        let with_stubs_bin: RefCell<Option<Result<PathBuf, String>>> = RefCell::new(None);
-        let with_stubs = |p: &Property, side: Side| -> Result<ReplayRun> {
-            let mut slot = with_stubs_bin.borrow_mut();
-            let bin = slot.get_or_insert_with(|| {
-                replay::build(&self.tc, dir, &files, REPLAY_BUILD_CAP.min(left())).map_err(|e| format!("{e:#}"))
-            });
-            match bin {
-                Ok(bin) => {
-                    replay::run(&self.tc, bin, &p.inputs, side, REPLAY_RUN_CAP.min(left()), REPLAY_MEMORY_CAP_MB)
-                }
-                Err(e) => Err(anyhow!("{e}")),
-            }
+        // Outside calls go to the real C library first: what that pair of
+        // programs shows needs no stand-in's answer. It links only when the
+        // library is all the outside code there is. In the other pair each
+        // version has stand-ins for what it calls, from its own prototypes.
+        let programs = |folder: &str, stand_ins: &dyn Fn(&ParsedUnit) -> Result<StandIns, Unsupported>| {
+            let text = |unit: &ParsedUnit, text: &str, plan: &Plan, side: Side| {
+                let stand_ins = stand_ins(unit)?.with_assert(asserts);
+                Ok(format!("{text}{}{}", plan.replay(side), stand_ins.replay()))
+            };
+            Programs::new(
+                &self.tc,
+                dir.join(folder),
+                text(old, &old_text, &old_plan, Side::Old),
+                text(new, &new_text, &new_plan, Side::New),
+            )
         };
-        let library_bin: RefCell<Option<Result<PathBuf, String>>> = RefCell::new(None);
-        let with_library = |p: &Property, side: Side| -> Result<ReplayRun> {
-            let mut slot = library_bin.borrow_mut();
-            let bin = slot.get_or_insert_with(|| {
-                let lib = dir.join("library");
-                let hooks =
-                    stubs::generate_with(&[], &[], bounds, types, &BTreeSet::new()).map_err(|u| u.0)? + assert_text;
-                let write = || -> Result<PathBuf> {
-                    fs::create_dir_all(&lib)?;
-                    fs::write(lib.join("harness_runtime.h"), RUNTIME_H)?;
-                    fs::write(lib.join("old.c"), &old_text)?;
-                    fs::write(lib.join("new.c"), format!("{new_text}{harness_text}{hooks}"))?;
-                    replay::build(&self.tc, &lib, &files, REPLAY_BUILD_CAP.min(left()))
-                };
-                write().map_err(|e| format!("{e:#}"))
-            });
-            match bin {
-                Ok(bin) => {
-                    replay::run(&self.tc, bin, &p.inputs, side, REPLAY_RUN_CAP.min(left()), REPLAY_MEMORY_CAP_MB)
-                }
-                Err(e) => Err(anyhow!("{e}")),
-            }
+        let library = programs("library", &|_| Ok(StandIns::none()));
+        let stand_ins = programs("stand-ins", &|unit| {
+            let used = unit.unit.names_used(name);
+            let outside: Vec<String> = outside.iter().filter(|n| used.contains(*n)).cloned().collect();
+            StandIns::new(&outside, &unit.prototypes, bounds, &unit.types, &no_return)
+        });
+        let run = |programs: &Programs, inputs: &[InputValue], side: Side| {
+            let bin = programs.get(side, REPLAY_BUILD_CAP.min(left()))?;
+            replay::run(&self.tc, bin, inputs, REPLAY_RUN_CAP.min(left()), REPLAY_MEMORY_CAP_MB)
         };
+        let with_library = |inputs: &[InputValue], side: Side| run(&library, inputs, side);
+        let with_stand_ins = |inputs: &[InputValue], side: Side| run(&stand_ins, inputs, side);
         let replays: Vec<Replay> =
-            if outside.is_empty() { vec![&with_stubs] } else { vec![&with_library, &with_stubs] };
+            if outside.is_empty() { vec![&with_stand_ins] } else { vec![&with_library, &with_stand_ins] };
         // A structure argument's pointers hold arbitrary bytes, so a crash
         // through one says nothing about a real caller.
         let crash_doubt = f.params.iter().enumerate().find_map(|(k, p)| match types.classify(&p.type_text) {
@@ -538,7 +535,7 @@ impl Run<'_> {
             if left().is_zero() {
                 return time_cap();
             }
-            let found = cbmc::run(&self.tc, dir, &files, &Bounds { unwind, ..*bounds }, left())?;
+            let found = cbmc::run(&self.tc, &model_dir, &files, &Bounds { unwind, ..*bounds }, left())?;
             match decide(&found, &replays, crash_doubt.as_deref()) {
                 // A replay the cap cut short says nothing more than that.
                 Outcome::Unknown { .. } if left().is_zero() => time_cap(),

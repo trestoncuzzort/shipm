@@ -6,13 +6,17 @@
 //! only come from the changed code. It also compares the calls themselves:
 //! which outside functions each copy calls, in what order, and with which
 //! integer and floating-point arguments.
+//!
+//! As with the harness, there are two texts: for the model checker, where
+//! one set of stand-ins serves both copies and compares their calls, and for
+//! a replay program, where the stand-ins report the one version's calls and
+//! [`differences`](crate::replay::differences) compares them.
 
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
 
-use crate::cfuncs::prototypes;
 use crate::ctypes::{declare, Kind, Typedefs};
-use crate::harness::Bounds;
+use crate::harness::{equal_floats, Bounds};
 use crate::model::{CFunction, Unsupported};
 
 /// C library functions left to CBMC's own models. They read or write
@@ -65,21 +69,14 @@ const LIBRARY_MODELS: &[&str] = &[
     "__errno_location",
 ];
 
-/// What glibc's and musl's `assert` call when the assertion fails. The
-/// check renames it in both units (see [`ASSERT_RENAME`]): CBMC would turn a
-/// call to it into an assertion of its own and run on past it.
+/// What glibc's and musl's `assert` call when the assertion fails.
 pub const ASSERT_FAIL: &str = "__assert_fail";
 
-/// Put in front of both units of a function that reaches `assert`, so its
-/// failure calls the stand-in below, in the model checker and in the replay.
-pub const ASSERT_RENAME: &str = "#define __assert_fail shipm_assert_fail\n";
-
-/// The stand-in for a failed `assert`: it ends the copy's run, as the abort
-/// it stands for ends the program (see `SHIPM_ASSERT_FAILED`).
-pub const ASSERT_STAND_IN: &str = "\n/* shipm: a failed assert ends the copy's run (generated). */\n\
-     void shipm_assert_fail(const char *shipm_assertion, const char *shipm_file, unsigned int shipm_line,\n\
-     \x20                      const char *shipm_function)\n{\n  (void)shipm_file;\n  (void)shipm_line;\n  \
-     (void)shipm_function;\n  SHIPM_ASSERT_FAILED(shipm_assertion);\n}\n";
+/// What the check renames [`ASSERT_FAIL`] to, in both units of a function
+/// that reaches `assert`: CBMC would turn a call to the real name into an
+/// assertion of its own and run on past it. The stand-in with this name ends
+/// the run, as the abort it stands for ends the program.
+pub const ASSERT_STAND_IN: &str = "shipm_assert_fail";
 
 /// The undefined functions that need a stand-in: those the compared
 /// functions use, minus CBMC's internals, compiler builtins, the harness's
@@ -101,153 +98,253 @@ pub fn library_models(undefined: &BTreeSet<String>, used: &BTreeSet<String>) -> 
     undefined.iter().filter(|name| used.contains(*name) && LIBRARY_MODELS.contains(&name.as_str())).cloned().collect()
 }
 
-struct Arg {
-    decl: String,
-    /// The log element type, for an argument that is compared.
-    compared: Option<(String, bool)>,
+/// One function outside both versions.
+#[derive(Debug, Clone)]
+struct StandIn {
+    name: String,
+    return_type: String,
+    /// Its parameters as its definition lists them, named `shipm_a<j>`.
+    params: String,
+    /// The type of its answers; `None` when it returns nothing.
+    answer: Option<String>,
+    /// The arguments that are compared: position, type, whether it is a float.
+    compared: Vec<(usize, String, bool)>,
+    /// Declared never to return (`die()`, `fatal()`): a call to it ends the
+    /// run, as a failed assert does, rather than answer.
+    no_return: bool,
 }
 
-/// The stand-ins for `outside` (their prototypes are read from the unit
-/// they are appended to), followed by the two hooks every harness calls:
-/// `shipm_stubs_begin` fills the shared answers and `shipm_calls_equal`
-/// says whether both copies made the same calls.
-pub fn generate(outside: &[String], unit_text: &str, bounds: &Bounds, types: &Typedefs) -> Result<String, Unsupported> {
-    let declared = prototypes(unit_text).map_err(|e| Unsupported(format!("reading prototypes: {e}")))?;
-    generate_with(outside, &declared, bounds, types, &BTreeSet::new())
+/// The stand-ins one program needs.
+#[derive(Debug, Clone)]
+pub struct StandIns {
+    functions: Vec<StandIn>,
+    max_calls: u32,
+    asserts: bool,
 }
 
-/// [`generate`], from the unit's prototypes (`declared`), where the
-/// functions in `no_return` are declared never to return (`die()`,
-/// `fatal()`): their stand-ins end the copy's run, as a failed assert does,
-/// rather than answer.
-pub fn generate_with(
-    outside: &[String],
-    declared: &[CFunction],
-    bounds: &Bounds,
-    types: &Typedefs,
-    no_return: &BTreeSet<String>,
-) -> Result<String, Unsupported> {
-    let n = bounds.max_calls;
-    let mut by_name: HashMap<&str, &CFunction> = HashMap::new();
-    for p in declared {
-        by_name.entry(p.name.as_str()).or_insert(p);
+impl StandIns {
+    /// Stand-ins for `outside`, whose prototypes are in `declared` (read
+    /// from the unit the text is appended to). Those in `no_return` never
+    /// return.
+    pub fn new(
+        outside: &[String],
+        declared: &[CFunction],
+        bounds: &Bounds,
+        types: &Typedefs,
+        no_return: &BTreeSet<String>,
+    ) -> Result<StandIns, Unsupported> {
+        let mut by_name: HashMap<&str, &CFunction> = HashMap::new();
+        for p in declared {
+            by_name.entry(p.name.as_str()).or_insert(p);
+        }
+        let mut functions = Vec::new();
+        for name in outside {
+            let proto = by_name
+                .get(name.as_str())
+                .ok_or_else(|| Unsupported(format!("outside function {name} has no prototype")))?;
+            functions.push(stand_in(proto, types, no_return.contains(name))?);
+        }
+        Ok(StandIns { functions, max_calls: bounds.max_calls, asserts: false })
     }
 
-    let mut s = String::new();
-    s.push_str(
-        "\n/* shipm: stand-ins for code outside both versions (generated). Both copies get\n   \
-         the same answer for their k-th call to a function; their calls are compared\n   \
-         in order, with their integer and floating-point arguments. */\n",
-    );
-    if !outside.is_empty() {
-        let _ = writeln!(
-            s,
-            "int shipm_calls_differ;\nint shipm_order[2];\nint shipm_order_fn[{}];",
-            n as usize * outside.len()
+    /// No stand-ins, for a program that calls the real C library.
+    pub fn none() -> StandIns {
+        StandIns { functions: Vec::new(), max_calls: 0, asserts: false }
+    }
+
+    /// The same, and with the stand-in for a failed `assert` when `asserts`.
+    pub fn with_assert(self, asserts: bool) -> StandIns {
+        StandIns { asserts, ..self }
+    }
+
+    fn answering(&self) -> impl Iterator<Item = &StandIn> {
+        self.functions.iter().filter(|f| !f.no_return)
+    }
+
+    /// The text for the model checker: each stand-in, then the two functions
+    /// the harness calls. `shipm_stubs_begin` fills the shared answers with
+    /// any value, and `shipm_calls_equal` says whether both copies made the
+    /// same calls.
+    pub fn model(&self) -> String {
+        let n = self.max_calls;
+        let mut s = String::from(
+            "\n/* shipm: stand-ins for code outside both versions (generated). Both copies get\n   \
+             the same answer for their k-th call to a function; their calls are compared\n   \
+             in order, with their integer and floating-point arguments. */\n",
         );
-    }
-    let mut answers = Vec::new();
-    for (id, name) in outside.iter().enumerate() {
-        let proto = by_name
-            .get(name.as_str())
-            .ok_or_else(|| Unsupported(format!("outside function {name} has no prototype")))?;
-        if no_return.contains(name) {
-            let params: Vec<String> = proto
-                .params
-                .iter()
-                .enumerate()
-                .map(|(j, p)| {
-                    if p.type_text == "..." {
-                        "...".to_string()
-                    } else {
-                        declare(&p.type_text, &format!("shipm_a{j}"))
-                    }
-                })
-                .collect();
-            let params = if params.is_empty() { "void".to_string() } else { params.join(", ") };
-            let _ = writeln!(s, "{} {name}({params})\n{{\n  SHIPM_NO_RETURN(\"{name}\");\n}}", proto.return_type);
-            continue;
+        if !self.functions.is_empty() {
+            let _ = writeln!(
+                s,
+                "int shipm_calls_differ;\nint shipm_order[2];\nint shipm_order_fn[{}];",
+                n as usize * self.functions.len()
+            );
         }
-        let ret = match types.classify(&proto.return_type) {
-            Kind::Int { c_type } => Some(c_type),
-            Kind::Float { c_type } => Some(c_type),
-            Kind::Void => None,
-            _ => return Err(Unsupported(format!("outside function {name} returns {}", proto.return_type))),
-        };
-        let args: Vec<Arg> = proto
-            .params
-            .iter()
-            .enumerate()
-            .map(|(j, p)| {
-                if p.type_text == "..." {
-                    return Arg { decl: "...".into(), compared: None };
-                }
-                let compared = match types.classify(&p.type_text) {
-                    Kind::Int { c_type } => Some((c_type, false)),
-                    Kind::Float { c_type } => Some((c_type, true)),
-                    _ => None,
-                };
-                Arg { decl: declare(&p.type_text, &format!("shipm_a{j}")), compared }
-            })
-            .collect();
-
-        let calls = format!("shipm_calls_{name}");
-        let _ = writeln!(s, "int {calls}[2];");
-        if let Some(t) = &ret {
-            let _ = writeln!(s, "{t} shipm_ret_{name}[{n}];");
-            answers.push((t.clone(), name.clone()));
-        }
-        for (j, arg) in args.iter().enumerate() {
-            if let Some((t, _)) = &arg.compared {
+        for (id, f) in self.functions.iter().enumerate() {
+            let name = &f.name;
+            if f.no_return {
+                let _ = writeln!(s, "{} {name}({})\n{{\n{MODEL_END}}}", f.return_type, f.params);
+                continue;
+            }
+            let calls = format!("shipm_calls_{name}");
+            let _ = writeln!(s, "int {calls}[2];");
+            if let Some(t) = &f.answer {
+                let _ = writeln!(s, "{t} shipm_ret_{name}[{n}];");
+            }
+            for (j, t, _) in &f.compared {
                 let _ = writeln!(s, "{t} shipm_args_{name}_{j}[{n}];");
             }
-        }
-        let params = if args.is_empty() {
-            "void".to_string()
-        } else {
-            args.iter().map(|a| a.decl.as_str()).collect::<Vec<_>>().join(", ")
-        };
-        let _ = writeln!(s, "{} {name}({params})\n{{", proto.return_type);
-        let _ = writeln!(s, "  SHIPM_BOUND({calls}[shipm_side] < {n}, \"shipm.bound.calls\");");
-        s.push_str("  SHIPM_STUB_USED();\n  if (shipm_side == 0) {\n");
-        let _ = writeln!(s, "    shipm_order_fn[shipm_order[0]] = {id};");
-        let mut same_args = Vec::new();
-        for (j, arg) in args.iter().enumerate() {
-            if let Some((_, is_float)) = &arg.compared {
+            let _ = writeln!(s, "{} {name}({})\n{{", f.return_type, f.params);
+            // A bound of the check: reaching it is a property of its own, and
+            // paths past it are not explored.
+            let _ = writeln!(s, "  __CPROVER_assert({calls}[shipm_side] < {n}, \"shipm.bound.calls\");");
+            let _ = writeln!(s, "  __CPROVER_assume({calls}[shipm_side] < {n});");
+            let _ = writeln!(s, "  if (shipm_side == 0) {{\n    shipm_order_fn[shipm_order[0]] = {id};");
+            let mut same_args = Vec::new();
+            for (j, _, float) in &f.compared {
                 let log = format!("shipm_args_{name}_{j}");
                 let _ = writeln!(s, "    {log}[{calls}[0]] = shipm_a{j};");
-                same_args.push(if *is_float {
-                    format!("SHIPM_EQ_FP({log}[{calls}[1]], shipm_a{j})")
+                let (was, is) = (format!("{log}[{calls}[1]]"), format!("shipm_a{j}"));
+                same_args.push(if *float {
+                    format!("({})", equal_floats(&was, &is))
                 } else {
-                    format!("{log}[{calls}[1]] == shipm_a{j}")
+                    format!("{was} == {is}")
                 });
             }
+            let _ = writeln!(
+                s,
+                "  }} else if (shipm_order[1] >= shipm_order[0] || shipm_order_fn[shipm_order[1]] != {id}) {{\n    shipm_calls_differ = 1;"
+            );
+            if !same_args.is_empty() {
+                let _ = writeln!(s, "  }} else if (!({})) {{\n    shipm_calls_differ = 1;", same_args.join(" && "));
+            }
+            s.push_str("  }\n  shipm_order[shipm_side]++;\n");
+            if f.answer.is_some() {
+                let _ = writeln!(s, "  return shipm_ret_{name}[{calls}[shipm_side]++];\n}}");
+            } else {
+                let _ = writeln!(s, "  {calls}[shipm_side]++;\n}}");
+            }
         }
-        let _ = writeln!(
-            s,
-            "  }} else if (shipm_order[1] >= shipm_order[0] || shipm_order_fn[shipm_order[1]] != {id}) {{\n    shipm_calls_differ = 1;"
-        );
-        if !same_args.is_empty() {
-            let _ = writeln!(s, "  }} else if (!({})) {{\n    shipm_calls_differ = 1;", same_args.join(" && "));
+        if self.asserts {
+            let _ = writeln!(s, "{ASSERT_SIGNATURE}\n{{\n{MODEL_END}}}");
         }
-        s.push_str("  }\n  shipm_order[shipm_side]++;\n");
-        if ret.is_some() {
-            let _ = writeln!(s, "  return shipm_ret_{name}[{calls}[shipm_side]++];\n}}");
+
+        s.push_str("\nvoid shipm_stubs_begin(void)\n{\n");
+        for f in self.answering() {
+            if let Some(t) = &f.answer {
+                let name = &f.name;
+                let _ = writeln!(s, "  {t} shipm_rets_{name}[{n}];");
+                let _ = writeln!(s, "  memcpy(shipm_ret_{name}, shipm_rets_{name}, sizeof shipm_ret_{name});");
+            }
+        }
+        s.push_str("}\n\nint shipm_calls_equal(void)\n{\n");
+        if self.functions.is_empty() {
+            s.push_str("  return 1;\n}\n");
         } else {
-            let _ = writeln!(s, "  {calls}[shipm_side]++;\n}}");
+            s.push_str("  return !shipm_calls_differ && shipm_order[0] == shipm_order[1];\n}\n");
         }
+        s
     }
 
-    s.push_str("\nvoid shipm_stubs_begin(void)\n{\n");
-    for (t, name) in &answers {
-        let _ = writeln!(s, "  SHIPM_INPUT_BUF({t}, shipm_rets_{name}, {n});");
-        let _ = writeln!(s, "  memcpy(shipm_ret_{name}, shipm_rets_{name}, sizeof shipm_ret_{name});");
+    /// The text for one version's replay program: each stand-in reports the
+    /// call and gives the answer the counterexample holds for it.
+    pub fn replay(&self) -> String {
+        let n = self.max_calls;
+        let mut s = String::from(
+            "\n/* shipm: stand-ins for code outside this version (generated): each reports its\n   \
+             call and gives the counterexample's answer. */\n",
+        );
+        for f in &self.functions {
+            let name = &f.name;
+            if f.no_return {
+                let _ = writeln!(
+                    s,
+                    "{} {name}({})\n{{\n  shipm_report_no_return(\"{name}\");\n}}",
+                    f.return_type, f.params
+                );
+                continue;
+            }
+            let calls = format!("shipm_calls_{name}");
+            let _ = writeln!(s, "int {calls};");
+            if let Some(t) = &f.answer {
+                let _ = writeln!(s, "{t} shipm_ret_{name}[{n}];");
+            }
+            let _ = writeln!(s, "{} {name}({})\n{{", f.return_type, f.params);
+            let _ = writeln!(s, "  if ({calls} >= {n})\n    shipm_report_bound(\"shipm.bound.calls\");");
+            let _ = writeln!(s, "  shipm_report_call(\"{name}\");");
+            for (j, _, float) in &f.compared {
+                let report = if *float { "shipm_report_float_arg" } else { "shipm_report_arg" };
+                let _ = writeln!(s, "  {report}((const void *)&shipm_a{j}, sizeof shipm_a{j});");
+            }
+            s.push_str("  shipm_report_call_end();\n");
+            if f.answer.is_some() {
+                let _ = writeln!(s, "  return shipm_ret_{name}[{calls}++];\n}}");
+            } else {
+                let _ = writeln!(s, "  {calls}++;\n}}");
+            }
+        }
+        if self.asserts {
+            let _ = writeln!(s, "{ASSERT_SIGNATURE}\n{{\n  shipm_report_assert(shipm_assertion);\n}}");
+        }
+
+        s.push_str("\nvoid shipm_stubs_begin(void)\n{\n");
+        for f in self.answering().filter(|f| f.answer.is_some()) {
+            let name = &f.name;
+            let _ =
+                writeln!(s, "  shipm_read_input(\"shipm_rets_{name}\", shipm_ret_{name}, sizeof shipm_ret_{name});");
+        }
+        s.push_str("}\n");
+        s
     }
-    s.push_str("}\n\nint shipm_calls_equal(void)\n{\n");
-    if outside.is_empty() {
-        s.push_str("  return 1;\n}\n");
-    } else {
-        s.push_str("  return !shipm_calls_differ && shipm_order[0] == shipm_order[1];\n}\n");
-    }
-    Ok(s)
+}
+
+/// The head of the stand-in for a failed `assert`.
+const ASSERT_SIGNATURE: &str =
+    "void shipm_assert_fail(const char *shipm_assertion, const char *shipm_file, unsigned int shipm_line,\n\
+     \x20                      const char *shipm_function)";
+
+/// How the model ends a copy's run. When the copy that runs second ends and
+/// the first one returned on the same input, that is worth a replay.
+const MODEL_END: &str = "  __CPROVER_assert(!(shipm_second && shipm_side == 1), \"shipm.assert.new\");\n  \
+     __CPROVER_assert(!(shipm_second && shipm_side == 0), \"shipm.assert.old\");\n  \
+     __CPROVER_assume(0);\n";
+
+fn stand_in(proto: &CFunction, types: &Typedefs, no_return: bool) -> Result<StandIn, Unsupported> {
+    let params: Vec<String> = proto
+        .params
+        .iter()
+        .enumerate()
+        .map(
+            |(j, p)| {
+                if p.type_text == "..." {
+                    "...".to_string()
+                } else {
+                    declare(&p.type_text, &format!("shipm_a{j}"))
+                }
+            },
+        )
+        .collect();
+    let answer = match types.classify(&proto.return_type) {
+        _ if no_return => None,
+        Kind::Int { c_type } | Kind::Float { c_type } => Some(c_type),
+        Kind::Void => None,
+        _ => return Err(Unsupported(format!("outside function {} returns {}", proto.name, proto.return_type))),
+    };
+    let compared = proto
+        .params
+        .iter()
+        .enumerate()
+        .filter_map(|(j, p)| match types.classify(&p.type_text) {
+            Kind::Int { c_type } => Some((j, c_type, false)),
+            Kind::Float { c_type } => Some((j, c_type, true)),
+            _ => None,
+        })
+        .collect();
+    Ok(StandIn {
+        name: proto.name.clone(),
+        return_type: proto.return_type.clone(),
+        params: if params.is_empty() { "void".to_string() } else { params.join(", ") },
+        answer,
+        compared,
+        no_return,
+    })
 }

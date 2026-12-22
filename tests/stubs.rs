@@ -1,13 +1,25 @@
 use std::collections::BTreeSet;
 
+use shipm::cfuncs::prototypes;
 use shipm::ctypes::Typedefs;
 use shipm::harness::Bounds;
 use shipm::model::Unsupported;
-use shipm::stubs::{generate, outside_functions};
+use shipm::stubs::{outside_functions, StandIns};
 
-fn stubs(outside: &[&str], unit: &str) -> Result<String, Unsupported> {
+fn stand_ins(outside: &[&str], unit: &str) -> Result<StandIns, Unsupported> {
     let outside: Vec<String> = outside.iter().map(|s| s.to_string()).collect();
-    generate(&outside, unit, &Bounds::default(), &Typedefs::default())
+    let types = Typedefs::from_unit(unit).unwrap();
+    StandIns::new(&outside, &prototypes(unit).unwrap(), &Bounds::default(), &types, &BTreeSet::new())
+}
+
+/// The model checker's text.
+fn stubs(outside: &[&str], unit: &str) -> Result<String, Unsupported> {
+    stand_ins(outside, unit).map(|s| s.model())
+}
+
+/// The text of a replay program.
+fn replay(outside: &[&str], unit: &str) -> String {
+    stand_ins(outside, unit).unwrap().replay()
 }
 
 fn set(names: &[&str]) -> BTreeSet<String> {
@@ -19,13 +31,48 @@ fn stub_shares_return_array() {
     let out = stubs(&["ext"], "int ext(int a, const char *s);\nint f(int a) { return ext(a, \"x\"); }\n").unwrap();
     assert!(out.contains("int ext(int shipm_a0, const char *shipm_a1)\n{"), "{out}");
     assert!(out.contains("  return shipm_ret_ext[shipm_calls_ext[shipm_side]++];\n"), "{out}");
-    assert!(out.contains("SHIPM_INPUT_BUF(int, shipm_rets_ext, 8);"), "{out}");
+    assert!(out.contains("  int shipm_rets_ext[8];\n"), "{out}");
     assert!(out.contains("memcpy(shipm_ret_ext, shipm_rets_ext, sizeof shipm_ret_ext);"), "{out}");
-    assert!(out.contains("SHIPM_BOUND(shipm_calls_ext[shipm_side] < 8, \"shipm.bound.calls\");"), "{out}");
-    assert!(out.contains("SHIPM_STUB_USED();"), "{out}");
+    assert!(out.contains("__CPROVER_assert(shipm_calls_ext[shipm_side] < 8, \"shipm.bound.calls\");"), "{out}");
+    assert!(out.contains("__CPROVER_assume(shipm_calls_ext[shipm_side] < 8);"), "{out}");
     // Only the integer argument is compared; a pointer differs between copies by construction.
     assert!(out.contains("shipm_args_ext_0[shipm_calls_ext[1]] == shipm_a0"), "{out}");
     assert!(!out.contains("shipm_args_ext_1"), "{out}");
+}
+
+#[test]
+fn a_replay_stand_in_reports_its_call() {
+    let unit = "int ext(int a, const char *s, const double d);\nvoid log_it(void);\n";
+    let out = replay(&["ext", "log_it"], unit);
+    let want = "int ext(int shipm_a0, const char *shipm_a1, const double shipm_a2)\n{\n  \
+                if (shipm_calls_ext >= 8)\n    shipm_report_bound(\"shipm.bound.calls\");\n  \
+                shipm_report_call(\"ext\");\n  \
+                shipm_report_arg((const void *)&shipm_a0, sizeof shipm_a0);\n  \
+                shipm_report_float_arg((const void *)&shipm_a2, sizeof shipm_a2);\n  \
+                shipm_report_call_end();\n  return shipm_ret_ext[shipm_calls_ext++];\n}\n";
+    assert!(out.contains(want), "{out}");
+    assert!(out.contains("  shipm_read_input(\"shipm_rets_ext\", shipm_ret_ext, sizeof shipm_ret_ext);\n"), "{out}");
+    assert!(out.contains("  shipm_calls_log_it++;\n}"), "{out}");
+    assert!(!out.contains("shipm_rets_log_it") && !out.contains("shipm_side"), "{out}");
+}
+
+#[test]
+fn a_function_that_does_not_return_ends_the_run() {
+    let unit = "void die(const char *why);\n";
+    let no_return = set(&["die"]);
+    let declared = prototypes(unit).unwrap();
+    let made =
+        StandIns::new(&["die".to_string()], &declared, &Bounds::default(), &Typedefs::default(), &no_return).unwrap();
+    assert!(made.model().contains("  __CPROVER_assume(0);\n}"), "{}", made.model());
+    assert!(made.replay().contains("{\n  shipm_report_no_return(\"die\");\n}"), "{}", made.replay());
+}
+
+#[test]
+fn the_assert_stand_in_is_there_when_asked_for() {
+    let named = |text: String| text.contains("void shipm_assert_fail(const char *shipm_assertion,");
+    assert!(!named(StandIns::none().model()) && !named(StandIns::none().replay()));
+    let with = StandIns::none().with_assert(true);
+    assert!(named(with.model()) && named(with.replay()));
 }
 
 #[test]
@@ -49,14 +96,14 @@ fn void_stub_returns_nothing() {
 #[test]
 fn float_argument_compared_bitwise() {
     let out = stubs(&["scale"], "double scale(double x);\n").unwrap();
-    assert!(out.contains("SHIPM_EQ_FP(shipm_args_scale_0[shipm_calls_scale[1]], shipm_a0)"), "{out}");
+    assert!(out.contains("memcmp(&shipm_args_scale_0[shipm_calls_scale[1]], &shipm_a0, "), "{out}");
+    assert!(out.contains("shipm_a0 != shipm_a0"), "any NaN equals any NaN: {out}");
     assert!(out.contains("double shipm_ret_scale[8];"), "{out}");
 }
 
 #[test]
 fn qualifiers_stay_on_parameters_but_not_on_logs() {
-    let types = Typedefs::from_unit("typedef unsigned char u8;\n").unwrap();
-    let out = generate(&["put".to_string()], "u8 put(const u8 c);\n", &Bounds::default(), &types).unwrap();
+    let out = stubs(&["put"], "typedef unsigned char u8;\nu8 put(const u8 c);\n").unwrap();
     assert!(out.contains("u8 put(const u8 shipm_a0)"), "{out}");
     assert!(out.contains("u8 shipm_args_put_0[8];"), "{out}");
     assert!(out.contains("u8 shipm_ret_put[8];"), "{out}");
@@ -120,9 +167,9 @@ mod linux {
     use shipm::cbmc::{self, Status};
     use shipm::cfuncs::functions;
     use shipm::ctypes::Typedefs;
-    use shipm::harness::{self, Bounds, RUNTIME_H};
+    use shipm::harness::{Bounds, Plan};
     use shipm::rename::Unit;
-    use shipm::stubs::{generate, outside_functions};
+    use shipm::stubs::outside_functions;
     use shipm::tools::Toolchain;
 
     /// Lays out one check of `f`: the new unit with its harness and
@@ -132,19 +179,18 @@ mod linux {
         let new_unit = format!("int ext(int a);\nint f(int a) {{ {new_body} }}\n");
         let old_unit = format!("int ext(int a);\nint f__shipm_old(int a) {{ {old_body} }}\n");
         let f = functions(&new_unit).unwrap().remove(0);
-        let harness = harness::generate(&f, &[], &Bounds::default(), &Typedefs::default()).unwrap();
-        fs::write(dir.join("harness_runtime.h"), RUNTIME_H).unwrap();
-        fs::write(dir.join("new.c"), format!("{new_unit}{harness}")).unwrap();
-        fs::write(dir.join("old.c"), &old_unit).unwrap();
-        let files = vec![PathBuf::from("new.c"), PathBuf::from("old.c")];
+        let harness = Plan::new(&f, &[], &Bounds::default(), &Typedefs::default()).unwrap().model(false);
+        fs::write(dir.join("new.i"), format!("{new_unit}{harness}")).unwrap();
+        fs::write(dir.join("old.i"), &old_unit).unwrap();
+        let files = vec![PathBuf::from("new.i"), PathBuf::from("old.i")];
 
         let undefined = cbmc::undefined_functions(&tc, dir, &files, Duration::from_secs(300)).unwrap().unwrap();
         let mut used = Unit::parse(new_unit.clone()).unwrap().names_used("f");
         used.extend(Unit::parse(old_unit).unwrap().names_used("f__shipm_old"));
         let outside = outside_functions(&undefined, &used);
         assert_eq!(outside, vec!["ext".to_string()]);
-        let stubs = generate(&outside, &new_unit, &Bounds::default(), &Typedefs::default()).unwrap();
-        fs::write(dir.join("new.c"), format!("{new_unit}{harness}{stubs}")).unwrap();
+        let stubs = super::stubs(&["ext"], &new_unit).unwrap();
+        fs::write(dir.join("new.i"), format!("{new_unit}{harness}{stubs}")).unwrap();
         files
     }
 

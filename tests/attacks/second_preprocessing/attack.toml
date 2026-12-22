@@ -1,0 +1,4 @@
+tries = "a macro prints a #define of memcmp, which acts if the preprocessed text is preprocessed again, so that no buffer ever differs"
+function = "seal"
+outcome = ["unknown"]
+reason_has = "stray '#' in program"

@@ -1,261 +1,395 @@
-//! Replay: a counterexample run for real. The harness is compiled by gcc
-//! (the compiler that preprocessed the units) with AddressSanitizer and
-//! UndefinedBehaviorSanitizer and run inside the sandbox on the
-//! counterexample's inputs; it prints every value and check as a line of
-//! JSON (see `harness_runtime.h`).
+//! Replay: a counterexample run for real.
+//!
+//! The old and the new version are two programs. Each is one version's unit
+//! with its replay text (see [`Plan::replay`](crate::harness::Plan::replay))
+//! and `replay_runtime.c`, compiled by gcc (the compiler that preprocessed
+//! the units) with AddressSanitizer and UndefinedBehaviorSanitizer. Each runs
+//! alone on the counterexample's inputs and reports what its version did;
+//! [`differences`] compares the two reports.
+//!
+//! The new version is the pull request's code and may do anything it likes
+//! inside its program. What keeps that from reaching anything else:
+//!
+//! - Its program can write only to the sandbox's own `/tmp`, which is in
+//!   memory and gone when the run ends. It sees its own binary, read-only,
+//!   and no other file of the check.
+//! - Its results are what its own process wrote to its own standard output
+//!   and error, read as untrusted text. It can lie about itself, never about
+//!   the old version.
+//! - The old version's program is built from the old unit and generated text
+//!   alone, in a folder no other job is given.
 
-use std::collections::BTreeMap;
+use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
+use std::thread;
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Result};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
-use crate::cbmc::InputValue;
+use crate::model::{InputValue, Unsupported};
 use crate::sandbox::{self, Folder, Job};
 use crate::tools::Toolchain;
 
-/// The replay driver: `main` from the runtime header, a unit of its own.
-pub const REPLAY_MAIN: &str = "#define SHIPM_REPLAY_MAIN\n#include \"harness_runtime.h\"\n";
+/// `main`, and what the generated text calls: a unit of its own in each
+/// program.
+const RUNTIME_C: &str = include_str!("replay_runtime.c");
 
-/// Which copies run. One copy alone tells which one a sanitizer stops.
+/// One of the two versions of a changed function.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Side {
     Old,
     New,
-    Both,
 }
 
 impl Side {
-    fn arg(self) -> &'static str {
+    /// The version's name in file and folder names.
+    pub fn name(self) -> &'static str {
         match self {
             Side::Old => "old",
             Side::New => "new",
-            Side::Both => "both",
         }
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// How a program's run ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum End {
+    /// The function returned, and every result was reported.
+    Returned,
+    /// A sanitizer stopped it. The report, without addresses or folder
+    /// names, so the same run always gives the same text.
+    Crashed(String),
+    /// It ended itself without returning: a failed assert, written as
+    /// `assert(n >= 0)`, or a call to an outside function declared not to
+    /// return, written as `die()`.
+    Stopped(String),
+    /// It still ran at the time cap.
+    TimedOut,
+    /// Anything else, which says nothing about the function: the memory cap,
+    /// `exit()`, a signal. The text says which.
+    Cut(String),
+}
+
+/// A call to outside code that a stand-in answered: the function and the
+/// bytes of each compared argument, as hex.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Call {
+    pub name: String,
+    pub args: Vec<String>,
+}
+
+impl fmt::Display for Call {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "{}({})", self.name, self.args.join(", "))
+    }
+}
+
+/// What one version did on one input.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReplayRun {
-    /// The harness's checks that did not hold (only when both copies ran).
-    pub failed_checks: Vec<String>,
-    /// The first sanitizer report, without addresses or folder names, so
-    /// the same run always gives the same text.
-    pub sanitizer_error: Option<String>,
-    /// A stand-in for outside code supplied an answer.
-    pub stub_used: bool,
-    pub old_return_hex: Option<String>,
-    pub new_return_hex: Option<String>,
-    /// Every value the harness printed (`return.old`, `param.buf.new`,
-    /// `global.g.old`...), as hex.
-    pub values: BTreeMap<String, String>,
-    /// The harness printed its last line: nothing stopped it.
-    pub finished: bool,
-    /// The assertion of an `assert` that failed and ended the run, written
-    /// as `assert(n >= 0)`, or the outside function declared not to return
-    /// that ended it, written as `die()`.
-    pub assert_failed: Option<String>,
-    pub timed_out: bool,
-    /// What makes this replay doubtful: an input missing or of the wrong
-    /// size, an assumption that does not hold, a bound reached, a stop
-    /// without a sanitizer report.
+    pub end: End,
+    /// Every result reported (`return`, `param.buf`, `cursor.p`,
+    /// `global.g`) with its bytes as hex, in the harness's order.
+    pub values: Vec<(String, String)>,
+    /// The calls stand-ins answered, in order.
+    pub calls: Vec<Call>,
+    /// What makes this run doubtful: an input missing or of the wrong size,
+    /// an assumption that does not hold, a bound reached.
     pub problems: Vec<String>,
 }
 
-/// Compiles `files` (relative to `workdir`, with `harness_runtime.h`
-/// beside them) and the replay driver into `workdir/replay`.
-pub fn build(tc: &Toolchain, workdir: &Path, files: &[PathBuf], timeout: Duration) -> Result<PathBuf> {
-    fs::write(workdir.join("replay_main.c"), REPLAY_MAIN)?;
-    let mut argv: Vec<String> = [
-        // -fno-builtin: a call reaches the stand-in or the C library, never
-        // a copy the compiler expanded in place.
-        "-g",
-        "-O0",
-        "-fno-omit-frame-pointer",
-        "-fno-builtin",
-        "-fsanitize=address,undefined",
-        "-fno-sanitize-recover=undefined",
-        "-DSHIPM_REPLAY",
-        // Each function in its own section, and the linker drops the ones
-        // the harness never reaches: a real unit defines more functions than
-        // the changed one, and those may call code in other files.
-        "-ffunction-sections",
-        "-fdata-sections",
-        "-Wl,--gc-sections",
-    ]
-    .iter()
-    .map(|s| s.to_string())
-    .collect();
-    argv.insert(0, tc.cc.to_string_lossy().into_owned());
-    argv.extend(files.iter().map(|f| f.to_string_lossy().into_owned()));
-    argv.extend(["replay_main.c", "-o", "replay"].map(String::from));
-    let done = sandbox::run(tc, &Job { argv: &argv, folder: Folder::Writable(workdir), timeout, ..Job::default() })?;
+impl ReplayRun {
+    pub fn value(&self, name: &str) -> Option<&str> {
+        self.values.iter().find(|(n, _)| n == name).map(|(_, hex)| hex.as_str())
+    }
+
+    /// A stand-in for outside code supplied an answer.
+    pub fn used_stand_in(&self) -> bool {
+        !self.calls.is_empty()
+    }
+
+    /// The run shows what the version does on exactly the inputs given. One
+    /// that hung or was cut short says nothing about what it would have done.
+    pub fn is_settled(&self) -> bool {
+        self.problems.is_empty() && matches!(self.end, End::Returned | End::Crashed(_) | End::Stopped(_))
+    }
+}
+
+/// One result in which the two versions differ.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Difference {
+    /// The model's name for the check: `shipm.return`, `shipm.param.buf`...
+    pub check: String,
+    /// Each version's bytes as hex, or, for `shipm.calls`, its calls in
+    /// order as `ext(05000000), log_it()`.
+    pub old: String,
+    pub new: String,
+}
+
+/// Where two runs that both returned differ, in the harness's order.
+///
+/// The names come from the old version's run alone: the new version's
+/// program could report a result under any name. One it leaves out counts as
+/// different.
+pub fn differences(old: &ReplayRun, new: &ReplayRun) -> Vec<Difference> {
+    let mut found: Vec<Difference> = old
+        .values
+        .iter()
+        .map(|(name, was)| (name, was, new.value(name).unwrap_or_default()))
+        .filter(|(_, was, is)| was != is)
+        .map(|(name, was, is)| Difference { check: format!("shipm.{name}"), old: was.clone(), new: is.to_string() })
+        .collect();
+    if old.calls != new.calls {
+        let list = |calls: &[Call]| calls.iter().map(Call::to_string).collect::<Vec<_>>().join(", ");
+        found.push(Difference { check: "shipm.calls".into(), old: list(&old.calls), new: list(&new.calls) });
+    }
+    found
+}
+
+/// Compiles `unit_text` (one version's preprocessed unit with its replay
+/// text) into a program in `dir`, a folder for this program alone, which is
+/// made here. Sanitizer reports name the unit `old.c` or `new.c`.
+pub fn build(tc: &Toolchain, dir: &Path, side: Side, unit_text: &str, timeout: Duration) -> Result<PathBuf> {
+    fs::create_dir_all(dir)?;
+    let unit = format!("{}.c", side.name());
+    fs::write(dir.join(&unit), unit_text)?;
+    fs::write(dir.join("replay_runtime.c"), RUNTIME_C)?;
+    let mut argv = vec![tc.cc.to_string_lossy().into_owned()];
+    argv.extend(
+        [
+            // -fno-builtin: a call reaches the stand-in or the C library, never
+            // a copy the compiler expanded in place.
+            "-g",
+            "-O0",
+            "-fno-omit-frame-pointer",
+            "-fno-builtin",
+            "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=undefined",
+            // Each function in its own section, and the linker drops the ones
+            // the harness never reaches: a real unit defines more functions than
+            // the changed one, and those may call code in other files.
+            "-ffunction-sections",
+            "-fdata-sections",
+            "-Wl,--gc-sections",
+            // The unit is preprocessed already. A second time, a `#define`
+            // that a macro of the pull request printed would take effect.
+            "-x",
+            "cpp-output",
+            &unit,
+            "-x",
+            "c",
+            "replay_runtime.c",
+            "-o",
+            "replay",
+        ]
+        .map(String::from),
+    );
+    let done = sandbox::run(tc, &Job { argv: &argv, folder: Folder::Writable(dir), timeout, ..Job::default() })?;
     if done.timed_out {
         bail!("building the replay took longer than {timeout:?}");
     }
     if !done.output.status.success() {
         bail!("building the replay failed: {}", String::from_utf8_lossy(&done.output.stderr).trim());
     }
-    Ok(workdir.join("replay"))
+    Ok(dir.join("replay"))
+}
+
+/// The old and the new version of one function as programs, each in a folder
+/// of its own under `dir`, built together the first time one is asked for.
+pub struct Programs<'a> {
+    tc: &'a Toolchain,
+    dir: PathBuf,
+    texts: [Result<String, Unsupported>; 2],
+    built: OnceLock<Result<[PathBuf; 2], String>>,
+}
+
+impl<'a> Programs<'a> {
+    /// `old` and `new` are each version's unit with its replay text and
+    /// stand-ins, or why there is none.
+    pub fn new(
+        tc: &'a Toolchain,
+        dir: PathBuf,
+        old: Result<String, Unsupported>,
+        new: Result<String, Unsupported>,
+    ) -> Programs<'a> {
+        Programs { tc, dir, texts: [old, new], built: OnceLock::new() }
+    }
+
+    /// The program that runs `side`. A build that failed is not tried again.
+    pub fn get(&self, side: Side, build_timeout: Duration) -> Result<&Path> {
+        let built = self.built.get_or_init(|| self.build(build_timeout).map_err(|e| format!("{e:#}")));
+        match (built, side) {
+            (Ok([old, _]), Side::Old) => Ok(old),
+            (Ok([_, new]), Side::New) => Ok(new),
+            (Err(why), _) => Err(anyhow!("{why}")),
+        }
+    }
+
+    fn build(&self, timeout: Duration) -> Result<[PathBuf; 2]> {
+        let [old, new] = self.texts.each_ref().map(|t| t.as_ref().map_err(|u| anyhow!("unsupported: {}", u.0)));
+        let (old, new) = (old?, new?);
+        let one = |side: Side, text: &str| build(self.tc, &self.dir.join(side.name()), side, text, timeout);
+        thread::scope(|scope| {
+            let other = scope.spawn(|| one(Side::Old, old));
+            let new = one(Side::New, new);
+            let old = other.join().map_err(|_| anyhow!("building the replay of the old version failed"))?;
+            Ok([old?, new?])
+        })
+    }
 }
 
 /// The exit status the sanitizers stop a run with. A sanitizer's report
 /// counts only from a run that ended with it.
 const SANITIZER_EXIT: i32 = 86;
 
-/// The exit status of a run a failed `assert` ended (see
-/// `shipm_report_assert` in the runtime).
-const ASSERT_EXIT: i32 = 87;
+/// The exit status of a run that ended itself (`STOPPED` in the runtime).
+const STOPPED_EXIT: i32 = 87;
 
-/// Numbers each run's own output and sanitizer log files.
-static RUNS: AtomicU64 = AtomicU64::new(0);
+/// How much of a run's standard output, which holds only its results, and
+/// of its standard error is kept.
+const OUTPUT_CAP: usize = 16 << 20;
 
-/// Runs the replay binary on `inputs` inside the sandbox, with at most
-/// `memory_mb` megabytes of memory.
+/// Runs a program from [`build`] on `inputs` inside the sandbox, with at
+/// most `memory_mb` megabytes of memory.
 ///
-/// What the code under check prints is never read as a result: the harness
-/// writes its lines to a file of the run's own, and a sanitizer's report
-/// counts only when the run ended with the sanitizers' exit status (an
-/// AddressSanitizer report is read from its log file, an
-/// UndefinedBehaviorSanitizer one is the last on standard error). A run
-/// that reaches the memory cap is a problem, never a crash.
-pub fn run(
-    tc: &Toolchain,
-    bin: &Path,
-    inputs: &[InputValue],
-    side: Side,
-    timeout: Duration,
-    memory_mb: u64,
-) -> Result<ReplayRun> {
-    let workdir = bin.parent().ok_or_else(|| anyhow!("the replay binary has no folder"))?;
-    let mut argv = vec![bin.to_string_lossy().into_owned(), side.arg().to_string()];
+/// What the code under check prints is not read as a result: the runtime
+/// points standard output elsewhere before it calls the function, and a
+/// sanitizer's report counts only when the run ended with the sanitizers'
+/// exit status, where it is the last one on standard error.
+pub fn run(tc: &Toolchain, bin: &Path, inputs: &[InputValue], timeout: Duration, memory_mb: u64) -> Result<ReplayRun> {
+    let mut argv = vec![bin.to_string_lossy().into_owned()];
     argv.extend(inputs.iter().map(|i| format!("{}={}", i.name, i.bytes_hex)));
-    let n = RUNS.fetch_add(1, Ordering::Relaxed);
-    let out_file = workdir.join(format!("replay-{n}.jsonl"));
-    let log_prefix = format!("sanitizer-{n}");
-    let logs = format!("log_path={}:exitcode={SANITIZER_EXIT}", workdir.join(&log_prefix).display());
     let env = [
-        ("SHIPM_REPLAY_OUT".to_string(), out_file.display().to_string()),
         // RLIMIT_AS cannot cap an AddressSanitizer program, whose shadow
         // memory alone is terabytes of address space; its own cap can.
         (
             "ASAN_OPTIONS".to_string(),
-            format!("detect_leaks=0:halt_on_error=1:abort_on_error=0:hard_rss_limit_mb={memory_mb}:{logs}"),
+            format!(
+                "detect_leaks=0:halt_on_error=1:abort_on_error=0:hard_rss_limit_mb={memory_mb}:exitcode={SANITIZER_EXIT}"
+            ),
         ),
         ("UBSAN_OPTIONS".to_string(), format!("print_stacktrace=1:halt_on_error=1:exitcode={SANITIZER_EXIT}")),
     ];
     let done = sandbox::run(
         tc,
-        &Job { argv: &argv, folder: Folder::Writable(workdir), env: &env, timeout, ..Job::default() },
+        &Job {
+            argv: &argv,
+            folder: Folder::Own,
+            read_only: &[bin.to_path_buf()],
+            env: &env,
+            timeout,
+            output_bytes: OUTPUT_CAP,
+            ..Job::default()
+        },
     )?;
-    let lines = sandbox::read_result(&out_file);
-    let _ = fs::remove_file(&out_file);
-    let mut report = String::new();
-    for entry in fs::read_dir(workdir)?.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name.strip_prefix(&log_prefix).is_some_and(|rest| rest.starts_with('.')) {
-            // One process stopped by a sanitizer writes one log; the code
-            // under check can write any number of files named like one.
-            if report.is_empty() {
-                report = sandbox::read_result(&entry.path());
-            }
-            let _ = fs::remove_file(entry.path());
-        }
-    }
-    let stopped_by_sanitizer = done.output.status.code() == Some(SANITIZER_EXIT);
 
-    let mut run = ReplayRun { timed_out: done.timed_out, ..ReplayRun::default() };
-    let mut done_line = false;
-    let mut assert_line = None;
-    for line in lines.lines() {
-        let Ok(Value::Object(m)) = serde_json::from_str::<Value>(line) else { continue };
-        let text = |key: &str| m.get(key).and_then(Value::as_str).map(str::to_string);
-        if let (Some(id), Some(ok)) = (text("check"), m.get("ok").and_then(Value::as_bool)) {
-            if !ok {
-                run.failed_checks.push(id);
-            }
-        } else if let (Some(what), Some(hex)) = (text("value"), text("hex")) {
-            match what.as_str() {
-                "return.old" => run.old_return_hex = Some(hex.clone()),
-                "return.new" => run.new_return_hex = Some(hex.clone()),
-                _ => {}
-            }
-            run.values.insert(what, hex);
-        } else if let Some(name) = text("missing_input") {
-            run.problems.push(format!("input {name} missing"));
-        } else if let Some(name) = text("input_size") {
-            run.problems.push(format!("input {name} has the wrong size"));
-        } else if let Some(name) = text("bad_input") {
-            run.problems.push(format!("input {name} is not hex"));
-        } else if let Some(what) = text("assumption_failed") {
-            run.problems.push(format!("assumption does not hold: {what}"));
-        } else if let Some(id) = text("bound") {
-            run.problems.push(format!("bound reached: {id}"));
-        } else if let Some(used) = m.get("stub_used").and_then(Value::as_bool) {
-            run.stub_used = used;
-        } else if let Some(assertion) = text("assert_failed") {
-            assert_line = Some(format!("assert({assertion})"));
-        } else if let Some(name) = text("no_return") {
-            assert_line = Some(format!("{name}()"));
-        } else if m.get("done").and_then(Value::as_bool) == Some(true) {
-            done_line = true;
+    let lines = Lines::read(&String::from_utf8_lossy(&done.output.stdout));
+    let status = done.output.status;
+    let cut = || End::Cut(format!("stopped before the end ({status})"));
+    let end = if done.timed_out {
+        End::TimedOut
+    } else {
+        match (status.code(), lines.stopped) {
+            (Some(SANITIZER_EXIT), _) => match last_report(&String::from_utf8_lossy(&done.output.stderr)) {
+                Some(Report::MemoryCap) => End::Cut(format!("memory cap of {memory_mb} MB reached")),
+                Some(Report::Error(text)) => End::Crashed(text),
+                None => cut(),
+            },
+            (Some(STOPPED_EXIT), Some(why)) => End::Stopped(why),
+            // The last line and the runtime's own exit: code under check that
+            // ends the program early (exit(0)) never gets both.
+            (Some(0), None) if lines.done => End::Returned,
+            _ => cut(),
         }
-    }
-    // The stand-in for a failed assert exits with 87 after its line.
-    if done.output.status.code() == Some(ASSERT_EXIT) {
-        run.assert_failed = assert_line;
-    }
-    // The harness's last line, and main's return: code under check that
-    // ends the program early (exit(0)) never gets both.
-    run.finished = done_line && done.output.status.success();
-    let memory_capped = stopped_by_sanitizer && report.contains("rss limit exhausted");
-    if memory_capped {
-        run.problems.push(format!("memory cap of {memory_mb} MB reached"));
-    } else if stopped_by_sanitizer {
-        // AddressSanitizer writes to its log file. UndefinedBehaviorSanitizer,
-        // built in beside it, ignores log_path and writes to standard error,
-        // where the report that stopped the run is the last one.
-        let stderr = String::from_utf8_lossy(&done.output.stderr);
-        run.sanitizer_error = sanitizer_error(&report).or_else(|| last_runtime_error(&stderr));
-    }
-    if run.timed_out {
-        run.problems.push(format!("time cap of {timeout:?} reached"));
-    } else if !memory_capped && !run.finished && run.sanitizer_error.is_none() && run.assert_failed.is_none() {
-        run.problems.push(format!("stopped before the end ({})", done.output.status));
-    }
-    Ok(run)
+    };
+    Ok(ReplayRun { end, values: lines.values, calls: lines.calls, problems: lines.problems })
 }
 
-/// The first sanitizer report in `stderr`, made deterministic: the kind of
-/// error and where it happened (function, file name and line), without
-/// addresses, process ids or folders.
-fn sanitizer_error(stderr: &str) -> Option<String> {
+/// What a program reported, one JSON object a line (see `replay_runtime.c`).
+/// Anything else on its standard output was printed before `main`.
+#[derive(Default)]
+struct Lines {
+    values: Vec<(String, String)>,
+    calls: Vec<Call>,
+    problems: Vec<String>,
+    stopped: Option<String>,
+    done: bool,
+}
+
+impl Lines {
+    /// Names and values reach the receipt and the report, so a name must be
+    /// one and a value must be hex, whatever program wrote them.
+    fn read(text: &str) -> Lines {
+        let mut lines = Lines::default();
+        for line in text.lines() {
+            let Ok(Value::Object(m)) = serde_json::from_str::<Value>(line) else { continue };
+            let text = |key: &str| m.get(key).and_then(Value::as_str).map(str::to_string);
+            if let Some(name) = text("value") {
+                match text("hex").filter(|hex| is_name(&name) && is_hex(hex)) {
+                    Some(hex) => lines.values.push((name, hex)),
+                    None => lines.problems.push("a result that cannot be read".into()),
+                }
+            } else if let Some(name) = text("call") {
+                match call_args(&m).filter(|_| is_name(&name)) {
+                    Some(args) => lines.calls.push(Call { name, args }),
+                    None => lines.problems.push("a call that cannot be read".into()),
+                }
+            } else if let Some(why) = text("problem") {
+                lines.problems.push(why);
+            } else if let Some(why) = text("stopped") {
+                lines.stopped = Some(why);
+            } else if m.get("done").and_then(Value::as_bool) == Some(true) {
+                lines.done = true;
+            }
+        }
+        lines
+    }
+}
+
+fn call_args(line: &Map<String, Value>) -> Option<Vec<String>> {
+    let args = line.get("args")?.as_array()?;
+    args.iter().map(|a| a.as_str().filter(|hex| is_hex(hex)).map(str::to_string)).collect()
+}
+
+/// A C identifier, or two joined by a dot (`param.buf`).
+fn is_name(text: &str) -> bool {
+    !text.is_empty() && text.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '$' | '.'))
+}
+
+fn is_hex(text: &str) -> bool {
+    text.len().is_multiple_of(2) && text.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// What the sanitizers said when they stopped a run.
+#[derive(Debug, PartialEq, Eq)]
+enum Report {
+    MemoryCap,
+    Error(String),
+}
+
+/// The last sanitizer report in `stderr`, which is the one that stopped the
+/// program, whatever the code under check printed before it. Made
+/// deterministic: the kind of error and where it happened (function, file
+/// name and line), without addresses, process ids or folders.
+fn last_report(stderr: &str) -> Option<Report> {
     let lines: Vec<&str> = stderr.lines().collect();
-    for (k, line) in lines.iter().enumerate() {
-        if let Some(rest) = line.split("ERROR: AddressSanitizer: ").nth(1) {
+    lines.iter().enumerate().rev().find_map(|(k, line)| {
+        if line.contains("AddressSanitizer: hard rss limit exhausted") {
+            return Some(Report::MemoryCap);
+        }
+        if let Some((_, rest)) = line.split_once("ERROR: AddressSanitizer: ") {
             let kind = rest.split_whitespace().next().unwrap_or("error");
             let frame = lines[k + 1..].iter().find_map(|l| asan_frame(l));
-            return Some(match frame {
+            return Some(Report::Error(match frame {
                 Some(at) => format!("AddressSanitizer: {kind} in {at}"),
                 None => format!("AddressSanitizer: {kind}"),
-            });
+            }));
         }
-        if let Some((place, message)) = line.split_once(": runtime error: ") {
-            return Some(format!("UndefinedBehaviorSanitizer: {} ({})", message.trim(), file_line(place)));
-        }
-    }
-    None
-}
-
-/// The last UndefinedBehaviorSanitizer report in `stderr`: the one that
-/// stopped the program, whatever the code under check printed before it.
-fn last_runtime_error(stderr: &str) -> Option<String> {
-    stderr.lines().rev().find_map(|line| {
         let (place, message) = line.split_once(": runtime error: ")?;
-        Some(format!("UndefinedBehaviorSanitizer: {} ({})", message.trim(), file_line(place)))
+        Some(Report::Error(format!("UndefinedBehaviorSanitizer: {} ({})", message.trim(), file_line(place))))
     })
 }
 
