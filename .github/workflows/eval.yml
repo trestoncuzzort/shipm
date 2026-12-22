@@ -1,33 +1,150 @@
 name: eval
 
-# Runs shipm on real merged fixes (evals/cases) and uploads the results.
-# Only on demand and on a schedule, from this repository's own default
-# branch: never on pull-request code.
+# Runs shipm on the cases in evals/cases, spread over many jobs, and merges
+# the results. Only on demand and on a schedule, from this repository's own
+# default branch: never on pull-request code. The cases' build commands run
+# outside shipm's sandbox, so no job here holds a secret or a token that can
+# write.
 on:
   workflow_dispatch:
+    inputs:
+      shards:
+        description: How many jobs to spread the cases over (1 to 256)
+        type: number
+        default: 24
+      sets:
+        description: Only these sets, separated by spaces (empty for all)
+        type: string
+        default: ""
+      time_cap:
+        description: Seconds each function's comparison may take
+        type: number
+        default: 600
+      twice:
+        description: Check each case twice and compare the receipts
+        type: boolean
+        default: true
   schedule:
     - cron: "23 5 * * 1"
 
-permissions:
-  contents: read
+permissions: {}
+
+concurrency:
+  group: eval
+  cancel-in-progress: false
 
 jobs:
-  eval:
+  build:
+    # A run by hand can name any branch; only main is evaluated.
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    outputs:
+      shards: ${{ steps.shards.outputs.shards }}
     steps:
-      - uses: actions/checkout@v4
-      - name: Install pinned Linux tools
-        run: bash tools/install-linux-deps.sh
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: List the shards
+        id: shards
+        env:
+          SHARDS: ${{ inputs.shards || 24 }}
+        run: |
+          if ! [[ "$SHARDS" =~ ^[1-9][0-9]{0,2}$ ]] || [ "$SHARDS" -gt 256 ]; then
+            echo "::error::shards must be a whole number from 1 to 256"
+            exit 1
+          fi
+          echo "shards=$(jq -nc --argjson n "$SHARDS" '[range(1; $n + 1)]')" >> "$GITHUB_OUTPUT"
       - name: Build
         run: cargo build --release
-      - name: Evaluate on merged fixes
-        run: ./target/release/shipm eval evals/cases --out eval-out
-      - name: Summary
+      # One program for every shard.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: shipm
+          path: target/release/shipm
+          if-no-files-found: error
+          overwrite: true
+
+  shard:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.build.outputs.shards) }}
+    env:
+      SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
+      SETS: ${{ inputs.sets }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: shipm
+          path: bin
+      - name: Install pinned Linux tools
+        run: bash tools/install-linux-deps.sh
+      # One at a time: a package that cannot be installed is then the trouble
+      # of the cases that need it, whose builds fail and are reported so.
+      - name: Install the packages this shard's builds need
+        run: |
+          chmod +x bin/shipm
+          args=(evals/cases --shard "$SHARD")
+          for set in $SETS; do args+=(--set "$set"); done
+          ./bin/shipm eval packages "${args[@]}" > packages.txt
+          while read -r package; do
+            sudo apt-get install -y -qq "$package" < /dev/null || echo "::warning::could not install $package"
+          done < packages.txt
+      - name: Evaluate
+        env:
+          TIME_CAP: ${{ inputs.time_cap || 600 }}
+          # A scheduled run has no inputs, and checks twice.
+          TWICE: ${{ github.event_name == 'schedule' || inputs.twice }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          args=(evals/cases --shard "$SHARD" --out eval-out --time-cap "$TIME_CAP")
+          args+=(--commit "$GITHUB_SHA" --run-url "$RUN_URL")
+          for set in $SETS; do args+=(--set "$set"); done
+          if [ "$TWICE" = true ]; then args+=(--twice); fi
+          ./bin/shipm eval "${args[@]}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
-        run: cat eval-out/summary.md >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@v4
-        if: always()
+        with:
+          name: eval-shard-${{ matrix.shard }}
+          path: eval-out/
+          overwrite: true
+
+  # Runs only when every shard ended well. After a shard was lost, "Re-run
+  # failed jobs" runs that shard and then this.
+  merge:
+    needs: shard
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: shipm
+          path: bin
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: eval-shard-*
+          path: shards
+      - name: Merge
+        run: |
+          chmod +x bin/shipm
+          ./bin/shipm eval merge shards --out eval-out
+          cat eval-out/summary.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: eval-results
           path: eval-out/
+          if-no-files-found: error
+          overwrite: true

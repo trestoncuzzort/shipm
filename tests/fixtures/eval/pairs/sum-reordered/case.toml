@@ -1,0 +1,5 @@
+# Unsigned addition commutes, so every input keeps its result.
+function = "sum"
+expect = "same"
+source = "https://github.com/trestoncuzzort/shipm/tree/main/tests/fixtures/eval"
+cflags = "-std=c99"

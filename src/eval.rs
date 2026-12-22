@@ -1,315 +1,337 @@
-//! `shipm eval`: runs `shipm check` on real merged fixes and compares each
-//! outcome with what the fix is known to change.
+//! `shipm eval`: runs `shipm check` on cases whose right answer is known,
+//! and compares each outcome with it.
 //!
-//! Each case names a repository, the fix's parent and the fix, the one
-//! function the fix changed, and the shell commands that configure the
-//! project's build so that it writes `compile_commands.json`. The clone and
-//! those commands run outside the sandbox, with the network: this is the
-//! owner's own evaluation, run on CI, on projects named in this repository.
-//! `shipm check` itself runs as it always does.
+//! A case is a commit of an open-source project (with the shell commands
+//! that configure its build, so that it writes `compile_commands.json`) or
+//! two versions of one file. The clone and the build commands run outside
+//! the sandbox, with the network: this is the owner's own evaluation, run on
+//! CI, on projects named in this repository. `shipm check` itself runs as it
+//! always does.
+
+mod case;
+mod results;
 
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
-use serde::{Deserialize, Serialize};
 
-use crate::build::first_lines;
+pub use case::{digest, load_cases, packages, Case, CommitCase, Expect, NamedCase, PairCase, Shard, PAIR_FILE};
+pub use results::{
+    every_case, full_report, headline, merge, merge_dir, overview, with_results, write_pages, CaseResult, Evaluation,
+    Verdict, RESULTS_FILE, SCHEMA,
+};
+
 use crate::check::{self, Options};
 use crate::harness::Bounds;
 use crate::model::Outcome;
-use crate::receipt::FunctionRef;
+use crate::receipt::{FunctionRef, Receipt};
 use crate::report::{self, outcome_word};
+use crate::tools::{run_with_timeout, Toolchain};
 
-/// One merged fix: where to get it, how to configure its build, and what it
-/// is known to change.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Case {
-    /// The repository, as an https URL.
-    pub repo: String,
-    /// The merged pull request, for people reading the results.
-    pub pull_request: String,
-    /// The commit the fix was merged onto, and the fix (full SHAs).
-    pub base: String,
-    pub head: String,
-    /// The file and the function the fix changed.
-    pub file: String,
-    pub function: String,
-    /// Shell commands, run in a checkout of `base`, that write
-    /// `compile_commands`.
-    pub build: Vec<String>,
-    /// Where `build` writes the compilation database, from the checkout.
-    #[serde(default = "default_compile_commands")]
-    pub compile_commands: String,
-    pub expect: Expect,
-}
-
-fn default_compile_commands() -> String {
-    "build/compile_commands.json".to_string()
-}
-
-/// What the commit is known to do to the function.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Expect {
-    /// A fix: some input gets a different result, and the old version does
-    /// not crash on it.
-    Changed,
-    /// A fix: some input crashes the old version (or makes it undefined)
-    /// and not the new one.
-    ChangedOldCrashes,
-    /// A refactor: every input gets the same result from both versions.
-    Same,
-}
-
-impl Expect {
-    /// Whether shipm's outcome is the one the commit is known to have. For a
-    /// refactor, both versions failing alike on an input is also right: it
-    /// reports no difference.
-    pub fn matches(self, outcome: &Outcome) -> bool {
-        matches!(
-            (self, outcome),
-            (Expect::Changed, Outcome::Changed { old_crashes: false, .. })
-                | (Expect::ChangedOldCrashes, Outcome::Changed { old_crashes: true, .. })
-                | (Expect::Same, Outcome::Same { .. } | Outcome::BothMisbehave { .. })
-        )
-    }
-
-    /// Whether shipm reported a difference the commit is known not to make:
-    /// a finding on a refactor. `unknown` is not one.
-    pub fn false_alarm(self, outcome: &Outcome) -> bool {
-        self == Expect::Same
-            && matches!(outcome, Outcome::Changed { .. } | Outcome::NewCrash { .. } | Outcome::Conditional { .. })
-    }
-
-    fn word(self) -> &'static str {
-        match self {
-            Expect::Changed => "changed",
-            Expect::ChangedOldCrashes => "changed (old crashes)",
-            Expect::Same => "same",
-        }
-    }
-}
-
-impl Case {
-    /// Reads a case and checks what the runner hands to git: `repo` is one
-    /// project on GitHub (`https://github.com/<owner>/<name>`),
-    /// `pull_request` is a pull request of that project, and `base` and
-    /// `head` are full SHAs, so no field can name another host, a local
-    /// path or a git option.
-    pub fn parse(text: &str) -> Result<Case> {
-        let case: Case = toml::from_str(text)?;
-        let part = |s: &str| {
-            !s.is_empty()
-                && !s.starts_with('.')
-                && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-        };
-        let project = case.repo.strip_prefix("https://github.com/").and_then(|rest| rest.split_once('/'));
-        if !project.is_some_and(|(owner, name)| part(owner) && part(name)) {
-            bail!("repo must be https://github.com/<owner>/<name>, not {}", case.repo);
-        }
-        let number = case.pull_request.strip_prefix(&format!("{}/pull/", case.repo));
-        if !number.is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit())) {
-            bail!("pull_request must be a pull request of {}, not {}", case.repo, case.pull_request);
-        }
-        for (field, sha) in [("base", &case.base), ("head", &case.head)] {
-            if sha.len() != 40 || !sha.chars().all(|c| c.is_ascii_hexdigit()) {
-                bail!("{field} must be a full commit SHA, not {sha}");
-            }
-        }
-        Ok(case)
-    }
-
-    pub fn load(path: &Path) -> Result<Case> {
-        let text = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-        Case::parse(&text).with_context(|| format!("parsing {}", path.display()))
-    }
-}
-
-/// One case's result, as `results.json` records it.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct CaseResult {
-    pub case: String,
-    pub pull_request: String,
-    pub file: String,
-    pub function: String,
-    pub expect: Expect,
-    /// shipm's outcome word, `missing` when shipm did not compare the
-    /// function, or `error` when the case could not run.
-    pub outcome: String,
-    /// Why, for `unknown`, `missing` and `error`.
-    pub reason: Option<String>,
-    pub matched: bool,
-    /// shipm reported a difference on a refactor (see [`Expect::false_alarm`]).
-    #[serde(default)]
-    pub false_alarm: bool,
-    /// Wall time of `shipm check` in whole seconds; the clone and the build
-    /// are not counted.
-    pub seconds: u64,
-}
+/// How much of each of a build command's outputs `build.log` keeps.
+const BUILD_LOG_BYTES: usize = 1 << 20;
 
 pub struct EvalOptions {
     pub cases_dir: PathBuf,
+    /// Only these sets; every set when empty.
+    pub sets: Vec<String>,
+    pub shard: Shard,
     pub out: PathBuf,
     pub time_cap: Duration,
     pub run_cap: Duration,
+    /// For each clone and each build command.
+    pub build_cap: Duration,
+    /// Check each case a second time and compare the receipts.
+    pub twice: bool,
+    /// shipm's commit and the page of this run, for the results file.
+    pub commit: Option<String>,
+    pub run_url: Option<String>,
 }
 
-/// Runs every `*.toml` case in `cases_dir`, in name order. Writes
-/// `results.json` and `summary.md` to `out`, and each case's receipt and
-/// report to `out/<case>/`.
-pub fn run(opts: &EvalOptions, progress: &mut dyn FnMut(&str)) -> Result<Vec<CaseResult>> {
-    let mut paths: Vec<PathBuf> = fs::read_dir(&opts.cases_dir)
-        .with_context(|| format!("reading {}", opts.cases_dir.display()))?
-        .map(|e| e.map(|e| e.path()))
-        .collect::<std::io::Result<_>>()?;
-    paths.retain(|p| p.extension().is_some_and(|e| e == "toml"));
-    paths.sort();
-    if paths.is_empty() {
-        bail!("no case files (*.toml) in {}", opts.cases_dir.display());
+/// Runs the shard's cases one at a time, in name order: an outcome that
+/// depends on a time cap is another measurement on a loaded machine. Writes
+/// `results.json` and `summary.md` to `out` after each case, so a run that is
+/// stopped leaves what it had, and each case's receipt, report and build log
+/// to `out/<set>/<case>/`.
+///
+/// Every case file is read and checked before the first clone.
+pub fn run(opts: &EvalOptions, progress: &mut dyn FnMut(&str)) -> Result<Evaluation> {
+    let cases = load_cases(&opts.cases_dir, &opts.sets)?;
+    if opts.commit.as_deref().is_some_and(|c| !case::is_full_sha(c)) {
+        bail!("the commit must be a full SHA");
     }
-    fs::create_dir_all(&opts.out)?;
-    let mut results = Vec::new();
-    for path in &paths {
-        let name = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
-        let case = Case::load(path)?;
-        let result = run_case(&name, &case, opts, progress).unwrap_or_else(|e| CaseResult {
-            case: name.clone(),
-            pull_request: case.pull_request.clone(),
-            file: case.file.clone(),
-            function: case.function.clone(),
-            expect: case.expect,
-            outcome: "error".into(),
-            reason: Some(format!("{e:#}")),
-            matched: false,
-            false_alarm: false,
-            seconds: 0,
-        });
-        progress(&format!("{name}: {} ({} s)", result.outcome, result.seconds));
-        results.push(result);
+    if opts.run_url.as_deref().is_some_and(|u| !case::is_plain_url(u)) {
+        bail!("the run's page must be an https URL");
     }
-    let value = serde_json::to_value(&results)?;
-    fs::write(opts.out.join("results.json"), format!("{}\n", serde_json::to_string_pretty(&value)?))?;
-    fs::write(opts.out.join("summary.md"), summary(&results))?;
-    Ok(results)
-}
-
-fn run_case(name: &str, case: &Case, opts: &EvalOptions, progress: &mut dyn FnMut(&str)) -> Result<CaseResult> {
-    let work = tempfile::tempdir()?;
-    let repo = work.path().join("repo");
-    progress(&format!("{name}: cloning {}", case.repo));
-    let repo_arg = repo.to_string_lossy();
-    run_in(work.path(), "git", &["clone", "--quiet", "--filter=blob:none", "--", &case.repo, &repo_arg])?;
-    run_in(&repo, "git", &["checkout", "--quiet", "--detach", &case.base])?;
-    for command in &case.build {
-        progress(&format!("{name}: {command}"));
-        run_in(&repo, "sh", &["-c", command])?;
-    }
-
-    let start = Instant::now();
-    let checked = check::check(
-        &Options {
-            repo: repo.clone(),
-            range: format!("{}..{}", case.base, case.head),
-            compile_commands: Some(repo.join(&case.compile_commands)),
-            cflags: None,
-            cc: None,
-            bounds: Bounds::default(),
-            time_cap: opts.time_cap,
-            run_cap: opts.run_cap,
-            only: Some(FunctionRef { path: case.file.clone(), name: case.function.clone() }),
-        },
-        progress,
-    )?;
-    let seconds = start.elapsed().as_secs();
-
-    let case_out = opts.out.join(name);
-    fs::create_dir_all(&case_out)?;
-    fs::write(case_out.join("receipt.json"), checked.receipt.to_json())?;
-    fs::write(case_out.join("report.md"), report::markdown(&checked.receipt))?;
-
-    let found = checked.receipt.functions.iter().find(|f| f.path == case.file && f.name == case.function);
-    let (outcome, reason, matched, false_alarm) = match found {
-        Some(f) => {
-            let reason = match &f.outcome {
-                Outcome::Unknown { reason } => Some(reason.clone()),
-                _ => None,
-            };
-            let (matched, false_alarm) = (case.expect.matches(&f.outcome), case.expect.false_alarm(&f.outcome));
-            (outcome_word(&f.outcome).to_string(), reason, matched, false_alarm)
+    // A missing tool or a sandbox that cannot start would fail every case.
+    Toolchain::detect()?;
+    results::new_output(&opts.out)?;
+    let mut eval = Evaluation {
+        schema: SCHEMA.to_string(),
+        commit: opts.commit.clone(),
+        run_url: opts.run_url.clone(),
+        tools: Vec::new(),
+        bounds: Bounds::default(),
+        time_cap: opts.time_cap.as_secs(),
+        run_cap: opts.run_cap.as_secs(),
+        cases: cases.len(),
+        cases_sha256: digest(&cases),
+        shards: opts.shard.count,
+        shard: (opts.shard.count > 1).then_some(opts.shard.index),
+        results: Vec::new(),
+    };
+    results::write(&eval, &opts.out)?;
+    let mine = opts.shard.take(cases);
+    for (k, case) in mine.iter().enumerate() {
+        progress(&format!("{} ({} of {})", case.id(), k + 1, mine.len()));
+        let (result, receipt) = run_case(case, opts, progress)?;
+        progress(&format!("{}: {} ({} s)", case.id(), result.outcome, result.seconds));
+        if let Some(receipt) = receipt {
+            eval.add_tools(&receipt.tools);
         }
-        None => {
-            ("missing".to_string(), Some("shipm found no change to this function in the range".into()), false, false)
+        eval.results.push(result);
+        results::write(&eval, &opts.out)?;
+    }
+    Ok(eval)
+}
+
+/// One case's result, and its receipt when the check gave one. An error is
+/// this machine's (a file that cannot be written), not the case's.
+fn run_case(
+    case: &NamedCase,
+    opts: &EvalOptions,
+    progress: &mut dyn FnMut(&str),
+) -> Result<(CaseResult, Option<Receipt>)> {
+    let out = opts.out.join(case.id());
+    fs::create_dir_all(&out)?;
+    let work = tempfile::tempdir()?;
+    let mut result = CaseResult {
+        set: case.set.clone(),
+        case: case.name.clone(),
+        link: case.case.link().to_string(),
+        file: case.case.file().to_string(),
+        function: case.case.function().to_string(),
+        expect: case.case.expect(),
+        outcome: "not_run".to_string(),
+        bounded: false,
+        reason: None,
+        finding: None,
+        verdict: Verdict::NotRun,
+        repeated: None,
+        second_answer: None,
+        seconds: 0,
+    };
+    let mut log = fs::File::create(out.join("build.log"))?;
+    let mut steps = Steps { folder: work.path(), cap: opts.build_cap, env: &[], log: &mut log, progress };
+    let options = match prepare(&case.case, &mut steps, opts) {
+        Ok(options) => options,
+        Err(e) => {
+            // The work folder's name differs from run to run.
+            let reason = format!("{e:#}").replace(&*work.path().to_string_lossy(), "");
+            progress(&format!("{}: {reason}", case.id()));
+            result.reason = Some(reason);
+            return Ok((result, None));
         }
     };
-    Ok(CaseResult {
-        case: name.to_string(),
-        pull_request: case.pull_request.clone(),
-        file: case.file.clone(),
-        function: case.function.clone(),
-        expect: case.expect,
-        outcome,
-        reason,
-        matched,
-        false_alarm,
-        seconds,
+
+    let start = Instant::now();
+    let checked = check::check(&options, progress);
+    result.seconds = start.elapsed().as_secs();
+    let receipt = match checked {
+        Ok(checked) => checked.receipt,
+        Err(e) => {
+            result.outcome = "error".to_string();
+            result.reason = Some(format!("{e:#}"));
+            result.verdict = Verdict::Miss;
+            return Ok((result, None));
+        }
+    };
+    let json = receipt.to_json();
+    fs::write(out.join("receipt.json"), &json)?;
+    fs::write(out.join("report.md"), report::markdown(&receipt))?;
+    judge(&mut result, &receipt);
+
+    if opts.twice {
+        progress(&format!("{}: again", case.id()));
+        // The same record, filled in from the second receipt, for its answer.
+        let mut second = result.clone();
+        let again = match check::check(&options, progress) {
+            Ok(checked) => {
+                second.reason = None;
+                judge(&mut second, &checked.receipt);
+                checked.receipt.to_json()
+            }
+            Err(e) => {
+                (second.outcome, second.reason) = ("error".to_string(), Some(format!("{e:#}")));
+                format!("{e:#}\n")
+            }
+        };
+        result.repeated = Some(again == json);
+        if again != json {
+            result.second_answer = Some(match second.reason {
+                Some(reason) => format!("{}: {reason}", second.outcome),
+                None => second.outcome,
+            });
+            fs::write(out.join("receipt-second.json"), again)?;
+        }
+    }
+    Ok((result, Some(receipt)))
+}
+
+/// Fills in what the receipt says about the case's function.
+fn judge(result: &mut CaseResult, receipt: &Receipt) {
+    let Some(f) = receipt.functions.iter().find(|f| f.path == result.file && f.name == result.function) else {
+        let one_side = |fs: &[FunctionRef]| fs.iter().any(|f| f.path == result.file && f.name == result.function);
+        let reason = if one_side(&receipt.added) || one_side(&receipt.removed) {
+            "only one of the two versions has this function"
+        } else {
+            "shipm found no change to this function in the range"
+        };
+        result.outcome = "missing".to_string();
+        result.reason = Some(reason.to_string());
+        result.verdict = Verdict::Miss;
+        return;
+    };
+    result.outcome = outcome_word(&f.outcome).to_string();
+    match &f.outcome {
+        Outcome::Unknown { reason } => result.reason = Some(reason.clone()),
+        Outcome::Same { bounded, .. } => result.bounded = *bounded,
+        _ => {
+            // The receipt is about this one function, so the report has one
+            // line that starts with its name.
+            let who = format!("- `{}` in `{}`: ", f.name, f.path);
+            let report = report::markdown(receipt);
+            result.finding = report.lines().find_map(|line| line.strip_prefix(&who)).map(str::to_string);
+        }
+    }
+    result.verdict = if result.expect.matches(&f.outcome) {
+        Verdict::Match
+    } else if result.expect.false_alarm(&f.outcome) {
+        Verdict::FalseAlarm
+    } else {
+        Verdict::Miss
+    };
+}
+
+/// Makes the repository `shipm check` runs on, in the steps' folder.
+fn prepare(case: &Case, steps: &mut Steps, opts: &EvalOptions) -> Result<Options> {
+    let repo = steps.folder.join("repo");
+    let (range, compile_commands, cflags) = match case {
+        Case::Commit(c) => {
+            let to = repo.to_string_lossy();
+            steps.run(steps.folder, "git", &["clone", "--quiet", "--filter=blob:none", "--", &c.repo, &to])?;
+            // A commit no branch holds any more is fetched by its name.
+            for sha in [&c.base, &c.head] {
+                steps.run(&repo, "git", &["cat-file", "-e", &format!("{sha}^{{commit}}")])?;
+            }
+            steps.run(&repo, "git", &["checkout", "--quiet", "--detach", &c.base])?;
+            for command in &c.build {
+                steps.run(&repo, "sh", &["-c", command])?;
+            }
+            let database = repo.join(&c.compile_commands);
+            if !database.is_file() {
+                bail!("the build commands ended well but wrote no {}", c.compile_commands);
+            }
+            (format!("{}..{}", c.base, c.head), Some(database), None)
+        }
+        Case::Pair(p) => {
+            pair_repo(p, &repo, steps)?;
+            ("HEAD~1..HEAD".to_string(), None, Some(p.cflags.clone()))
+        }
+    };
+    Ok(Options {
+        repo,
+        range,
+        compile_commands,
+        cflags,
+        cc: None,
+        bounds: Bounds::default(),
+        time_cap: opts.time_cap,
+        run_cap: opts.run_cap,
+        only: Some(FunctionRef { path: case.file().to_string(), name: case.function().to_string() }),
     })
 }
 
-/// Runs `program` with `args` in `dir`; an error carries the first lines of
-/// what it printed to stderr.
-fn run_in(dir: &Path, program: &str, args: &[&str]) -> Result<()> {
-    let out = Command::new(program)
-        .args(args)
-        .current_dir(dir)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output()
-        .with_context(|| format!("running {program}"))?;
-    if !out.status.success() {
-        bail!("{program} {} failed ({}): {}", args.join(" "), out.status, first_lines(&out.stderr));
+/// A repository with two commits: `old.c`, then `new.c`, as [`PAIR_FILE`].
+/// The same pair gives the same commit SHAs, and so the same receipt, on
+/// every machine.
+fn pair_repo(pair: &PairCase, repo: &Path, steps: &mut Steps) -> Result<()> {
+    steps.env = PAIR_GIT_ENV;
+    let file = repo.join(PAIR_FILE);
+    fs::create_dir_all(file.parent().unwrap_or(repo))?;
+    steps.run(repo, "git", &["-c", "init.defaultBranch=main", "init", "--quiet", "--template="])?;
+    for (version, message) in [("old.c", "old"), ("new.c", "new")] {
+        fs::copy(pair.folder.join(version), &file).with_context(|| format!("copying {version}"))?;
+        steps.run(repo, "git", &["add", "--", PAIR_FILE])?;
+        steps.run(repo, "git", &["commit", "--quiet", "--allow-empty", "-m", message])?;
     }
     Ok(())
 }
 
-/// A Markdown table of the results, under a line that counts the fixes
-/// found and, when there are refactors, the refactors judged the same and
-/// the false alarms.
-pub fn summary(results: &[CaseResult]) -> String {
-    let (refactors, fixes): (Vec<&CaseResult>, Vec<&CaseResult>) =
-        results.iter().partition(|r| r.expect == Expect::Same);
-    let count = |rs: &[&CaseResult]| rs.iter().filter(|r| r.matched).count();
-    let mut s = format!("**shipm eval**: {} of {} merged fixes found as expected.", count(&fixes), fixes.len());
-    if !refactors.is_empty() {
-        let alarms = refactors.iter().filter(|r| r.false_alarm).count();
-        let plural = if alarms == 1 { "" } else { "s" };
-        s.push_str(&format!(
-            " {} of {} refactors judged the same; {alarms} false alarm{plural}.",
-            count(&refactors),
-            refactors.len()
-        ));
+/// Runs a case's own commands, outside the sandbox, each up to a time cap,
+/// and logs them.
+struct Steps<'a> {
+    folder: &'a Path,
+    cap: Duration,
+    env: &'static [(&'static str, &'static str)],
+    log: &'a mut fs::File,
+    progress: &'a mut dyn FnMut(&str),
+}
+
+/// For a pair's repository: the caller's git settings (hooks, signing, line
+/// endings) have no say in it, and its commits have fixed names and dates.
+const PAIR_GIT_ENV: &[(&str, &str)] = &[
+    ("GIT_CONFIG_GLOBAL", "/dev/null"),
+    ("GIT_CONFIG_NOSYSTEM", "1"),
+    ("GIT_AUTHOR_NAME", "shipm"),
+    ("GIT_AUTHOR_EMAIL", "shipm@example.invalid"),
+    ("GIT_AUTHOR_DATE", "2026-01-01T00:00:00Z"),
+    ("GIT_COMMITTER_NAME", "shipm"),
+    ("GIT_COMMITTER_EMAIL", "shipm@example.invalid"),
+    ("GIT_COMMITTER_DATE", "2026-01-01T00:00:00Z"),
+];
+
+impl Steps<'_> {
+    fn run(&mut self, dir: &Path, program: &str, args: &[&str]) -> Result<()> {
+        let line = if program == "sh" { args[1..].join(" ") } else { format!("{program} {}", args.join(" ")) };
+        (self.progress)(&format!("  {line}"));
+        writeln!(self.log, "$ {line}")?;
+        let mut cmd = Command::new(program);
+        cmd.args(args).current_dir(dir).env("GIT_TERMINAL_PROMPT", "0").envs(self.env.iter().copied());
+        let done = run_with_timeout(&mut cmd, self.cap, BUILD_LOG_BYTES)?;
+        self.log.write_all(&done.output.stdout)?;
+        self.log.write_all(&done.output.stderr)?;
+        if done.timed_out {
+            bail!("`{line}` did not end in {} seconds", self.cap.as_secs());
+        }
+        if !done.output.status.success() {
+            bail!("`{line}` failed ({}): {}", done.output.status, decisive(&done.output.stderr, &done.output.stdout));
+        }
+        Ok(())
     }
-    s.push_str("\n\n| Case | Function | Expected | shipm | Seconds |\n|---|---|---|---|---|\n");
-    for r in results {
-        let outcome = match &r.reason {
-            Some(reason) => format!("{}: {}", r.outcome, reason.lines().next().unwrap_or_default()),
-            None => r.outcome.clone(),
-        };
-        let mark = match (r.matched, r.false_alarm) {
-            (true, _) => "yes",
-            (false, true) => "no: false alarm",
-            (false, false) => "no",
-        };
-        s.push_str(&format!(
-            "| [{}]({}) | `{}` | {} | {outcome} ({mark}) | {} |\n",
-            r.case,
-            r.pull_request,
-            r.function,
-            r.expect.word(),
-            r.seconds
-        ));
-    }
-    s
+}
+
+/// The line of a failed command's output most likely to say why: the first
+/// that names an error, on standard error before standard output, or else the
+/// last one. `build.log` has the rest.
+fn decisive(stderr: &[u8], stdout: &[u8]) -> String {
+    let (stderr, stdout) = (String::from_utf8_lossy(stderr), String::from_utf8_lossy(stdout));
+    let lines = |text: &'_ str| text.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
+    let (stderr, stdout): (Vec<String>, Vec<String>) = (lines(&stderr), lines(&stdout));
+    let names_error = |l: &&String| {
+        let l = l.to_lowercase();
+        ["error:", "error at", "fatal:", "not found"].iter().any(|word| l.contains(word))
+    };
+    stderr
+        .iter()
+        .find(names_error)
+        .or_else(|| stdout.iter().find(names_error))
+        .or(stderr.last())
+        .or(stdout.last())
+        .cloned()
+        .unwrap_or_else(|| "it printed nothing".to_string())
 }

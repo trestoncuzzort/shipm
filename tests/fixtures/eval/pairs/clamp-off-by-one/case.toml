@@ -1,0 +1,5 @@
+# The limit moves by one: clamp(101) is 100 in the old version and 101 in
+# the new one. No other input changes.
+function = "clamp"
+expect = "changed"
+source = "https://github.com/trestoncuzzort/shipm/tree/main/tests/fixtures/eval"

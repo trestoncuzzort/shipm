@@ -30,9 +30,9 @@ struct Cli {
 enum Commands {
     /// Compare the old and new version of every C function changed between two commits.
     Check(CheckArgs),
-    /// Run `check` on real merged fixes (one TOML file per fix) and compare
-    /// each outcome with what the fix is known to change. Clones each
-    /// repository and runs its build commands, with the network.
+    /// Run `check` on cases whose right answer is known (merged commits and
+    /// labelled pairs of files) and compare each outcome with it. Clones each
+    /// commit's repository and runs its build commands, with the network.
     Eval(EvalArgs),
     /// Post what a finished check found as one comment on its pull request.
     /// For a workflow that runs on `workflow_run`: it reads the receipt the
@@ -54,10 +54,53 @@ struct CommentArgs {
 }
 
 #[derive(Args)]
+#[command(args_conflicts_with_subcommands = true)]
 struct EvalArgs {
-    /// The folder of case files.
+    #[command(subcommand)]
+    command: Option<EvalCommand>,
+    #[command(flatten)]
+    run: EvalRunArgs,
+}
+
+#[derive(Subcommand)]
+enum EvalCommand {
+    /// Put the results of a run's shards together: one folder per shard in SHARDS.
+    Merge {
+        shards: PathBuf,
+        /// Where the whole run's results.json, summary.md and receipts go.
+        #[arg(long, default_value = "eval-out")]
+        out: PathBuf,
+    },
+    /// Write the results block of each page, and results.md beside the
+    /// results file, from the results file.
+    Readme {
+        #[arg(default_value = "evals/README.md")]
+        pages: Vec<PathBuf>,
+        #[arg(long, default_value = "evals/results.json")]
+        results: PathBuf,
+    },
+    /// Print the Ubuntu packages the cases' builds need, one per line.
+    Packages(CaseArgs),
+}
+
+/// Which cases.
+#[derive(Args)]
+struct CaseArgs {
+    /// The folder of cases: one folder per set, or one set.
     #[arg(default_value = "evals/cases")]
     cases: PathBuf,
+    /// Only this set (may be given more than once).
+    #[arg(long = "set")]
+    sets: Vec<String>,
+    /// Only part K of N, counted from 1.
+    #[arg(long, value_name = "K/N", default_value_t = eval::Shard::WHOLE)]
+    shard: eval::Shard,
+}
+
+#[derive(Args)]
+struct EvalRunArgs {
+    #[command(flatten)]
+    which: CaseArgs,
     /// Where results.json, summary.md and each case's receipt and report go.
     #[arg(long, default_value = "eval-out")]
     out: PathBuf,
@@ -67,6 +110,18 @@ struct EvalArgs {
     /// Seconds for each case's check.
     #[arg(long, default_value_t = 1800)]
     run_cap: u64,
+    /// Seconds for each clone and each build command.
+    #[arg(long, default_value_t = 900)]
+    build_cap: u64,
+    /// Check each case twice and compare the receipts byte for byte.
+    #[arg(long)]
+    twice: bool,
+    /// shipm's commit, for the results file (a full SHA).
+    #[arg(long)]
+    commit: Option<String>,
+    /// The page of this run, for the results file.
+    #[arg(long)]
+    run_url: Option<String>,
 }
 
 #[derive(Args)]
@@ -140,14 +195,34 @@ fn main() -> ExitCode {
 }
 
 fn run_eval(args: &EvalArgs) -> Result<()> {
-    let opts = eval::EvalOptions {
-        cases_dir: args.cases.clone(),
-        out: args.out.clone(),
-        time_cap: Duration::from_secs(args.time_cap),
-        run_cap: Duration::from_secs(args.run_cap),
+    let results = match &args.command {
+        Some(EvalCommand::Merge { shards, out }) => eval::merge_dir(shards, out)?,
+        Some(EvalCommand::Readme { pages, results }) => return eval::write_pages(results, pages),
+        Some(EvalCommand::Packages(which)) => {
+            let cases = which.shard.take(eval::load_cases(&which.cases, &which.sets)?);
+            for package in eval::packages(&cases) {
+                println!("{package}");
+            }
+            return Ok(());
+        }
+        None => {
+            let run = &args.run;
+            let opts = eval::EvalOptions {
+                cases_dir: run.which.cases.clone(),
+                sets: run.which.sets.clone(),
+                shard: run.which.shard,
+                out: run.out.clone(),
+                time_cap: Duration::from_secs(run.time_cap),
+                run_cap: Duration::from_secs(run.run_cap),
+                build_cap: Duration::from_secs(run.build_cap),
+                twice: run.twice,
+                commit: run.commit.clone(),
+                run_url: run.run_url.clone(),
+            };
+            eval::run(&opts, &mut |line| eprintln!("{line}"))?
+        }
     };
-    let results = eval::run(&opts, &mut |line| eprintln!("{line}"))?;
-    println!("{}", eval::summary(&results).lines().next().unwrap_or_default());
+    println!("{}", eval::headline(&results));
     Ok(())
 }
 
