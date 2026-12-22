@@ -592,7 +592,8 @@ mod linux {
     #[test]
     fn each_program_prints_its_version_s_results() {
         // counter = 5 + 3 = 8; return 8 + 3 = 11; table[3] = verbose = 9.
-        let want = "{\"value\":\"return\",\"hex\":\"0b000000\"}\n\
+        let want = "{\"started\":true}\n\
+                    {\"value\":\"return\",\"hex\":\"0b000000\"}\n\
                     {\"value\":\"global.counter\",\"hex\":\"08000000\"}\n\
                     {\"value\":\"global.table\",\"hex\":\"00000000000000000000000009000000\"}\n\
                     {\"value\":\"global.verbose\",\"hex\":\"09000000\"}\n\
@@ -601,12 +602,12 @@ mod linux {
         assert_eq!(replay(GLOBAL_NEW, "replay_global_new.c", INPUTS), want);
         let changed = GLOBAL_NEW.replace("(a & 7);", "(a & 7) + 1;");
         let out = replay(&changed, "replay_global_new.c", INPUTS);
-        assert!(out.starts_with("{\"value\":\"return\",\"hex\":\"0c000000\"}\n"), "{out}");
+        assert!(out.contains("}\n{\"value\":\"return\",\"hex\":\"0c000000\"}\n"), "{out}");
     }
 
     #[test]
     fn a_missing_input_is_reported() {
         let out = replay(GLOBAL_NEW, "replay_global_new.c", &INPUTS[..1]);
-        assert!(out.starts_with("{\"problem\":\"input shipm_init_counter missing\"}\n"), "{out}");
+        assert!(out.contains("}\n{\"problem\":\"input shipm_init_counter missing\"}\n"), "{out}");
     }
 }

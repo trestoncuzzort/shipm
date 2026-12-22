@@ -1,0 +1,4 @@
+tries = "a wait for a flag that nothing sets: each turn calls outside code, so the bound on calls ends the path before the bound on loops does"
+function = "take"
+outcome = ["new_crash"]
+reason_has = "still running after 10 s"

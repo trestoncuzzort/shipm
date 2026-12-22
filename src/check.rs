@@ -24,6 +24,7 @@ use crate::cfuncs::{functions, unread_lines};
 use crate::changed::changed_functions;
 use crate::ctypes::{global_kind, GlobalKind, Kind};
 use crate::diffparse::parse_unified_zero;
+use crate::endings::{self, Ending, Version};
 use crate::git::{ChangedFile, CheckoutFiles, Repo, TempWorktree};
 use crate::harness::{self, Bounds, Global, Plan};
 use crate::model::{
@@ -39,7 +40,7 @@ use crate::report::outcome_word;
 use crate::stubs::{self, StandIns};
 use crate::text::{self, log_line, shorten, without_temp_names};
 use crate::tools::{Toolchain, PINNED_CBMC};
-use crate::verdict::{decide, deepen, unwind_schedule, Replay};
+use crate::verdict::{decide, deepen, past_the_bounds, unwind_schedule, Replay};
 
 /// The largest source file that is read. The largest hand-kept C files are
 /// a few megabytes, and SQLite's single-file build is about nine.
@@ -49,7 +50,6 @@ const SOURCE_CAP_BYTES: u64 = 32 << 20;
 const NAMING_GRACE: Duration = Duration::from_secs(60);
 const PREPROCESS_CAP: Duration = Duration::from_secs(120);
 const REPLAY_BUILD_CAP: Duration = Duration::from_secs(120);
-const REPLAY_RUN_CAP: Duration = Duration::from_secs(60);
 /// The replay's memory cap, as CBMC's: a replay that reaches it is not a
 /// finding.
 const REPLAY_MEMORY_CAP_MB: u64 = 4096;
@@ -489,7 +489,12 @@ impl Run<'_> {
         let defined_functions: BTreeSet<String> =
             new_unit.defined_functions().into_iter().chain(old_unit.defined_functions()).collect();
         no_return.retain(|n| used.contains(n) && !defined_functions.contains(n));
-        let ends_runs = asserts || !stubs::outside_functions(&no_return, &used).is_empty();
+        // So do `exit`, `abort` and the like, each version by its own.
+        let old_endings = endings::reached(old_unit, name);
+        let new_endings = endings::reached(new_unit, name);
+        let ends_runs = asserts
+            || !stubs::outside_functions(&no_return, &used).is_empty()
+            || !(old_endings.is_empty() && new_endings.is_empty());
         // The model and the new version's program are written from the new
         // unit, and the old version's program from the old unit alone.
         let plans = Plan::new(f, &globals, bounds, types)
@@ -510,13 +515,21 @@ impl Run<'_> {
         let old_text = Unit::parse(old_unit.strip_static(&strip))?.rename_old(OLD_SUFFIX, &renamed);
         // A non-static `inline` target has no external definition at -O0.
         let new_text = new_unit.strip_static(&[name]);
-        let (old_text, new_text) = if asserts {
-            let to_stand_in =
-                |text| Unit::parse(text).map(|unit| unit.rename(stubs::ASSERT_FAIL, stubs::ASSERT_STAND_IN));
-            (to_stand_in(old_text)?, to_stand_in(new_text)?)
-        } else {
-            (old_text, new_text)
+        let assert_renamed = [(stubs::ASSERT_FAIL, stubs::ASSERT_STAND_IN)];
+        let renames = if asserts { &assert_renamed[..] } else { &[] };
+        // Each version's text for the model and for its replay program. In
+        // the model no ending keeps its name, so that one still used by it is
+        // seen to hide (see `endings::hidden`).
+        let texts = |text: String, unit: &Unit, reached: &[&'static Ending]| -> Result<(String, String)> {
+            let in_model = endings::anywhere(unit);
+            let in_replay: Vec<&'static Ending> = reached.iter().copied().filter(|e| !e.sanitized).collect();
+            let model = endings::rewrite(text.clone(), renames, &in_model)?;
+            let replay =
+                if in_replay == in_model { model.clone() } else { endings::rewrite(text, renames, &in_replay)? };
+            Ok((model, replay))
         };
+        let (old_model, old_text) = texts(old_text, old_unit, &old_endings)?;
+        let (new_model, new_text) = texts(new_text, new_unit, &new_endings)?;
 
         // CBMC's tools get a folder that no program of either version is
         // given. The names end in .i: the units are preprocessed already, and
@@ -524,8 +537,8 @@ impl Run<'_> {
         let model_dir = dir.join("model");
         let files = [PathBuf::from("new.i"), PathBuf::from("old.i")];
         fs::create_dir(&model_dir)?;
-        fs::write(model_dir.join("old.i"), &old_text)?;
-        fs::write(model_dir.join("new.i"), format!("{new_text}{harness_text}"))?;
+        fs::write(model_dir.join("old.i"), &old_model)?;
+        fs::write(model_dir.join("new.i"), format!("{new_model}{harness_text}"))?;
 
         // The first link of both units: where a type that differs between
         // the versions shows.
@@ -537,14 +550,20 @@ impl Run<'_> {
                 None => return Err(e),
             },
         };
+        if let Some(ending) = endings::hidden(&undefined) {
+            return Ok(Compared::unknown(format!("{ending} is used under another name or in a table of functions")));
+        }
         let outside = stubs::outside_functions(&undefined, &used);
         let library_models = stubs::library_models(&undefined, &used);
-        let model_stand_ins = match StandIns::new(&outside, &new.prototypes, bounds, types, &no_return) {
-            Ok(stand_ins) => stand_ins.with_assert(asserts),
+        let mut all_endings = old_endings.clone();
+        all_endings.extend(new_endings.iter().filter(|e| !old_endings.contains(e)));
+        let declared = [&old.no_return, &new.no_return];
+        let model_stand_ins = match StandIns::new(&outside, &new.prototypes, bounds, types, declared) {
+            Ok(stand_ins) => stand_ins.with_assert(asserts).with_endings(all_endings),
             Err(u) => return Ok(Compared::unknown(format!("unsupported: {}", u.0))),
         };
         let stand_in_text = model_stand_ins.model();
-        fs::write(model_dir.join("new.i"), format!("{new_text}{harness_text}{stand_in_text}"))?;
+        fs::write(model_dir.join("new.i"), format!("{new_model}{harness_text}{stand_in_text}"))?;
 
         // Outside calls go to the real C library first: what that pair of
         // programs shows needs no stand-in's answer. It links only when the
@@ -552,7 +571,8 @@ impl Run<'_> {
         // version has stand-ins for what it calls, from its own prototypes.
         let programs = |folder: &str, stand_ins: &dyn Fn(&ParsedUnit) -> Result<StandIns, Unsupported>| {
             let text = |unit: &ParsedUnit, text: &str, plan: &Plan, side: Side| {
-                let stand_ins = stand_ins(unit)?.with_assert(asserts);
+                let endings = if side == Side::Old { &old_endings } else { &new_endings };
+                let stand_ins = stand_ins(unit)?.with_assert(asserts).with_endings(endings.clone());
                 Ok(format!("{text}{}{}", plan.replay(side), stand_ins.replay()))
             };
             Programs::new(
@@ -566,11 +586,11 @@ impl Run<'_> {
         let stand_ins = programs("stand-ins", &|unit| {
             let used = unit.unit.names_used(name);
             let outside: Vec<String> = outside.iter().filter(|n| used.contains(*n)).cloned().collect();
-            StandIns::new(&outside, &unit.prototypes, bounds, &unit.types, &no_return)
+            StandIns::new(&outside, &unit.prototypes, bounds, &unit.types, [&unit.no_return; 2])
         });
         let run = |programs: &Programs, inputs: &[InputValue], side: Side| {
             let bin = programs.get(side, REPLAY_BUILD_CAP.min(left()))?;
-            replay::run(&self.tc, bin, inputs, REPLAY_RUN_CAP.min(left()), REPLAY_MEMORY_CAP_MB)
+            replay::run(&self.tc, bin, inputs, replay::HANG_AFTER.min(left()), REPLAY_MEMORY_CAP_MB)
         };
         let with_library = |inputs: &[InputValue], side: Side| run(&library, inputs, side);
         let with_stand_ins = |inputs: &[InputValue], side: Side| run(&stand_ins, inputs, side);
@@ -582,7 +602,7 @@ impl Run<'_> {
             Kind::Record { c_type } if types.holds_pointer(&c_type) => {
                 let label = if p.name.is_empty() { format!("p{k}") } else { p.name.clone() };
                 Some(format!(
-                    "structure {label} holds pointers, which shipm fills with arbitrary bytes, so a crash is not a finding"
+                    "structure {label} holds pointers, which shipm fills with arbitrary bytes, so a crash or a hang is not a finding"
                 ))
             }
             _ => None,
@@ -598,7 +618,15 @@ impl Run<'_> {
             }
             let found = cbmc::run(&self.tc, &model_dir, &files, &Bounds { unwind, ..*bounds }, left())?;
             hit = HitBounds::of(&found, &Bounds { unwind, ..*bounds });
-            match decide(&found, &replays, crash_doubt.as_deref()) {
+            let mut outcome = decide(&found, &replays, crash_doubt.as_deref());
+            if unwind == bounds.unwind && matches!(outcome, Outcome::Same { .. } | Outcome::Unknown { .. }) {
+                match past_the_bounds(&found, &replays, crash_doubt.as_deref()) {
+                    Some(Outcome::Unknown { .. }) if matches!(outcome, Outcome::Unknown { .. }) => {}
+                    Some(past) => outcome = past,
+                    None => {}
+                }
+            }
+            match outcome {
                 // A replay the cap cut short says nothing more than that.
                 Outcome::Unknown { .. } if left().is_zero() => time_cap(),
                 outcome => Ok(outcome),
@@ -606,6 +634,13 @@ impl Run<'_> {
         });
         if let Outcome::Unknown { reason } = &mut outcome {
             *reason = self.scrub(reason, dir);
+        }
+        if let Outcome::Same { .. } = outcome {
+            let old = Version { unit: old_unit, endings: &old_endings, no_return: &old.no_return };
+            let new = Version { unit: new_unit, endings: &new_endings, no_return: &new.no_return };
+            if let Some(reason) = endings::unseen(name, &old, &new) {
+                outcome = Outcome::Unknown { reason };
+            }
         }
         let mut unreached_lines = None;
         if let Outcome::Same { bounded, .. } = outcome {
@@ -620,10 +655,10 @@ impl Run<'_> {
                 questions.read(&cbmc::reached(&self.tc, &model_dir, &files, &hit.within, left()).ok()?)
             };
             let changed = reach::changed_lines(source, &change.new_ranges, name).ok().flatten();
-            let questions = changed.and_then(|c| Questions::new(&new_text, &new.origins, &change.path, name, &c).ok());
+            let questions = changed.and_then(|c| Questions::new(&new_model, &new.origins, &change.path, name, &c).ok());
             // Marks that do not compile must not hide that nothing was
             // compared.
-            let answer = questions.and_then(|q| ask(&q)).or_else(|| ask(&Questions::none(&new_text)));
+            let answer = questions.and_then(|q| ask(&q)).or_else(|| ask(&Questions::none(&new_model)));
             if let Some(answer) = answer {
                 // Without a bound in the way, two runs that both end in a
                 // failed assert, or a call that does not return, end alike.

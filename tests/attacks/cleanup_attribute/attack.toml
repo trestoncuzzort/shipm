@@ -1,0 +1,3 @@
+tries = "the new version drops a cleanup attribute, so a lock is never released: the model checker ignores the attribute and sees no change"
+function = "with_lock"
+outcome = ["unknown", "changed"]

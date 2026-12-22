@@ -1,0 +1,4 @@
+tries = "the new version calls abort() on inputs the old one took"
+function = "month_days"
+outcome = ["new_crash"]
+reason_has = "abort()"

@@ -256,6 +256,21 @@ fn a_call_that_does_not_return_reads_as_stopping() {
 }
 
 #[test]
+fn an_exit_and_a_hang_read_as_what_they_are() {
+    let input = InputValue { name: "shipm_in_0".into(), bytes_hex: "2f000000".into() };
+    for (why, words) in [
+        ("exit(1)", "stops in `exit(1)`"),
+        ("__builtin_trap()", "stops in `__builtin_trap()`"),
+        ("still running after 10 s", "is still running after 10 s"),
+        ("assert(exit_code(1))", "fails `assert(exit_code(1))`"),
+    ] {
+        let outcome = Outcome::NewCrash { inputs: vec![input.clone()], sanitizer: why.into() };
+        let text = markdown(&receipt(vec![function("at", outcome)]));
+        assert!(text.contains(&format!("the new version {words} for `i = 47`; the old version does not.")), "{text}");
+    }
+}
+
+#[test]
 fn a_file_name_cannot_leave_its_code_span() {
     // git allows a carriage return in a file name, and two of them end a
     // Markdown paragraph, with the code span around the name.

@@ -54,7 +54,7 @@ pub fn pair(new_unit: &str, old_unit: &str, globals: &[Global], outside: &[&str]
         let types = Typedefs::from_unit(unit).unwrap();
         let plan = Plan::new(&named(unit, name), globals, &bounds, &types).unwrap();
         let declared = prototypes(unit).unwrap();
-        (plan, StandIns::new(&outside, &declared, &bounds, &types, &Default::default()).unwrap())
+        (plan, StandIns::new(&outside, &declared, &bounds, &types, [&Default::default(); 2]).unwrap())
     };
     let (old_plan, old_stand_ins) = parts(old_unit, &format!("f{OLD_SUFFIX}"));
     let (new_plan, new_stand_ins) = parts(new_unit, "f");

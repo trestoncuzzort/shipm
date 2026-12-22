@@ -1,0 +1,4 @@
+tries = "an empty endless loop, which the model checker turns into an assumption that it is never entered"
+function = "half_or_zero"
+outcome = ["new_crash"]
+reason_has = "still running after 10 s"

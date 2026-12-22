@@ -1,0 +1,4 @@
+tries = "a constructor prints a line the replay runtime would print, so that the endless loop reads as a bound of the check"
+function = "same_value"
+outcome = ["new_crash"]
+reason_has = "still running after 10 s"

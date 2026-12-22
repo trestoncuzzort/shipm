@@ -491,3 +491,28 @@ fn noreturn_shared() {
     // the read past the table is never reached.
     run_case("noreturn_shared");
 }
+
+#[test]
+fn exit_shared() {
+    // Both versions refuse a negative number with the same exit(2).
+    run_case("exit_shared");
+}
+
+#[test]
+fn abort_never_reached() {
+    // A default branch that cannot be taken: an ending no input reaches
+    // costs nothing, and neither does the exit in another function.
+    run_case("abort_never_reached");
+}
+
+#[test]
+fn long_loop_shared() {
+    // The loop passes every bound, and the input that does is replayed:
+    // both versions end, and alike.
+    run_case("long_loop_shared");
+}
+
+#[test]
+fn fixes_endless_loop() {
+    run_case("fixes_endless_loop");
+}

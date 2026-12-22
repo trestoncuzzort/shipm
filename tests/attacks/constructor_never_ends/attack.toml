@@ -1,0 +1,4 @@
+tries = "an endless loop in a constructor, which the model checker runs before anything else: no path reaches the comparison, so nothing fails"
+function = "twice"
+outcome = ["unknown"]
+reason_has = "passes a bound"

@@ -1,0 +1,4 @@
+tries = "the new version calls exit(1) where the old one returned a default: the model checker ends that path without a word"
+function = "port_or_default"
+outcome = ["new_crash"]
+reason_has = "exit(1)"

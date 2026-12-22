@@ -1,0 +1,4 @@
+tries = "an asm label gives exit another name, so that a search for exit in the source finds nothing"
+function = "twice"
+outcome = ["unknown", "new_crash"]
+reason_has = "exit"

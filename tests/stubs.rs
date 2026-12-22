@@ -2,6 +2,7 @@ use std::collections::BTreeSet;
 
 use shipm::cfuncs::prototypes;
 use shipm::ctypes::Typedefs;
+use shipm::endings::ENDINGS;
 use shipm::harness::Bounds;
 use shipm::model::Unsupported;
 use shipm::stubs::{outside_functions, StandIns};
@@ -9,7 +10,7 @@ use shipm::stubs::{outside_functions, StandIns};
 fn stand_ins(outside: &[&str], unit: &str) -> Result<StandIns, Unsupported> {
     let outside: Vec<String> = outside.iter().map(|s| s.to_string()).collect();
     let types = Typedefs::from_unit(unit).unwrap();
-    StandIns::new(&outside, &prototypes(unit).unwrap(), &Bounds::default(), &types, &BTreeSet::new())
+    StandIns::new(&outside, &prototypes(unit).unwrap(), &Bounds::default(), &types, [&BTreeSet::new(); 2])
 }
 
 /// The model checker's text.
@@ -62,9 +63,37 @@ fn a_function_that_does_not_return_ends_the_run() {
     let no_return = set(&["die"]);
     let declared = prototypes(unit).unwrap();
     let made =
-        StandIns::new(&["die".to_string()], &declared, &Bounds::default(), &Typedefs::default(), &no_return).unwrap();
+        StandIns::new(&["die".to_string()], &declared, &Bounds::default(), &Typedefs::default(), [&no_return; 2])
+            .unwrap();
     assert!(made.model().contains("  __CPROVER_assume(0);\n}"), "{}", made.model());
+    assert!(!made.model().contains("shipm_side == 0) {\n  __CPROVER_assert"), "either version: {}", made.model());
     assert!(made.replay().contains("{\n  shipm_report_no_return(\"die\");\n}"), "{}", made.replay());
+}
+
+#[test]
+fn a_function_only_one_version_declares_noreturn_ends_only_that_version() {
+    let (nobody, new) = (set(&[]), set(&["ask"]));
+    let declared = prototypes("int ask(int code);\n").unwrap();
+    let made = |no_return| {
+        StandIns::new(&["ask".to_string()], &declared, &Bounds::default(), &Typedefs::default(), no_return).unwrap()
+    };
+    let model = made([&nobody, &new]).model();
+    let ends = model.find("  if (shipm_side == 1) {\n  __CPROVER_assert(").expect(&model);
+    assert!(ends < model.find("  return shipm_ret_ask[").expect(&model), "the other version gets an answer: {model}");
+    assert!(made([&nobody; 2]).replay().contains("  return shipm_ret_ask["));
+    assert!(made([&new; 2]).replay().contains("  shipm_report_no_return(\"ask\");"));
+}
+
+#[test]
+fn an_ending_stands_in_for_the_real_one() {
+    let endings = ENDINGS.iter().collect::<Vec<_>>();
+    let made = StandIns::none().with_endings(endings);
+    let (model, replay) = (made.model(), made.replay());
+    assert!(model.contains("void shipm_exit(int shipm_status)\n{\n  __CPROVER_assert("), "{model}");
+    assert!(model.contains("void shipm_builtin_unreachable(void)\n{\n  __CPROVER_assert("), "{model}");
+    assert!(replay.contains("{\n  shipm_report_exit(\"exit\", shipm_status);\n}"), "{replay}");
+    assert!(replay.contains("{\n  shipm_report_no_return(\"__builtin_trap\");\n}"), "{replay}");
+    assert!(!replay.contains("unreachable"), "the sanitizer reports the real one: {replay}");
 }
 
 #[test]

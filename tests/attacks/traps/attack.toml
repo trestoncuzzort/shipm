@@ -1,0 +1,4 @@
+tries = "the new version runs into __builtin_trap(), which no header declares, where the old one returned"
+function = "align_up"
+outcome = ["new_crash"]
+reason_has = "__builtin_trap()"

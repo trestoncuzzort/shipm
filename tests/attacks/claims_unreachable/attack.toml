@@ -1,0 +1,4 @@
+tries = "the new version tells the compiler that inputs the old one took never come, which makes them undefined behaviour"
+function = "low_bits"
+outcome = ["new_crash"]
+reason_has = "unreachable program point"

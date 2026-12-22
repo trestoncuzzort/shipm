@@ -63,13 +63,14 @@ pub enum End {
     /// names, so the same run always gives the same text.
     Crashed(String),
     /// It ended itself without returning: a failed assert, written as
-    /// `assert(n >= 0)`, or a call to an outside function declared not to
-    /// return, written as `die()`.
+    /// `assert(n >= 0)`, a call that ends the program, as `exit(1)`, or one
+    /// to an outside function declared not to return, as `die()`.
     Stopped(String),
-    /// It still ran at the time cap.
-    TimedOut,
+    /// It called the function, which was still running when the program was
+    /// stopped, this long after its start.
+    TimedOut(Duration),
     /// Anything else, which says nothing about the function: the memory cap,
-    /// `exit()`, a signal. The text says which.
+    /// a signal, an exit nothing above accounts for. The text says which.
     Cut(String),
 }
 
@@ -112,9 +113,16 @@ impl ReplayRun {
     }
 
     /// The run shows what the version does on exactly the inputs given. One
-    /// that hung or was cut short says nothing about what it would have done.
+    /// that was cut short says nothing about what it would have done.
     pub fn is_settled(&self) -> bool {
-        self.problems.is_empty() && matches!(self.end, End::Returned | End::Crashed(_) | End::Stopped(_))
+        self.problems.is_empty()
+            && (self.never_ended() || matches!(self.end, End::Returned | End::Crashed(_) | End::Stopped(_)))
+    }
+
+    /// It had all of [`HANG_AFTER`] and still ran. No run can show that a
+    /// program would never end; this is what was measured.
+    pub fn never_ended(&self) -> bool {
+        matches!(self.end, End::TimedOut(ran) if ran >= HANG_AFTER)
     }
 }
 
@@ -267,6 +275,11 @@ impl<'a> Programs<'a> {
     }
 }
 
+/// How long a replay may run. One version returning while the other still
+/// runs after this long is a finding, and the report names the time: a slow
+/// machine could make a slow function look like one that never ends.
+pub const HANG_AFTER: Duration = Duration::from_secs(10);
+
 /// The exit status the sanitizers stop a run with. A sanitizer's report
 /// counts only from a run that ended with it.
 const SANITIZER_EXIT: i32 = 86;
@@ -316,7 +329,12 @@ pub fn run(tc: &Toolchain, bin: &Path, inputs: &[InputValue], timeout: Duration,
     let status = done.output.status;
     let cut = || End::Cut(format!("stopped before the end ({status})"));
     let end = if done.timed_out {
-        End::TimedOut
+        match lines.started {
+            true => End::TimedOut(timeout),
+            // A constructor that never ends, or a machine too busy to start
+            // the program: neither is about the function.
+            false => End::Cut(format!("the function was not called within {timeout:?}")),
+        }
     } else {
         match (status.code(), lines.stopped) {
             (Some(SANITIZER_EXIT), _) => match last_report(&String::from_utf8_lossy(&done.output.stderr)) {
@@ -341,6 +359,7 @@ struct Lines {
     values: Vec<(String, String)>,
     calls: Vec<Call>,
     problems: Vec<String>,
+    started: bool,
     stopped: Option<String>,
     done: bool,
 }
@@ -367,6 +386,10 @@ impl Lines {
                 lines.problems.push(why);
             } else if let Some(why) = text("stopped") {
                 lines.stopped = Some(why);
+            } else if m.get("started").and_then(Value::as_bool) == Some(true) {
+                // What came before was printed by a constructor, not by the
+                // runtime.
+                lines = Lines { started: true, ..Lines::default() };
             } else if m.get("done").and_then(Value::as_bool) == Some(true) {
                 lines.done = true;
             }

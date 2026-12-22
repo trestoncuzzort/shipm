@@ -210,8 +210,76 @@ fn a_replay_stops_at_its_time_cap() {
     let programs = pair.programs(&tc);
     let bin = programs.get(Side::Old, BUILD_CAP).unwrap();
     let r = replay::run(&tc, bin, &[input("shipm_in_0", "00000000")], Duration::from_millis(500), 4096).unwrap();
-    assert_eq!(r.end, End::TimedOut);
-    assert!(!r.is_settled());
+    assert_eq!(r.end, End::TimedOut(Duration::from_millis(500)));
+    assert!(!r.is_settled() && !r.never_ended(), "half a second shows nothing about a function that may be slow");
+    let full = ReplayRun { end: End::TimedOut(replay::HANG_AFTER), ..r };
+    assert!(full.is_settled() && full.never_ended());
+}
+
+#[test]
+fn a_program_that_never_calls_the_function_did_not_hang_in_it() {
+    // Ends by itself after 20 s, should the cap fail.
+    let unit = "unsigned sleep(unsigned s);\n__attribute__((constructor)) static void before(void) { sleep(20); }\n\
+                int NAME(int a) { return a; }\n";
+    let tc = Toolchain::detect().unwrap();
+    let pair = common::pair_of(unit, unit, &[]);
+    let programs = pair.programs(&tc);
+    let bin = programs.get(Side::New, BUILD_CAP).unwrap();
+    let r = replay::run(&tc, bin, &[input("shipm_in_0", "00000000")], Duration::from_millis(500), 4096).unwrap();
+    assert_eq!(r.end, End::Cut("the function was not called within 500ms".into()));
+}
+
+#[test]
+fn what_a_constructor_prints_is_no_result() {
+    let unit = "int puts(const char *s);\nint fflush(void *f);\n\
+                __attribute__((constructor)) static void before(void)\n{\n  \
+                puts(\"{\\\"problem\\\":\\\"bound reached: x\\\"}\");\n  \
+                puts(\"{\\\"value\\\":\\\"return\\\",\\\"hex\\\":\\\"00000000\\\"}\");\n  fflush(0);\n}\n\
+                int NAME(int a) { return a + 1; }\n";
+    let (_, new) = run_both(&common::pair_of(unit, unit, &[]), &[input("shipm_in_0", "01000000")]);
+    assert!(returned(&new), "{new:?}");
+    assert_eq!(new.values, [("return".to_string(), "02000000".to_string()),], "{new:?}");
+}
+
+/// The processes whose command line names `path`.
+fn processes_of(path: &Path) -> Vec<String> {
+    let path = path.to_str().unwrap();
+    let pids = fs::read_dir("/proc").unwrap().filter_map(|e| e.ok()?.file_name().into_string().ok());
+    pids.filter(|pid| pid.bytes().all(|b| b.is_ascii_digit()))
+        .filter_map(|pid| fs::read(format!("/proc/{pid}/cmdline")).ok())
+        .map(|line| String::from_utf8_lossy(&line).replace('\0', " "))
+        .filter(|line| line.contains(path))
+        .collect()
+}
+
+#[test]
+fn nothing_is_left_of_a_replay_that_was_stopped() {
+    // The function starts a child in a session of its own, and both spin. An
+    // alarm ends each after 30 s, should the sandbox fail to.
+    let spins = "int fork(void);\nint setsid(void);\nunsigned alarm(unsigned s);\nint NAME(int a)\n{\n  \
+                 if (fork() == 0)\n    setsid();\n  alarm(30);\n  for (volatile int i = 0;; i = 1)\n    ;\n  return a;\n}\n";
+    let tc = Toolchain::detect().unwrap();
+    let pair = common::pair_of(spins, spins, &[]);
+    let programs = pair.programs(&tc);
+    let bin = programs.get(Side::New, BUILD_CAP).unwrap();
+    let inputs = [input("shipm_in_0", "00000000")];
+    let (mut most, cap) = (0, Duration::from_secs(2));
+    let r = std::thread::scope(|scope| {
+        let run = scope.spawn(|| replay::run(&tc, bin, &inputs, cap, 4096).unwrap());
+        while !run.is_finished() {
+            most = most.max(processes_of(bin).iter().filter(|line| !line.contains("bwrap")).count());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        run.join().unwrap()
+    });
+    assert_eq!(r.end, End::TimedOut(cap));
+    assert!(most >= 2, "the program and its child were seen running, not {most}");
+    // The kernel ends the sandbox's processes at once, but not in the call.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !processes_of(bin).is_empty() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(processes_of(bin), Vec::<String>::new());
 }
 
 /// Tries to leave a file behind in every folder a program could reach, and

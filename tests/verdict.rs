@@ -3,8 +3,8 @@ use std::cell::{Cell, RefCell};
 use anyhow::{anyhow, Result};
 use shipm::cbmc::{CbmcResult, Property, Status};
 use shipm::model::{InputValue, Outcome};
-use shipm::replay::{Call, End, ReplayRun, Side};
-use shipm::verdict::{decide, deepen, unwind_schedule};
+use shipm::replay::{Call, End, ReplayRun, Side, HANG_AFTER};
+use shipm::verdict::{decide, deepen, past_the_bounds, unwind_schedule};
 
 /// A property, and for a failed one an input that names it: the property's
 /// id as hex, so that a canned replay can tell which input it was given.
@@ -302,10 +302,12 @@ fn an_assert_only_one_version_fails() {
 
 #[test]
 fn a_finding_needs_both_versions_to_settle() {
-    // A version stopped at its time cap, or cut short (abort, exit), says
+    // A version stopped before it had its full time, or cut short, says
     // nothing about what it would have done.
     let cbmc = result(vec![overflow()]);
-    for unsettled in [run(End::TimedOut), run(End::Cut("stopped before the end (exit status: 1)".into()))] {
+    for unsettled in
+        [run(End::TimedOut(HANG_AFTER / 2)), run(End::Cut("stopped before the end (exit status: 1)".into()))]
+    {
         for other in [crashed(OVERFLOW), on_an_answer(crashed(OVERFLOW)), returned("00"), stopped("die()")] {
             for (old, new) in [(&unsettled, &other), (&other, &unsettled)] {
                 let outcome = decide_pair(&cbmc, old.clone(), new.clone());
@@ -313,6 +315,92 @@ fn a_finding_needs_both_versions_to_settle() {
             }
         }
     }
+}
+
+const HANG: &str = "still running after 10 s";
+
+fn hung() -> ReplayRun {
+    run(End::TimedOut(HANG_AFTER))
+}
+
+#[test]
+fn a_version_that_never_ends_is_a_finding() {
+    let cbmc = result(vec![overflow()]);
+    let inputs = cbmc.properties[0].inputs.clone();
+    let new_crash = Outcome::NewCrash { inputs: inputs.clone(), sanitizer: HANG.into() };
+    assert_eq!(decide_pair(&cbmc, returned("00"), hung()), new_crash);
+    assert_eq!(decide_pair(&cbmc, stopped("exit(1)"), hung()), new_crash);
+    for ended in [returned("00"), stopped("exit(1)")] {
+        let fixed = decide_pair(&cbmc, hung(), ended);
+        let Outcome::Changed { checks, old_crashes: true, .. } = &fixed else { panic!("{fixed:?}") };
+        assert_eq!(checks, &[HANG]);
+    }
+    // Both may only be slow.
+    assert!(is_not_reproduced(&decide_pair(&cbmc, hung(), hung())));
+    // Each version's own words, since they are not the same.
+    let Outcome::BothMisbehave { sanitizer, .. } = decide_pair(&cbmc, crashed(OVERFLOW), hung()) else { panic!() };
+    assert_eq!(sanitizer, format!("{OVERFLOW} (old version), {HANG} (new version)"));
+    let conditional = decide_pair(&cbmc, returned("00"), on_an_answer(hung()));
+    assert!(matches!(conditional, Outcome::Conditional { .. }), "{conditional:?}");
+}
+
+/// A bound that `function` passes.
+fn passed_bound(function: &str) -> CbmcResult {
+    result(vec![prop(&format!("{function}.unwind.0"), "unwinding assertion loop 0", function, Status::Failure)])
+}
+
+/// [`past_the_bounds`] with one canned replay, and which sides it ran.
+fn past(cbmc: &CbmcResult, old: ReplayRun, new: ReplayRun) -> (Option<Outcome>, Vec<Side>) {
+    let ran = RefCell::new(Vec::new());
+    let replay = |_: &[InputValue], side: Side| {
+        ran.borrow_mut().push(side);
+        Ok(if side == Side::Old { old.clone() } else { new.clone() })
+    };
+    let outcome = past_the_bounds(cbmc, &[&replay], None);
+    (outcome, ran.into_inner())
+}
+
+#[test]
+fn an_input_that_passes_a_bound_is_replayed() {
+    let cbmc = passed_bound("f");
+    let (hang, _) = past(&cbmc, returned("00"), hung());
+    assert!(matches!(&hang, Some(Outcome::NewCrash { sanitizer, .. }) if sanitizer == HANG), "{hang:?}");
+    let (differs, _) = past(&cbmc, returned("00"), returned("01"));
+    assert!(matches!(differs, Some(Outcome::Changed { old_crashes: false, .. })), "{differs:?}");
+    assert_eq!(past(&cbmc, returned("00"), returned("00")).0, None);
+    assert_eq!(past(&result(vec![overflow()]), returned("00"), hung()).0, None, "no bound was passed");
+}
+
+#[test]
+fn a_loop_neither_version_ends_is_waited_for_once() {
+    assert_eq!(past(&passed_bound("f"), hung(), hung()), (None, vec![Side::Old]));
+    assert_eq!(past(&passed_bound("f__shipm_old"), hung(), hung()), (None, vec![Side::New]));
+    // The old version's hang is not run again to see whether it repeats.
+    let (fixed, ran) = past(&passed_bound("f__shipm_old"), hung(), returned("00"));
+    assert!(matches!(fixed, Some(Outcome::Changed { old_crashes: true, .. })), "{fixed:?}");
+    assert_eq!(ran, [Side::New, Side::Old]);
+}
+
+#[test]
+fn a_replay_past_a_bound_that_shows_nothing_is_no_same() {
+    let cbmc = passed_bound("f");
+    let unknown = |outcome: Option<Outcome>, words: &str| match outcome {
+        Some(Outcome::Unknown { reason }) => assert!(reason.contains(words), "{reason}"),
+        other => panic!("{other:?}"),
+    };
+    let cut = run(End::Cut("memory cap of 4096 MB reached".into()));
+    unknown(past(&cbmc, returned("00"), cut.clone()).0, "memory cap");
+    unknown(past(&cbmc, returned("00"), run(End::TimedOut(HANG_AFTER / 2))).0, "time cap");
+    // CBMC named no input: it never got to the function.
+    let missing = ReplayRun { problems: vec!["input shipm_in_0 missing".into()], ..returned("00") };
+    unknown(past(&cbmc, missing, returned("00")).0, "input shipm_in_0 missing");
+    unknown(past_the_bounds(&cbmc, &[&|_, _| Err(anyhow!("no link"))], None), "no link");
+    // A stand-in out of answers is a bound the check states, and what the
+    // old version's loops do is no claim about the new one.
+    let answers = "bound reached: shipm.bound.calls".to_string();
+    let out_of_answers = ReplayRun { problems: vec![answers], ..run(End::Cut("exit status: 3".into())) };
+    assert_eq!(past(&cbmc, returned("00"), out_of_answers).0, None);
+    assert_eq!(past(&passed_bound("f__shipm_old"), returned("00"), cut).0, None);
 }
 
 const DOUBT: &str = "structure s holds pointers, which shipm fills with arbitrary bytes, so a crash is not a finding";

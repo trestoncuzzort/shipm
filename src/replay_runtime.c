@@ -8,6 +8,7 @@
  * Results are lines of JSON on what was standard output when main() began;
  * from then on, what the code under check prints there goes nowhere.
  *
+ *   {"started":true}                       the function is called next
  *   {"value":"return","hex":"0b000000"}    an output, in the harness's order
  *   {"call":"ext","args":["05000000"]}     a call a stand-in answered
  *   {"stopped":"assert(n >= 0)"}           the run ends here, with status 87
@@ -22,8 +23,8 @@
 #include <string.h>
 #include <unistd.h>
 
-/* src/replay.rs reads this status as "a failed assert, or a call to a
- * function that does not return, ended the run". */
+/* src/replay.rs reads this status as "a failed assert, exit, or a call to
+ * a function that does not return, ended the run". */
 #define STOPPED 87
 
 void shipm_harness(void);
@@ -194,6 +195,8 @@ void shipm_report_call_end(void)
 
 static void stop(const char *before, const char *what, const char *after)
 {
+  if (!results)
+    _exit(2); /* a constructor, before main(): not the function's doing */
   size_t size = strlen(before) + strlen(what) + strlen(after) + 1;
   char text[size];
   snprintf(text, size, "%s%s%s", before, what, after);
@@ -211,6 +214,13 @@ void shipm_report_assert(const char *assertion)
 void shipm_report_no_return(const char *name)
 {
   stop("", name, "()");
+}
+
+void shipm_report_exit(const char *name, int status)
+{
+  char text[32];
+  snprintf(text, sizeof text, "(%d)", status);
+  stop(name, text, "");
 }
 
 /* Where p stands in the buffer of size bytes at base, or -1 when it left it
@@ -235,6 +245,8 @@ int main(int argc, char **argv)
     return 2;
   input_count = argc - 1;
   input_args = argv + 1;
+  fputs("{\"started\":true", results);
+  end_line();
   shipm_harness();
   fputs("{\"done\":true", results);
   end_line();

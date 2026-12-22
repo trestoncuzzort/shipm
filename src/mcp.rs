@@ -64,7 +64,7 @@ A model checker looks for inputs on which the versions differ, and each one it f
 under sanitizers, in a sandbox with no network. No AI model takes part, and the same commits give the same answer. \
 Only committed code is compared. It takes seconds to minutes.\n\n\
 Each function gets one outcome:\n\
-- new_crash: the new version fails a memory-safety or undefined-behaviour check on the input shown; the old one does not.\n\
+- new_crash: the new version fails a memory-safety or undefined-behaviour check, ends the program or is still running after 10 s on the input shown; the old one does not.\n\
 - changed: the versions differ on the input shown (or the new one fixes a crash).\n\
 - conditional: they differ only if code outside the file can answer as shipm's stand-in did.\n\
 - both_misbehave: both versions fail the same check on the input shown.\n\

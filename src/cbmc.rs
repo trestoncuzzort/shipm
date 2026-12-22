@@ -72,6 +72,9 @@ pub fn flags(bounds: &Bounds) -> Vec<String> {
         "--unwind",
         &unwind,
         "--unwinding-assertions",
+        // Without it CBMC takes `for (;;);` as an assumption that no input
+        // gets there, and the path is gone.
+        "--no-self-loops-to-assumptions",
         "--unwindset",
         "memcmp.0:1025",
         "--bounds-check",

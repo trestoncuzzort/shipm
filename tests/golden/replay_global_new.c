@@ -11,6 +11,7 @@ void shipm_report_float_arg(const void *from, unsigned long size);
 void shipm_report_call_end(void);
 void shipm_report_assert(const char *assertion) __attribute__((__noreturn__));
 void shipm_report_no_return(const char *name) __attribute__((__noreturn__));
+void shipm_report_exit(const char *name, int status) __attribute__((__noreturn__));
 long shipm_offset(const void *p, const void *base, unsigned long size);
 void shipm_stubs_begin(void);
 __typeof__(verbose) verbose;

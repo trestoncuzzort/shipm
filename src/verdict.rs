@@ -3,10 +3,10 @@
 //! CBMC only proposes inputs. For each property it says can fail, the old
 //! and the new version run as two real programs on that property's input, and
 //! what the two programs do is the finding, whichever property it was: both
-//! return and a result differs, only one crashes, or both do. A finding that
-//! needs a stand-in's answer is `conditional`. When several apply, the most
-//! serious wins: a new crash, then a change, then both misbehaving, then a
-//! conditional one.
+//! return and a result differs, only one crashes, ends the program or never
+//! ends, or both crash. A finding that needs a stand-in's answer is
+//! `conditional`. When several apply, the most serious wins: a new crash,
+//! then a change, then both misbehaving, then a conditional one.
 
 use anyhow::Result;
 
@@ -57,13 +57,13 @@ pub fn decide(cbmc: &CbmcResult, replays: &[Replay], crash_doubt: Option<&str>) 
         let (mut found, mut ran, mut error) = (None, false, None);
         let best_rank = best.as_ref().map(|(rank, _)| *rank);
         for replay in replays {
-            match compare(&p.inputs, *replay, crash_doubt.is_some(), best_rank) {
+            match compare(&p.inputs, *replay, crash_doubt.is_some(), best_rank, None) {
                 Ok(Shown::Finding(outcome)) => {
                     found = Some(outcome);
                     break;
                 }
                 Ok(Shown::Doubtful) => (doubted, ran) = (true, true),
-                Ok(Shown::Nothing) => ran = true,
+                Ok(Shown::Nothing | Shown::Cut(_)) => ran = true,
                 // The last replay's error: the one every other falls back to.
                 Err(e) => error = Some(e.to_string()),
             }
@@ -102,6 +102,61 @@ pub fn decide(cbmc: &CbmcResult, replays: &[Replay], crash_doubt: Option<&str>) 
     let bounded = props.iter().any(|p| p.is_bound() && p.status != Status::Success);
     Outcome::Same { bounded, reason: None }
 }
+
+/// What the two versions do past the bounds, asked when nothing within them
+/// is a finding: CBMC drops a path that passes a bound, so a loop that never
+/// ends looks like one that is only long. Each bound CBMC says can be passed
+/// comes with an input that passes it, and that input is replayed.
+///
+/// `None`: on each of those inputs both versions ended and did the same, or
+/// the version run first did not end in time, so there is nothing to compare. `unknown`: whether the new version ends could not
+/// be seen, which may be what it was written for.
+pub fn past_the_bounds(cbmc: &CbmcResult, replays: &[Replay], crash_doubt: Option<&str>) -> Option<Outcome> {
+    let is_old = |p: &Property| p.function.ends_with(OLD_SUFFIX);
+    let mut passed: Vec<&Property> = cbmc.properties.iter().filter(|p| p.failed() && p.is_bound()).collect();
+    passed.sort_by(|a, b| (is_old(a), &a.id).cmp(&(is_old(b), &b.id)));
+
+    let mut best: Option<(u8, Outcome)> = None;
+    let mut unseen = None;
+    let mut tried: Vec<&[InputValue]> = Vec::new();
+    for p in passed {
+        if tried.contains(&p.inputs.as_slice()) {
+            continue;
+        }
+        tried.push(&p.inputs);
+        // The version whose loop this is runs second, and only if the other
+        // one ended: when neither does there is nothing to find, and each
+        // takes the whole time.
+        let first = if is_old(p) { Side::New } else { Side::Old };
+        let (mut seen, mut why_not) = (false, None);
+        for replay in replays {
+            let best_rank = best.as_ref().map(|(rank, _)| *rank);
+            match compare(&p.inputs, *replay, crash_doubt.is_some(), best_rank, Some(first)) {
+                Ok(Shown::Finding(outcome)) => {
+                    let rank = rank(&outcome);
+                    if best_rank.is_none_or(|best| rank < best) {
+                        best = Some((rank, outcome));
+                    }
+                    seen = true;
+                    break;
+                }
+                Ok(Shown::Nothing) => seen = true,
+                Ok(Shown::Doubtful) => why_not = crash_doubt.map(str::to_string),
+                Ok(Shown::Cut(why)) => why_not = Some(format!("{PAST_A_BOUND}, and its replay was cut short: {why}")),
+                Err(e) => why_not = Some(format!("{PAST_A_BOUND}, and its replay failed: {e}")),
+            }
+        }
+        if best.as_ref().is_some_and(|(rank, _)| *rank == 0) {
+            break;
+        }
+        if !seen && !is_old(p) {
+            unseen = unseen.or(why_not);
+        }
+    }
+    best.map(|(_, outcome)| outcome).or(unseen.map(|reason| Outcome::Unknown { reason }))
+}
+
+const PAST_A_BOUND: &str = "the new version passes a bound of the check";
 
 /// The unwind bounds to try, smallest first: the powers of two up to half
 /// of `full`, then `full` itself, so each bound at least doubles the last.
@@ -142,36 +197,80 @@ pub fn deepen(schedule: &[u32], mut run: impl FnMut(u32) -> Result<Outcome>) -> 
 /// What the two programs show on one input.
 enum Shown {
     Finding(Outcome),
-    /// A crash, for a function whose crashes are in doubt.
+    /// A crash or a hang, for a function whose crashes are in doubt.
     Doubtful,
     Nothing,
+    /// A run was cut short, by what the text says: that says nothing about
+    /// what it would have done.
+    Cut(String),
 }
 
 /// Runs the old and the new version on `inputs` and says what the pair
-/// shows. Both runs must be settled: a version that hung or was cut short
-/// says nothing about what it would have done. `best_rank` is the rank of the
-/// best finding so far.
-fn compare(inputs: &[InputValue], replay: Replay, crashes_doubted: bool, best_rank: Option<u8>) -> Result<Shown> {
-    let old = replay(inputs, Side::Old)?;
-    let new = replay(inputs, Side::New)?;
-    if !old.is_settled() || !new.is_settled() {
+/// shows. `best_rank` is the rank of the best finding so far. `first`, when
+/// given, runs first, and the other version only if that one ended.
+fn compare(
+    inputs: &[InputValue],
+    replay: Replay,
+    crashes_doubted: bool,
+    best_rank: Option<u8>,
+    first: Option<Side>,
+) -> Result<Shown> {
+    let start = first.unwrap_or(Side::Old);
+    let one = replay(inputs, start)?;
+    if let Some(shown) = cut_short(&one) {
+        return Ok(shown);
+    }
+    if first.is_some() && one.never_ended() {
         return Ok(Shown::Nothing);
     }
+    let other = replay(inputs, if start == Side::Old { Side::New } else { Side::Old })?;
+    if let Some(shown) = cut_short(&other) {
+        return Ok(shown);
+    }
+    let (old, new) = if start == Side::Old { (one, other) } else { (other, one) };
     let Some(outcome) = finding(inputs, &old, &new) else {
         return Ok(Shown::Nothing);
     };
-    if crashes_doubted && [&old, &new].iter().any(|run| matches!(run.end, End::Crashed(_))) {
+    if crashes_doubted && [&old, &new].iter().any(|run| gone_wrong(run).is_some()) {
         return Ok(Shown::Doubtful);
     }
     // The two programs ran one after the other. Code that reads the clock,
     // or anything else that changes from run to run, would show a difference
     // that is not the change's: the old version must do the same again. A
-    // finding that will not be used needs no second look.
+    // finding that will not be used needs no second look, and neither does an
+    // old version that took all its time.
     let is_used = best_rank.is_none_or(|best| rank(&outcome) < best);
-    if is_used && replay(inputs, Side::Old)? != old {
+    if is_used && !old.never_ended() && replay(inputs, Side::Old)? != old {
         return Ok(Shown::Nothing);
     }
     Ok(Shown::Finding(outcome))
+}
+
+/// What a run that is not settled shows; `None` for one that is.
+fn cut_short(run: &ReplayRun) -> Option<Shown> {
+    if run.is_settled() {
+        return None;
+    }
+    // A stand-in out of answers is a bound the check states. Any other
+    // problem (CBMC gave no value for an input, because it never got to the
+    // function) leaves open what the version does.
+    if let Some(problem) = run.problems.iter().find(|p| !p.starts_with("bound reached: ")) {
+        return Some(Shown::Cut(problem.clone()));
+    }
+    Some(match &run.end {
+        _ if !run.problems.is_empty() => Shown::Nothing,
+        End::Cut(why) => Shown::Cut(why.clone()),
+        _ => Shown::Cut("the function's time cap".into()),
+    })
+}
+
+/// What went wrong in a run: a sanitizer's report, or that it did not end.
+fn gone_wrong(run: &ReplayRun) -> Option<String> {
+    match &run.end {
+        End::Crashed(why) => Some(why.clone()),
+        End::TimedOut(ran) => Some(format!("still running after {} s", ran.as_secs())),
+        _ => None,
+    }
 }
 
 /// The finding in two settled runs, if there is one.
@@ -201,18 +300,27 @@ fn finding(inputs: &[InputValue], old: &ReplayRun, new: &ReplayRun) -> Option<Ou
         old_crashes: true,
     };
     let new_crash = |why: &String| Outcome::NewCrash { inputs: inputs.clone(), sanitizer: why.clone() };
+    let both = |why: &String| Outcome::BothMisbehave { inputs: inputs.clone(), sanitizer: why.clone() };
     // The outcome, what ended the run or runs it rests on, and those runs.
-    let (outcome, why, rests_on): (Outcome, &String, &[&ReplayRun]) = match (&old.end, &new.end) {
-        (End::Crashed(_), End::Crashed(why)) => {
-            (Outcome::BothMisbehave { inputs: inputs.clone(), sanitizer: why.clone() }, why, &[old, new])
+    let (outcome, why, rests_on): (Outcome, String, &[&ReplayRun]) = match (gone_wrong(old), gone_wrong(new)) {
+        // Neither ended: they may only be slow.
+        (Some(_), Some(_)) if old.never_ended() && new.never_ended() => return None,
+        (Some(was), Some(is)) => {
+            let why = match old.never_ended() || new.never_ended() {
+                true => format!("{} (old version), {is} (new version)", was.replace(OLD_SUFFIX, "")),
+                false => is,
+            };
+            (both(&why), why, &[old, new])
         }
-        (_, End::Crashed(why)) => (new_crash(why), why, &[new]),
-        (End::Crashed(why), _) => (fix(why), why, &[old]),
-        // A failed assert, or a call that does not return, in one version
+        (_, Some(why)) => (new_crash(&why), why, &[new]),
+        (Some(why), _) => (fix(&why), why, &[old]),
+        // A failed assert, or a call that ends the program, in one version
         // where the other returns. In both, they end alike.
-        (End::Returned, End::Stopped(why)) => (new_crash(why), why, &[new]),
-        (End::Stopped(why), End::Returned) => (fix(why), why, &[old]),
-        _ => return None,
+        (None, None) => match (&old.end, &new.end) {
+            (End::Returned, End::Stopped(why)) => (new_crash(why), why.clone(), &[new]),
+            (End::Stopped(why), End::Returned) => (fix(why), why.clone(), &[old]),
+            _ => return None,
+        },
     };
     // A crash on a stand-in's answer holds only if the outside code can
     // give that answer.

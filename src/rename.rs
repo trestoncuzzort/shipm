@@ -145,6 +145,15 @@ impl Unit {
         names
     }
 
+    /// The text of the definition of every function reachable from `root`.
+    pub fn bodies(&self, root: &str) -> impl Iterator<Item = &str> {
+        let reach = self.reachable(root);
+        self.functions
+            .iter()
+            .filter(move |f| reach.functions.contains(&f.name))
+            .map(|f| &self.text[f.span.start..f.span.end])
+    }
+
     pub fn reachable(&self, root: &str) -> Reach {
         let by_name: HashMap<&str, Vec<&FnDef>> = self.functions.iter().fold(HashMap::new(), |mut map, f| {
             map.entry(f.name.as_str()).or_default().push(f);
@@ -208,9 +217,16 @@ impl Unit {
 
     /// The unit with every identifier `from` written as `to`.
     pub fn rename(&self, from: &str, to: &str) -> String {
+        self.rename_all(&[(from, to)])
+    }
+
+    /// [`Unit::rename`] for each pair in `names`, in one pass.
+    pub fn rename_all(&self, names: &[(&str, &str)]) -> String {
         let mut out = String::with_capacity(self.text.len());
         let mut last = 0;
-        for ident in self.idents.iter().filter(|i| &self.text[i.start..i.end] == from) {
+        for ident in &self.idents {
+            let name = &self.text[ident.start..ident.end];
+            let Some((_, to)) = names.iter().find(|(from, _)| *from == name) else { continue };
             out.push_str(&self.text[last..ident.start]);
             out.push_str(to);
             last = ident.end;

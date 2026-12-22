@@ -5,6 +5,7 @@
 use std::fmt::Write as _;
 
 use crate::ctypes::{classify, is_unsigned, Kind};
+use crate::endings::ENDINGS;
 use crate::model::{InputValue, Outcome};
 use crate::receipt::{FunctionReceipt, Receipt};
 
@@ -198,11 +199,14 @@ fn code(text: &str) -> String {
     format!("{fence}{pad}{text}{pad}{fence}")
 }
 
-/// What a version did that ended its run: "fails `check`", or, for a call
-/// to a function declared not to return (written `die()`), "stops in
-/// `die()`".
+/// What a version did instead of returning: "fails `check`", "stops in
+/// `die()`" for a call that ends the program (`exit(1)`, or a function
+/// declared not to return), or "is still running after 10 s".
 fn fails(checks: &[String]) -> String {
+    let is_exit = |call: &str| ENDINGS.iter().any(|e| e.status && call.starts_with(&format!("{}(", e.name)));
     match checks {
+        [hang] if hang.starts_with("still running after ") => format!("is {}", plain(hang)),
+        [call] if is_exit(call) => format!("stops in {}", code(call)),
         [call] if call.ends_with("()") && !call.contains(' ') => format!("stops in {}", code(call)),
         _ => format!("fails {}", checks.iter().map(|c| code(c)).collect::<Vec<_>>().join(", ")),
     }

@@ -9,6 +9,7 @@ pub mod check;
 pub mod comment;
 pub mod ctypes;
 pub mod diffparse;
+pub mod endings;
 pub mod eval;
 pub mod git;
 pub mod github;

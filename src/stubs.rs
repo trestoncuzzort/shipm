@@ -16,6 +16,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
 
 use crate::ctypes::{declare, Kind, Typedefs};
+use crate::endings::{self, Ending};
 use crate::harness::{equal_floats, Bounds};
 use crate::model::{CFunction, Unsupported};
 
@@ -63,9 +64,6 @@ const LIBRARY_MODELS: &[&str] = &[
     "isxdigit",
     "tolower",
     "toupper",
-    "abort",
-    "exit",
-    "_Exit",
     "__errno_location",
 ];
 
@@ -80,7 +78,8 @@ pub const ASSERT_STAND_IN: &str = "shipm_assert_fail";
 
 /// The undefined functions that need a stand-in: those the compared
 /// functions use, minus CBMC's internals, compiler builtins, the harness's
-/// own hooks, `assert`'s failure and the library functions CBMC models.
+/// own hooks (the renamed [endings](crate::endings) among them), `assert`'s
+/// failure and the library functions CBMC models.
 pub fn outside_functions(undefined: &BTreeSet<String>, used: &BTreeSet<String>) -> Vec<String> {
     undefined
         .iter()
@@ -109,9 +108,16 @@ struct StandIn {
     answer: Option<String>,
     /// The arguments that are compared: position, type, whether it is a float.
     compared: Vec<(usize, String, bool)>,
-    /// Declared never to return (`die()`, `fatal()`): a call to it ends the
-    /// run, as a failed assert does, rather than answer.
-    no_return: bool,
+    /// Whether the old and the new version declare it never to return
+    /// (`die()`, `fatal()`): a call from one that does ends its run, as a
+    /// failed assert does, rather than answer.
+    no_return: [bool; 2],
+}
+
+impl StandIn {
+    fn never_returns(&self) -> bool {
+        self.no_return == [true, true]
+    }
 }
 
 /// The stand-ins one program needs.
@@ -123,18 +129,20 @@ pub struct StandIns {
     /// What the model calls where the new version's run ends (see
     /// [`crate::reach`]).
     ended: Option<String>,
+    endings: Vec<&'static Ending>,
 }
 
 impl StandIns {
     /// Stand-ins for `outside`, whose prototypes are in `declared` (read
-    /// from the unit the text is appended to). Those in `no_return` never
-    /// return.
+    /// from the unit the text is appended to). `no_return` holds what the old
+    /// and what the new version declares never to return; a replay program
+    /// holds one version, and gets that version's twice.
     pub fn new(
         outside: &[String],
         declared: &[CFunction],
         bounds: &Bounds,
         types: &Typedefs,
-        no_return: &BTreeSet<String>,
+        no_return: [&BTreeSet<String>; 2],
     ) -> Result<StandIns, Unsupported> {
         let mut by_name: HashMap<&str, &CFunction> = HashMap::new();
         for p in declared {
@@ -145,14 +153,14 @@ impl StandIns {
             let proto = by_name
                 .get(name.as_str())
                 .ok_or_else(|| Unsupported(format!("outside function {name} has no prototype")))?;
-            functions.push(stand_in(proto, types, no_return.contains(name))?);
+            functions.push(stand_in(proto, types, no_return.map(|names| names.contains(name)))?);
         }
-        Ok(StandIns { functions, max_calls: bounds.max_calls, asserts: false, ended: None })
+        Ok(StandIns { functions, max_calls: bounds.max_calls, asserts: false, ended: None, endings: Vec::new() })
     }
 
     /// No stand-ins, for a program that calls the real C library.
     pub fn none() -> StandIns {
-        StandIns { functions: Vec::new(), max_calls: 0, asserts: false, ended: None }
+        StandIns { functions: Vec::new(), max_calls: 0, asserts: false, ended: None, endings: Vec::new() }
     }
 
     /// The same, and with the stand-in for a failed `assert` when `asserts`.
@@ -166,8 +174,14 @@ impl StandIns {
         StandIns { ended: Some(ended.to_string()), ..self }
     }
 
+    /// The same, and with the stand-ins for `endings`, which the unit calls
+    /// by their stand-ins' names.
+    pub fn with_endings(self, endings: Vec<&'static Ending>) -> StandIns {
+        StandIns { endings, ..self }
+    }
+
     fn answering(&self) -> impl Iterator<Item = &StandIn> {
-        self.functions.iter().filter(|f| !f.no_return)
+        self.functions.iter().filter(|f| !f.never_returns())
     }
 
     /// The text for the model checker: each stand-in, then the two functions
@@ -194,7 +208,7 @@ impl StandIns {
         }
         for (id, f) in self.functions.iter().enumerate() {
             let name = &f.name;
-            if f.no_return {
+            if f.never_returns() {
                 let _ = writeln!(s, "{} {name}({})\n{{\n{end}}}", f.return_type, f.params);
                 continue;
             }
@@ -207,6 +221,11 @@ impl StandIns {
                 let _ = writeln!(s, "{t} shipm_args_{name}_{j}[{n}];");
             }
             let _ = writeln!(s, "{} {name}({})\n{{", f.return_type, f.params);
+            // One version declares that it never returns, the other uses
+            // what it answers.
+            if let Some(side) = f.no_return.iter().position(|ends| *ends) {
+                let _ = writeln!(s, "  if (shipm_side == {side}) {{\n{MODEL_END}  }}");
+            }
             // A bound of the check: reaching it is a property of its own, and
             // paths past it are not explored.
             let _ = writeln!(s, "  __CPROVER_assert({calls}[shipm_side] < {n}, \"shipm.bound.calls\");");
@@ -240,6 +259,9 @@ impl StandIns {
         if self.asserts {
             let _ = writeln!(s, "{ASSERT_SIGNATURE}\n{{\n{end}}}");
         }
+        for e in &self.endings {
+            let _ = writeln!(s, "{}\n{{\n{MODEL_END}}}", endings::signature(e));
+        }
 
         s.push_str("\nvoid shipm_stubs_begin(void)\n{\n");
         for f in self.answering() {
@@ -268,7 +290,7 @@ impl StandIns {
         );
         for f in &self.functions {
             let name = &f.name;
-            if f.no_return {
+            if f.never_returns() {
                 let _ = writeln!(
                     s,
                     "{} {name}({})\n{{\n  shipm_report_no_return(\"{name}\");\n}}",
@@ -298,6 +320,13 @@ impl StandIns {
         if self.asserts {
             let _ = writeln!(s, "{ASSERT_SIGNATURE}\n{{\n  shipm_report_assert(shipm_assertion);\n}}");
         }
+        for e in self.endings.iter().filter(|e| !e.sanitized) {
+            let report = match e.status {
+                true => format!("shipm_report_exit(\"{}\", shipm_status)", e.name),
+                false => format!("shipm_report_no_return(\"{}\")", e.name),
+            };
+            let _ = writeln!(s, "{}\n{{\n  {report};\n}}", endings::signature(e));
+        }
 
         s.push_str("\nvoid shipm_stubs_begin(void)\n{\n");
         for f in self.answering().filter(|f| f.answer.is_some()) {
@@ -321,7 +350,7 @@ const MODEL_END: &str = "  __CPROVER_assert(!(shipm_second && shipm_side == 1), 
      __CPROVER_assert(!(shipm_second && shipm_side == 0), \"shipm.assert.old\");\n  \
      __CPROVER_assume(0);\n";
 
-fn stand_in(proto: &CFunction, types: &Typedefs, no_return: bool) -> Result<StandIn, Unsupported> {
+fn stand_in(proto: &CFunction, types: &Typedefs, no_return: [bool; 2]) -> Result<StandIn, Unsupported> {
     let params: Vec<String> = proto
         .params
         .iter()
@@ -337,7 +366,7 @@ fn stand_in(proto: &CFunction, types: &Typedefs, no_return: bool) -> Result<Stan
         )
         .collect();
     let answer = match types.classify(&proto.return_type) {
-        _ if no_return => None,
+        _ if no_return == [true, true] => None,
         Kind::Int { c_type } | Kind::Float { c_type } => Some(c_type),
         Kind::Void => None,
         _ => return Err(Unsupported(format!("outside function {} returns {}", proto.name, proto.return_type))),
