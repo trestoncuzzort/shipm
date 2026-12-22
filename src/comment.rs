@@ -18,6 +18,7 @@
 //! when the receipt is refused or missing or GitHub cannot be reached; the
 //! log says why.
 
+use std::cmp::Reverse;
 use std::fs;
 use std::path::Path;
 
@@ -248,7 +249,9 @@ impl Text<'_> {
 /// Two jobs can do this at once, and GitHub has no way to write only if
 /// nothing changed. So all of them write to the oldest comment, which none
 /// deletes, and each looks again after it wrote: it removes the others, and
-/// writes again when its text did not stay.
+/// writes again when its text did not stay. A text that must stay and is not
+/// on the oldest is moved there by whoever sees it. The job that wrote it may
+/// have ended: the oldest comment can become visible after a later one.
 ///
 /// A notice never replaces a result for the same two commits, and any result
 /// replaces a notice: the result is still true, and the run without one can
@@ -285,25 +288,34 @@ fn post(github: &GitHub, workflow: &str, pull: &Pull, wanted: &Text) -> Result<S
             }
         }
         let written = done.is_some();
-        if let Some(there) = marks.iter().find(|m| stays(m) && !(written && *m == mine)) {
-            remove_extras(github, &own, &marks, mine, this)?;
-            return Ok(match there.run {
+        let staying = (0..own.len()).filter(|k| stays(&marks[*k]) && !(written && marks[*k] == *mine));
+        // The newest, and of equal ones the oldest comment.
+        if let Some(at) = staying.min_by_key(|k| Reverse(marks[*k].run)) {
+            if at > 0 {
+                github.update_comment(own[0].id, own[at].body.as_deref().unwrap_or_default())?;
+                continue;
+            }
+            remove_extras(github, &own)?;
+            return Ok(match marks[at].run {
                 WAITING | NO_RECEIPT => "nothing to post: the comment says already that there is no result".to_string(),
                 (id, attempt) => format!("nothing to post: the comment has the result of run {id}, attempt {attempt}"),
             });
         }
         match own.first() {
             Some(_) if written && marks[0] == *mine => {
-                remove_extras(github, &own, &marks, mine, this)?;
+                remove_extras(github, &own)?;
                 return Ok(done.unwrap_or_default());
             }
             Some(oldest) => {
                 github.update_comment(oldest.id, &body)?;
                 done = Some("comment updated".to_string());
             }
-            None if wanted.run.is_none() => return Ok("nothing to post: it has no comment of shipm's".to_string()),
             None if !wanted.start => {
-                return Ok("nothing to post: it changes no C function that was checked".to_string());
+                let why = match wanted.run {
+                    Some(_) => "it changes no C function that was checked",
+                    None => "it has no comment of shipm's",
+                };
+                return Ok(format!("nothing to post: {why}"));
             }
             None => {
                 created = Some(github.create_comment(pull.number, &body)?);
@@ -324,24 +336,9 @@ fn is_from_a_run(github: &GitHub, mark: &Mark, this: &Run, workflow: &str) -> Re
     Ok(run.path == workflow && mark.run.1 <= run.run_attempt && from(&run) == from(this))
 }
 
-/// Deletes shipm's comments but the oldest. One newer than all the others
-/// stays too, unless `this` run is newer and about other commits: its job
-/// still has to move that text to the oldest.
-fn remove_extras(
-    github: &GitHub,
-    own: &[Comment],
-    marks: &[Mark],
-    mine: &Mark,
-    this: Option<(u64, u64)>,
-) -> Result<()> {
-    let newest = marks.iter().map(|m| m.run).max().unwrap_or_default();
-    for (comment, mark) in own.iter().zip(marks).skip(1) {
-        let outdated = this.is_some_and(|this| mark.run < this) && mark.range != mine.range;
-        if mark.run <= marks[0].run || mark.run < newest || outdated {
-            github.delete_comment(comment.id).context("removing a second comment")?;
-        }
-    }
-    Ok(())
+/// Deletes shipm's comments but the oldest, which has the text that stays.
+fn remove_extras(github: &GitHub, own: &[Comment]) -> Result<()> {
+    own.iter().skip(1).try_for_each(|c| github.delete_comment(c.id).context("removing a second comment"))
 }
 
 /// Whether a file workflows are read from differs between two commits.

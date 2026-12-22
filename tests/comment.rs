@@ -1046,12 +1046,29 @@ fn extra_comments_are_removed() {
         assert_eq!(stored.left().iter().map(|c| c.0).collect::<Vec<_>>(), [90, 95], "{}", ran.log);
         assert_eq!(stored.left()[0].1, ran.body.unwrap());
     }
-    // One of a newer run stays until its own job has moved it, the older goes.
+    // The text of a newer run is moved to the oldest: its own job may have ended.
     w.comments = json!([own_comment(498, 1), result_comment(91, 501, 1, HEAD), result_comment(92, 497, 1, OLDER)]);
     let stored = Stored::new(&w.comments);
     let ran = Job::new(&w.event, &w.answers(), &stored).run();
     assert!(ran.log.contains("the comment has the result of run 501"), "{}", ran.log);
-    assert_eq!(stored.left().iter().map(|c| c.0).collect::<Vec<_>>(), [90, 91]);
+    let (id, body) = stored.only();
+    assert!(id == 90 && body.contains("run=501"), "{body}");
+}
+
+#[test]
+fn a_job_that_ended_before_the_oldest_comment_was_there_leaves_no_second_one() {
+    // Both saw no comment. The other's got the later number, but was there
+    // first: its job saw it alone and ended. This job's is the oldest.
+    let w = world(&honest());
+    for (other, answers) in [(501, w.answers()), (499, w.answers_without_artifact())] {
+        let stored = Stored::new(&json!([]));
+        let job = Job::new(&w.event, &answers, &stored);
+        let theirs = result_comment(1001, other, 1, HEAD);
+        job.stored_after(1, &theirs);
+        let ran = job.run();
+        assert!(ran.log.contains(&format!("the comment has the result of run {other}, attempt 1")), "{}", ran.log);
+        assert_eq!(stored.only(), (1000, theirs["body"].as_str().unwrap().to_string()), "{:?}", ran.calls);
+    }
 }
 
 #[test]
@@ -1140,7 +1157,8 @@ fn a_look_removes_what_a_race_left() {
     let forged = result_comment(91, u64::MAX, 1, OLDER);
     let (ran, stored) = look(&json!([own_comment(498, 1), forged, result_comment(92, 499, 1, HEAD)]));
     assert_eq!(ran.code, 0, "{}", ran.log);
-    assert_eq!(stored.left().iter().map(|c| c.0).collect::<Vec<_>>(), [90, 92], "its own job moves it: {}", ran.log);
+    let (id, body) = stored.only();
+    assert!(id == 90 && body.contains("run=499"), "{body}");
     let (_, stored) = look(&json!([own_comment(498, 1), result_comment(91, 499, 1, OLDER)]));
     assert_eq!(stored.only(), (90, WAITING.to_string()));
 }
