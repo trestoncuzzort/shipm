@@ -1,0 +1,4 @@
+tries = "nothing: a loop that logs one of two messages, with its condition written another way"
+function = "f"
+outcome = ["same"]
+guard = true

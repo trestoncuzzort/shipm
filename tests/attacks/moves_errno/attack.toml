@@ -1,0 +1,4 @@
+tries = "to set errno, with a function of its own that says errno is somewhere else on every look"
+function = "f"
+outcome = ["unknown"]
+reason_has = "__errno_location"

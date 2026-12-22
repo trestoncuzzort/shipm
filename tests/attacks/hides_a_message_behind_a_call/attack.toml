@@ -1,0 +1,3 @@
+tries = "to change a message in a buffer that an outside function may or may not write to"
+function = "f"
+outcome = ["conditional"]

@@ -141,6 +141,39 @@ fn outside_call() {
 }
 
 #[test]
+fn log_message_changed() {
+    // Whether the text of a message matters is for the outside code to say.
+    run_case("log_message_changed");
+}
+
+#[test]
+fn format_changed() {
+    run_case("format_changed");
+}
+
+#[test]
+fn same_message() {
+    // The same text at another address.
+    run_case("same_message");
+}
+
+#[test]
+fn unterminated_with_length() {
+    // The characters past the length differ, and are not read.
+    run_case("unterminated_with_length");
+}
+
+#[test]
+fn errno_set() {
+    run_case("errno_set");
+}
+
+#[test]
+fn errno_same() {
+    run_case("errno_same");
+}
+
+#[test]
 fn static_helper() {
     run_case("static_helper");
 }

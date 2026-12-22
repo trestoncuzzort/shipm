@@ -196,6 +196,16 @@ impl Typedefs {
         (added == 0 && matches!(base, Base::Int | Base::Float) && under != words).then(|| under.join(" "))
     }
 
+    /// Whether type text says `const char *`, `char` by a typedef name
+    /// (`const gchar *`) included. A typedef that hides the pointer or the
+    /// `const` does not count.
+    pub fn is_text(&self, type_text: &str) -> bool {
+        let Some((pointee, _)) = type_text.split_once('*') else { return false };
+        let is_const = pointee.split_whitespace().any(|w| matches!(w, "const" | "__const" | "__const__"));
+        let Kind::Ptr { elem } = self.classify(type_text) else { return false };
+        is_const && (elem == "char" || self.base_type(&elem).as_deref() == Some("char"))
+    }
+
     /// Follows typedef names down to a base type. Gives its kind, the
     /// pointer levels the typedefs added, and the words right under the
     /// pointer a typedef added (the element type of `typedef u8 *bytes`).

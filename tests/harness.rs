@@ -394,6 +394,26 @@ fn void_return_and_void_pointer() {
 }
 
 #[test]
+fn text_is_a_const_char_pointer() {
+    let types =
+        Typedefs::from_unit("typedef char gchar;\ntypedef const char *cstr;\ntypedef unsigned char u8;\n").unwrap();
+    for text in ["const char *", "char const *", "const char *restrict", "const char *const", "const gchar *"] {
+        assert!(types.is_text(text), "{text}");
+    }
+    for other in ["char *", "char *const", "const char", "const char **", "const u8 *", "const void *", "cstr", "int"] {
+        assert!(!types.is_text(other), "{other}");
+    }
+}
+
+#[test]
+fn golden_errno() {
+    let src = "int set_level(int level) { return level; }\n";
+    let plan = || plan(src, &[]).unwrap().with_errno(true);
+    assert_golden("harness_errno.c", &plan().model(false));
+    assert_golden("replay_errno.c", &plan().replay(Side::New));
+}
+
+#[test]
 fn typedef_parameters_use_their_own_names() {
     let types = Typedefs::from_unit("typedef unsigned char u8;\ntypedef u8 *bytes;\n").unwrap();
     let f = only_function("u8 first(bytes b, u8 n) { return b[0] + n; }");
@@ -489,7 +509,11 @@ mod linux {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("unit.i"), format!("{unit}{}{}", golden(replay), StandIns::none().replay())).unwrap();
         let runtime = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/replay_runtime.c");
-        run(dir.path(), "gcc", &["-Wall", "-Werror", "-o", "replay", "unit.i", runtime.to_str().unwrap()]);
+        run(
+            dir.path(),
+            "gcc",
+            &["-Wall", "-Werror", "-fsanitize=address", "-o", "replay", "unit.i", runtime.to_str().unwrap()],
+        );
         dir
     }
 

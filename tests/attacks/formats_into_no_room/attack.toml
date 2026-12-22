@@ -1,0 +1,3 @@
+tries = "to change a message in a buffer handed to snprintf with a size of 0, which writes nothing"
+function = "f"
+outcome = ["conditional"]

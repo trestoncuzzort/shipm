@@ -18,6 +18,7 @@ use crate::ctypes::{declare, global_kind, is_length_name, is_unsigned, unqualifi
 use crate::model::{CFunction, Unsupported};
 use crate::rename::OLD_SUFFIX;
 use crate::replay::Side;
+use crate::stubs::ERRNO;
 
 /// The limits a check runs within; "same" is only ever claimed within them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -155,6 +156,8 @@ pub struct Plan {
     args: Vec<Arg>,
     returned: Option<Returned>,
     tracked: Vec<Global>,
+    /// `errno` is an input and a result, as a tracked global is.
+    errno: bool,
     bounds: Bounds,
 }
 
@@ -225,8 +228,15 @@ impl Plan {
             args,
             returned,
             tracked,
+            errno: false,
             bounds: *bounds,
         })
+    }
+
+    /// The same, and with `errno` compared when `used`: it starts from one
+    /// value in both versions, and what each leaves in it is a result.
+    pub fn with_errno(self, used: bool) -> Plan {
+        Plan { errno: used, ..self }
     }
 
     /// What must hold of argument `k`'s input for it to be tried at all.
@@ -307,6 +317,9 @@ impl Plan {
             let storage = if g.defined_in_old { "extern " } else { "" };
             let _ = writeln!(s, "{storage}__typeof__({name}) {name}{OLD_SUFFIX};");
         }
+        if self.errno {
+            let _ = writeln!(s, "int *{ERRNO}(void);");
+        }
 
         s.push_str("\nvoid shipm_harness(void)\n{\n");
         for (k, arg) in self.args.iter().enumerate() {
@@ -341,6 +354,9 @@ impl Plan {
         }
         for g in &self.tracked {
             let _ = writeln!(s, "  __typeof__({0}) shipm_init_{0};", g.name);
+        }
+        if self.errno {
+            s.push_str("  int shipm_init_errno;\n  int shipm_errno_old;\n  int shipm_errno_new;\n");
         }
         if let Some(r) = &self.returned {
             let _ = writeln!(s, "  {0} shipm_out_old;\n  {0} shipm_out_new;", r.c_type);
@@ -399,6 +415,9 @@ impl Plan {
         for Global { name, .. } in &self.tracked {
             check(format!("memcmp(&{name}{OLD_SUFFIX}, &{name}, sizeof {name}) == 0"), format!("global.{name}"));
         }
+        if self.errno {
+            check("shipm_errno_old == shipm_errno_new".into(), "global.errno".into());
+        }
         check("shipm_calls_equal()".into(), "calls".into());
         s.push_str("}\n");
         s
@@ -412,7 +431,14 @@ impl Plan {
         };
         let _ = writeln!(s, "  shipm_side = {number};");
         let out = if self.returned.is_some() { format!("shipm_out_{tag} = ") } else { String::new() };
+        // Both copies share the one errno, so each run starts by setting it.
+        if self.errno {
+            let _ = writeln!(s, "  *{ERRNO}() = shipm_init_errno;");
+        }
         let _ = writeln!(s, "  {out}{};", self.call(suffix, buf_suffix));
+        if self.errno {
+            let _ = writeln!(s, "  shipm_errno_{tag} = *{ERRNO}();");
+        }
         for (k, arg) in self.args.iter().enumerate() {
             if let Arg::Cursor { .. } = arg {
                 let (cur, buf) = (format!("shipm_cur_{k}{buf_suffix}"), format!("shipm_buf_{k}{buf_suffix}"));
@@ -481,16 +507,29 @@ impl Plan {
                 "  shipm_read_input(\"shipm_init_{name}\", (void *)&{name}{suffix}, sizeof {name}{suffix});"
             );
         }
+        if self.errno {
+            s.push_str(
+                "  int shipm_init_errno;\n  \
+                 shipm_read_input(\"shipm_init_errno\", &shipm_init_errno, sizeof shipm_init_errno);\n",
+            );
+        }
         s.push_str("  shipm_stubs_begin();\n");
+        // Right around the call: reading an input or reporting a result can
+        // set errno too.
+        let (before, after) = match self.errno {
+            true => ("  shipm_set_errno(shipm_init_errno);\n", "  int shipm_errno = shipm_get_errno();\n"),
+            false => ("", ""),
+        };
+        s.push_str(before);
         let call = self.call(suffix, "");
         match &self.returned {
             Some(r) => {
                 let report = if r.float { "shipm_report_float" } else { "shipm_report_value" };
-                let _ = writeln!(s, "  {} shipm_out = {call};", r.c_type);
+                let _ = write!(s, "  {} shipm_out = {call};\n{after}", r.c_type);
                 let _ = writeln!(s, "  {report}(\"return\", &shipm_out, sizeof shipm_out);");
             }
             None => {
-                let _ = writeln!(s, "  {call};");
+                let _ = write!(s, "  {call};\n{after}");
             }
         }
         for (k, arg) in self.args.iter().enumerate() {
@@ -508,6 +547,9 @@ impl Plan {
         for Global { name, .. } in &self.tracked {
             let _ =
                 writeln!(s, "  shipm_report_value(\"global.{name}\", (void *)&{name}{suffix}, sizeof {name}{suffix});");
+        }
+        if self.errno {
+            s.push_str("  shipm_report_value(\"global.errno\", &shipm_errno, sizeof shipm_errno);\n");
         }
         s.push_str("}\n");
         s
@@ -527,7 +569,10 @@ void shipm_report_float(const char *what, const void *from, unsigned long size);
 void shipm_report_call(const char *name);
 void shipm_report_arg(const void *from, unsigned long size);
 void shipm_report_float_arg(const void *from, unsigned long size);
+void shipm_report_text_arg(const char *text, int most);
 void shipm_report_call_end(void);
+void shipm_set_errno(int value);
+int shipm_get_errno(void);
 void shipm_report_assert(const char *assertion) __attribute__((__noreturn__));
 void shipm_report_no_return(const char *name) __attribute__((__noreturn__));
 void shipm_report_exit(const char *name, int status) __attribute__((__noreturn__));

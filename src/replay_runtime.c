@@ -10,7 +10,8 @@
  *
  *   {"started":true}                       the function is called next
  *   {"value":"return","hex":"0b000000"}    an output, in the harness's order
- *   {"call":"ext","args":["05000000"]}     a call a stand-in answered
+ *   {"call":"ext","args":["05000000"]}     a call a stand-in answered; text is
+ *                                          its characters, as far as readable
  *   {"stopped":"assert(n >= 0)"}           the run ends here, with status 87
  *   {"problem":"input shipm_in_0 missing"} the run shows nothing
  *   {"done":true}                          the function returned; status 0
@@ -18,7 +19,9 @@
  * A run without a last line of "stopped" or "done" was cut short. The program
  * cannot be trusted to tell the truth about itself, only about its own
  * version: src/replay.rs reads these lines as untrusted text. */
+#include <errno.h>
 #include <fcntl.h>
+#include <sanitizer/asan_interface.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
@@ -27,11 +30,16 @@
  * a function that does not return, ended the run". */
 #define STOPPED 87
 
+/* How many characters of a text argument are reported (src/stubs.rs). */
+#define TEXT_CHARS 16
+
 void shipm_harness(void);
 
 static int input_count;
 static char **input_args;
 static FILE *results;
+/* A pipe that bytes of the code under check are copied through. */
+static int copy_from, copy_to;
 
 static void put_string(const char *s)
 {
@@ -162,11 +170,14 @@ void shipm_report_float(const char *what, const void *from, unsigned long size)
   end_line();
 }
 
-/* A call is one line: its name, each compared argument, its end. */
+/* A call is one line: its name, each compared argument, its end. The function
+ * under check goes on after it, so errno is left as it was. */
 static int call_args;
+static int errno_at_call;
 
 void shipm_report_call(const char *name)
 {
+  errno_at_call = errno;
   fputs("{\"call\":", results);
   put_string(name);
   fputs(",\"args\":[", results);
@@ -187,10 +198,43 @@ void shipm_report_float_arg(const void *from, unsigned long size)
   put_float_hex(from, size);
 }
 
+/* Copies the byte at p, or says that it cannot be read. AddressSanitizer knows
+ * where an object ends; the kernel knows what is mapped, and refuses to copy
+ * from anywhere else where a plain read would end the program. */
+static int copy_byte(const char *p, unsigned char *to)
+{
+  if (__asan_region_is_poisoned((void *)p, 1))
+    return 0;
+  return write(copy_to, p, 1) == 1 && read(copy_from, to, 1) == 1;
+}
+
+/* At most `most` characters, up to and with a zero byte. What cannot be read
+ * ends the text: a bad pointer is for the outside code to trip over. */
+void shipm_report_text_arg(const char *text, int most)
+{
+  unsigned char copy[TEXT_CHARS];
+  int size = 0;
+  while (size < most && size < TEXT_CHARS && copy_byte(text + size, &copy[size]))
+    if (copy[size++] == 0)
+      break;
+  shipm_report_arg(copy, (unsigned long)size);
+}
+
 void shipm_report_call_end(void)
 {
   fputc(']', results);
   end_line();
+  errno = errno_at_call;
+}
+
+void shipm_set_errno(int value)
+{
+  errno = value;
+}
+
+int shipm_get_errno(void)
+{
+  return errno;
 }
 
 static void stop(const char *before, const char *what, const char *after)
@@ -240,6 +284,18 @@ int main(int argc, char **argv)
   if (fd < 0 || nowhere < 0 || dup2(nowhere, STDOUT_FILENO) < 0)
     return 2;
   close(nowhere);
+  /* The C library asks whether standard output is a terminal when it is first
+   * written to, which sets errno: here, before the function runs. */
+  setvbuf(stdout, NULL, _IOFBF, BUFSIZ);
+  int copy[2];
+  if (pipe(copy) != 0)
+    return 2;
+  copy_from = fcntl(copy[0], F_DUPFD_CLOEXEC, 100);
+  copy_to = fcntl(copy[1], F_DUPFD_CLOEXEC, 100);
+  if (copy_from < 0 || copy_to < 0)
+    return 2;
+  close(copy[0]);
+  close(copy[1]);
   results = fdopen(fd, "w");
   if (!results)
     return 2;

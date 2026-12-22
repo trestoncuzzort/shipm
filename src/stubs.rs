@@ -5,7 +5,12 @@
 //! for their k-th call, chosen by the model checker, so a difference can
 //! only come from the changed code. It also compares the calls themselves:
 //! which outside functions each copy calls, in what order, and with which
-//! integer and floating-point arguments.
+//! integer, floating-point and `const char *` arguments.
+//!
+//! Text is compared by its first [`TEXT_CHARS`] characters, and read only as
+//! far as it is known to be readable: up to its zero byte, the end of its
+//! object, or the length that is the next argument. Where nothing can be read
+//! (a null pointer) there is no text.
 //!
 //! As with the harness, there are two texts: for the model checker, where
 //! one set of stand-ins serves both copies and compares their calls, and for
@@ -15,10 +20,10 @@
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
 
-use crate::ctypes::{declare, Kind, Typedefs};
+use crate::ctypes::{declare, is_length_name, is_unsigned, Kind, Typedefs};
 use crate::endings::{self, Ending};
 use crate::harness::{equal_floats, Bounds};
-use crate::model::{CFunction, Unsupported};
+use crate::model::{CFunction, CParam, Unsupported};
 
 /// C library functions left to CBMC's own models. They read or write
 /// memory through their arguments, or allocate it, so a stand-in that only
@@ -64,7 +69,39 @@ const LIBRARY_MODELS: &[&str] = &[
     "isxdigit",
     "tolower",
     "toupper",
-    "__errno_location",
+    ERRNO,
+];
+
+/// What `errno` is a call to, in glibc and in musl.
+pub const ERRNO: &str = "__errno_location";
+
+/// How many characters of a text argument are compared (`TEXT_CHARS` in
+/// `replay_runtime.c`).
+const TEXT_CHARS: usize = 16;
+
+/// C library functions that write a buffer they are given: which argument it
+/// is, and which one is its size. Their stand-ins write nothing, so to the
+/// model that buffer still holds whatever it held, which in a fresh local is
+/// any value: text there is not compared until the version writes over it.
+/// The call that writes it is compared, as any call is.
+///
+/// Only functions known to write belong here. A buffer handed to any other
+/// function may come back untouched, and is compared as it is.
+const WRITERS: &[(&str, usize, Option<usize>)] = &[
+    ("snprintf", 0, Some(1)),
+    ("vsnprintf", 0, Some(1)),
+    ("sprintf", 0, None),
+    ("vsprintf", 0, None),
+    ("__snprintf_chk", 0, Some(1)),
+    ("__vsnprintf_chk", 0, Some(1)),
+    ("__sprintf_chk", 0, None),
+    ("__vsprintf_chk", 0, None),
+    ("strftime", 0, Some(1)),
+    ("gethostname", 0, Some(1)),
+    ("read", 1, Some(2)),
+    ("pread", 1, Some(2)),
+    ("recv", 1, Some(2)),
+    ("readlink", 1, Some(2)),
 ];
 
 /// What glibc's and musl's `assert` call when the assertion fails.
@@ -97,6 +134,51 @@ pub fn library_models(undefined: &BTreeSet<String>, used: &BTreeSet<String>) -> 
     undefined.iter().filter(|name| used.contains(*name) && LIBRARY_MODELS.contains(&name.as_str())).cloned().collect()
 }
 
+/// An argument of an outside call that is compared.
+#[derive(Debug, Clone)]
+struct Argument {
+    position: usize,
+    /// Its type; for text, as the parameter is written.
+    c_type: String,
+    how: How,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum How {
+    Integer,
+    Float,
+    /// A `const char *`, and whether the next argument is its length.
+    Text {
+        length: Option<Length>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Length {
+    signed: bool,
+}
+
+impl Argument {
+    fn is_text(&self) -> bool {
+        matches!(self.how, How::Text { .. })
+    }
+
+    /// For text: the most characters to read, as an expression. A negative
+    /// length says "up to the zero byte" where a library allows one.
+    fn most(&self) -> String {
+        let n = format!("shipm_a{}", self.position + 1);
+        match self.how {
+            How::Text { length: Some(Length { signed: true }) } => {
+                format!("{n} < 0 || {n} > {TEXT_CHARS} ? {TEXT_CHARS} : (int){n}")
+            }
+            How::Text { length: Some(Length { signed: false }) } => {
+                format!("{n} > {TEXT_CHARS} ? {TEXT_CHARS} : (int){n}")
+            }
+            _ => TEXT_CHARS.to_string(),
+        }
+    }
+}
+
 /// One function outside both versions.
 #[derive(Debug, Clone)]
 struct StandIn {
@@ -106,8 +188,10 @@ struct StandIn {
     params: String,
     /// The type of its answers; `None` when it returns nothing.
     answer: Option<String>,
-    /// The arguments that are compared: position, type, whether it is a float.
-    compared: Vec<(usize, String, bool)>,
+    compared: Vec<Argument>,
+    /// The argument it writes to and the one that is its size, for one of
+    /// [`WRITERS`].
+    writes: Option<(usize, Option<usize>)>,
     /// Whether the old and the new version declare it never to return
     /// (`die()`, `fatal()`): a call from one that does ends its run, as a
     /// failed assert does, rather than answer.
@@ -117,6 +201,10 @@ struct StandIn {
 impl StandIn {
     fn never_returns(&self) -> bool {
         self.no_return == [true, true]
+    }
+
+    fn takes_text(&self) -> bool {
+        self.compared.iter().any(Argument::is_text)
     }
 }
 
@@ -180,8 +268,31 @@ impl StandIns {
         StandIns { endings, ..self }
     }
 
+    /// Whether a call hands text to outside code.
+    pub fn take_text(&self) -> bool {
+        self.answering().any(StandIn::takes_text)
+    }
+
+    /// The same, with no text compared.
+    pub fn without_text(&self) -> StandIns {
+        let mut plain = self.clone();
+        for f in &mut plain.functions {
+            f.compared.retain(|a| !a.is_text());
+        }
+        plain
+    }
+
     fn answering(&self) -> impl Iterator<Item = &StandIn> {
         self.functions.iter().filter(|f| !f.never_returns())
+    }
+
+    /// How many buffers written by [`WRITERS`] the model keeps: every one a
+    /// copy can have, or none when no text is compared.
+    fn written_slots(&self) -> usize {
+        if !self.take_text() {
+            return 0;
+        }
+        self.answering().filter(|f| f.writes.is_some()).count() * self.max_calls as usize
     }
 
     /// The text for the model checker: each stand-in, then the two functions
@@ -194,11 +305,15 @@ impl StandIns {
             Some(ended) => format!("  if (!shipm_second && shipm_side == 1)\n    {ended}();\n{MODEL_END}"),
             None => MODEL_END.to_string(),
         };
-        let mut s = String::from(
+        let compared = if self.take_text() { "integer, floating-point and text" } else { "integer and floating-point" };
+        let mut s = format!(
             "\n/* shipm: stand-ins for code outside both versions (generated). Both copies get\n   \
              the same answer for their k-th call to a function; their calls are compared\n   \
-             in order, with their integer and floating-point arguments. */\n",
+             in order, with their {compared} arguments. */\n",
         );
+        if self.take_text() {
+            s.push_str(&model_text_reader(self.written_slots()));
+        }
         if !self.functions.is_empty() {
             let _ = writeln!(
                 s,
@@ -217,8 +332,14 @@ impl StandIns {
             if let Some(t) = &f.answer {
                 let _ = writeln!(s, "{t} shipm_ret_{name}[{n}];");
             }
-            for (j, t, _) in &f.compared {
-                let _ = writeln!(s, "{t} shipm_args_{name}_{j}[{n}];");
+            for Argument { position: j, c_type, how } in &f.compared {
+                let log = format!("shipm_args_{name}_{j}");
+                let _ = match how {
+                    How::Text { .. } => {
+                        writeln!(s, "shipm_chars {log}[{n}];\nint {log}_size[{n}];")
+                    }
+                    _ => writeln!(s, "{c_type} {log}[{n}];"),
+                };
             }
             let _ = writeln!(s, "{} {name}({})\n{{", f.return_type, f.params);
             // One version declares that it never returns, the other uses
@@ -230,16 +351,34 @@ impl StandIns {
             // paths past it are not explored.
             let _ = writeln!(s, "  __CPROVER_assert({calls}[shipm_side] < {n}, \"shipm.bound.calls\");");
             let _ = writeln!(s, "  __CPROVER_assume({calls}[shipm_side] < {n});");
+            // Each text is read before the call is looked at: one reading
+            // serves the side that records it and the side that compares.
+            for a in f.compared.iter().filter(|a| a.is_text()) {
+                let j = a.position;
+                let _ = writeln!(
+                    s,
+                    "  shipm_read_text((const char *)shipm_a{j}, {});\n  shipm_chars shipm_t{j} = shipm_text;\n  \
+                     int shipm_s{j} = shipm_text_size;",
+                    a.most()
+                );
+            }
             let _ = writeln!(s, "  if (shipm_side == 0) {{\n    shipm_order_fn[shipm_order[0]] = {id};");
             let mut same_args = Vec::new();
-            for (j, _, float) in &f.compared {
+            for a in &f.compared {
+                let j = a.position;
                 let log = format!("shipm_args_{name}_{j}");
-                let _ = writeln!(s, "    {log}[{calls}[0]] = shipm_a{j};");
                 let (was, is) = (format!("{log}[{calls}[1]]"), format!("shipm_a{j}"));
-                same_args.push(if *float {
-                    format!("({})", equal_floats(&was, &is))
-                } else {
-                    format!("{was} == {is}")
+                // By what it says, never by where it is: both copies can
+                // write to a variable of another file.
+                let kept = if a.is_text() { format!("shipm_t{j}") } else { is.clone() };
+                let _ = writeln!(s, "    {log}[{calls}[0]] = {kept};");
+                same_args.push(match a.how {
+                    How::Integer => format!("{was} == {is}"),
+                    How::Float => format!("({})", equal_floats(&was, &is)),
+                    How::Text { .. } => {
+                        let _ = writeln!(s, "    {log}_size[{calls}[0]] = shipm_s{j};");
+                        format!("{was} == {kept} && {log}_size[{calls}[1]] == shipm_s{j}")
+                    }
                 });
             }
             let _ = writeln!(
@@ -250,6 +389,10 @@ impl StandIns {
                 let _ = writeln!(s, "  }} else if (!({})) {{\n    shipm_calls_differ = 1;", same_args.join(" && "));
             }
             s.push_str("  }\n  shipm_order[shipm_side]++;\n");
+            if let (Some((j, size)), true) = (f.writes, self.written_slots() > 0) {
+                let size = size.map_or("-1".to_string(), |k| format!("shipm_a{k}"));
+                let _ = writeln!(s, "  shipm_note_written((const char *)shipm_a{j}, (unsigned long){size});");
+            }
             if f.answer.is_some() {
                 let _ = writeln!(s, "  return shipm_ret_{name}[{calls}[shipm_side]++];\n}}");
             } else {
@@ -306,9 +449,17 @@ impl StandIns {
             let _ = writeln!(s, "{} {name}({})\n{{", f.return_type, f.params);
             let _ = writeln!(s, "  if ({calls} >= {n})\n    shipm_report_bound(\"shipm.bound.calls\");");
             let _ = writeln!(s, "  shipm_report_call(\"{name}\");");
-            for (j, _, float) in &f.compared {
-                let report = if *float { "shipm_report_float_arg" } else { "shipm_report_arg" };
-                let _ = writeln!(s, "  {report}((const void *)&shipm_a{j}, sizeof shipm_a{j});");
+            for a in &f.compared {
+                let j = a.position;
+                let _ = match a.how {
+                    How::Integer => writeln!(s, "  shipm_report_arg((const void *)&shipm_a{j}, sizeof shipm_a{j});"),
+                    How::Float => {
+                        writeln!(s, "  shipm_report_float_arg((const void *)&shipm_a{j}, sizeof shipm_a{j});")
+                    }
+                    How::Text { .. } => {
+                        writeln!(s, "  shipm_report_text_arg((const char *)shipm_a{j}, {});", a.most())
+                    }
+                };
             }
             s.push_str("  shipm_report_call_end();\n");
             if f.answer.is_some() {
@@ -371,22 +522,124 @@ fn stand_in(proto: &CFunction, types: &Typedefs, no_return: [bool; 2]) -> Result
         Kind::Void => None,
         _ => return Err(Unsupported(format!("outside function {} returns {}", proto.name, proto.return_type))),
     };
-    let compared = proto
-        .params
+    let has = |j: usize| j < proto.params.len();
+    let writes = WRITERS
         .iter()
-        .enumerate()
-        .filter_map(|(j, p)| match types.classify(&p.type_text) {
-            Kind::Int { c_type } => Some((j, c_type, false)),
-            Kind::Float { c_type } => Some((j, c_type, true)),
-            _ => None,
-        })
-        .collect();
+        .find(|(name, j, size)| *name == proto.name && has(*j) && size.is_none_or(has))
+        .map(|(_, j, size)| (*j, *size));
     Ok(StandIn {
         name: proto.name.clone(),
         return_type: proto.return_type.clone(),
         params: if params.is_empty() { "void".to_string() } else { params.join(", ") },
         answer,
-        compared,
+        compared: compared(proto, types),
+        writes,
         no_return,
     })
+}
+
+/// The arguments of a call to `proto` that are compared.
+fn compared(proto: &CFunction, types: &Typedefs) -> Vec<Argument> {
+    let argument = |(position, p): (usize, &CParam)| {
+        let (c_type, how) = match types.classify(&p.type_text) {
+            Kind::Int { c_type } => (c_type, How::Integer),
+            Kind::Float { c_type } => (c_type, How::Float),
+            _ if types.is_text(&p.type_text) => {
+                let length = proto.params.get(position + 1).and_then(|next| length(next, types));
+                (p.type_text.clone(), How::Text { length })
+            }
+            _ => return None,
+        };
+        Some(Argument { position, c_type, how })
+    };
+    proto.params.iter().enumerate().filter_map(argument).collect()
+}
+
+/// Whether `p`, right after a text, is that text's length: an integer named
+/// like one, or a `size_t`.
+fn length(p: &CParam, types: &Typedefs) -> Option<Length> {
+    let Kind::Int { c_type } = types.classify(&p.type_text) else { return None };
+    let is_length = is_length_name(p.name.trim_matches('_')) || matches!(c_type.as_str(), "size_t" | "ssize_t");
+    is_length.then(|| Length { signed: !is_unsigned(&c_type) })
+}
+
+/// A function of `outside` whose arguments would be compared in one way for
+/// the old version and in another for the new, because each declares it its
+/// own way. A pull request could otherwise switch a comparison off: `level`
+/// renamed to `len` makes it the length of the message before it.
+pub fn declared_differently(
+    outside: &[String],
+    old: (&[CFunction], &Typedefs),
+    new: (&[CFunction], &Typedefs),
+) -> Option<String> {
+    let how = |(declared, types): (&[CFunction], &Typedefs), name: &str| {
+        let proto = declared.iter().find(|p| p.name == name)?;
+        Some(compared(proto, types).into_iter().map(|a| (a.position, a.how)).collect::<Vec<_>>())
+    };
+    outside.iter().find(|name| matches!((how(old, name), how(new, name)), (Some(a), Some(b)) if a != b)).cloned()
+}
+
+/// What the model reads and compares text with. `slots` is how many buffers
+/// written by outside code it keeps track of; none leaves that part out.
+///
+/// A text is one number, its characters side by side, so that a message the
+/// source spells out is a constant to the model checker and costs what an
+/// integer argument does. The reads are written out one by one: a loop would
+/// need unwinding, and reach the smaller bounds the check tries first.
+fn model_text_reader(slots: usize) -> String {
+    let mut s = String::from(
+        "/* The text an argument points to: its characters as one number, 0 after the last,\n   \
+            and how many were read, the zero byte that ends it among them. */\n\
+         typedef unsigned __int128 shipm_chars;\n\
+         shipm_chars shipm_text;\nint shipm_text_size;\n",
+    );
+    // Asking whether a stray pointer can be read is not a fault of the code
+    // that is checked.
+    s.push_str("#pragma CPROVER check push\n#pragma CPROVER check disable \"pointer-primitive\"\n");
+    if slots > 0 {
+        // One character stands for the buffer: while its first one is as the
+        // library function found it, the version has not written over it.
+        let _ = writeln!(
+            s,
+            "/* Buffers that a library function wrote: where, how large, and the first character\n   \
+                each held then. */\n\
+             const char *shipm_written[2][{slots}];\nunsigned long shipm_written_size[2][{slots}];\n\
+             char shipm_written_first[2][{slots}];\nint shipm_written_count[2];\n\
+             void shipm_note_written(const char *p, unsigned long size)\n{{\n  \
+             int i = shipm_written_count[shipm_side];\n  \
+             if (size == 0 || p == 0 || !__CPROVER_r_ok(p, 1))\n    return;\n  \
+             shipm_written[shipm_side][i] = p;\n  shipm_written_size[shipm_side][i] = size;\n  \
+             shipm_written_first[shipm_side][i] = *p;\n  shipm_written_count[shipm_side]++;\n}}\n\
+             /* How many characters from p on stand before such a buffer: at most `most`. */\n\
+             int shipm_unwritten(const char *p, int most)\n{{\n  const char *w;\n  long at;"
+        );
+        for i in 0..slots {
+            let _ = writeln!(
+                s,
+                "  w = shipm_written[shipm_side][{i}];\n  \
+                 if ({i} < shipm_written_count[shipm_side] && __CPROVER_same_object(p, w)) {{\n    \
+                 at = (long)__CPROVER_POINTER_OFFSET(w) - (long)__CPROVER_POINTER_OFFSET(p);\n    \
+                 if (at < most && (at >= 0 || (unsigned long)-at < shipm_written_size[shipm_side][{i}]) &&\n        \
+                 __CPROVER_r_ok(w, 1) && *w == shipm_written_first[shipm_side][{i}])\n      most = at < 0 ? 0 : (int)at;\n  }}"
+            );
+        }
+        s.push_str("  return most;\n}\n");
+    }
+    s.push_str(
+        "void shipm_read_text(const char *p, int most)\n{\n  _Bool on = p != 0;\n  unsigned char c;\n  \
+         shipm_text = 0;\n  shipm_text_size = 0;\n",
+    );
+    if slots > 0 {
+        s.push_str("  most = shipm_unwritten(p, most);\n");
+    }
+    for k in 0..TEXT_CHARS {
+        let _ = writeln!(
+            s,
+            "  on = on && {k} < most && __CPROVER_r_ok(p + {k}, 1);\n  c = on ? p[{k}] : 0;\n  \
+             shipm_text |= (shipm_chars)c << {};\n  shipm_text_size += on;\n  on = on && c != 0;",
+            8 * k
+        );
+    }
+    s.push_str("}\n#pragma CPROVER check pop\n");
+    s
 }

@@ -89,6 +89,62 @@ fn different_outside_calls_are_a_difference() {
 }
 
 #[test]
+fn text_is_reported_as_far_as_it_can_be_read() {
+    // One call per kind of pointer; none of them may end the run.
+    let unit = "#include <stdlib.h>\n#include <string.h>\nvoid put(const char *s);\n\
+        int NAME(int a)\n{\n  char open[2] = {'x', 'y'};\n  char *gone = malloc(4);\n  char *full = malloc(3);\n  \
+        const char *unset;\n  if (!gone || !full) return 1;\n  memcpy(full, \"abc\", 3);\n  strcpy(gone, \"abc\");\n  \
+        free(gone);\n  put(\"ab\");\n  put(\"\");\n  put(\"0123456789abcdefg\");\n  put(open);\n  put(open + 2);\n  \
+        put(full);\n  put(gone);\n  put(0);\n  put((const char *)16);\n  put(unset);\n  free(full);\n  return a;\n}\n";
+    let bounds = shipm::harness::Bounds { max_calls: 10, ..Default::default() };
+    let pair = common::pair_within(&bounds, unit, unit, &["put"]);
+    let (old, new) = run_both(&pair, &[input("shipm_in_0", "05000000")]);
+    assert!(returned(&old), "{old:?}");
+    let texts: Vec<&str> = old.calls.iter().map(|c| c.args[0].as_str()).collect();
+    let first_16 = hex::encode("0123456789abcdef");
+    assert_eq!(texts, ["616200", "00", &first_16, "7879", "", "616263", "", "", "", ""]);
+    assert_eq!(differences(&old, &new), vec![]);
+}
+
+#[test]
+fn text_ends_at_the_length_beside_it() {
+    let unit = "void put(const char *s, int len);\nint NAME(int n)\n{\n  put(\"abcdef\", n);\n  return 0;\n}\n";
+    let pair = common::pair_of(unit, unit, &["put"]);
+    for (n, want) in [("02000000", "6162"), ("00000000", ""), ("ffffffff", "61626364656600")] {
+        let (old, _) = run_both(&pair, &[input("shipm_in_0", n)]);
+        assert!(returned(&old), "{old:?}");
+        assert_eq!(old.calls[0].args, [want, n]);
+    }
+}
+
+#[test]
+fn a_message_nothing_wrote_is_the_same_in_both_programs() {
+    // Each version leaves other bytes on the stack, where the message that no
+    // stand-in fills then stands. AddressSanitizer gives each call a clean
+    // frame until it has none left, so the frames are used up first.
+    let unit = |left: &str| {
+        format!(
+            "void put(const char *s);\nstatic void use(void)\n{{\n  volatile char bytes[512];\n  \
+             for (int i = 100; i < 120; i++) bytes[i] = {left};\n}}\n\
+             static void say(void)\n{{\n  char message[512];\n  put(message + 100);\n}}\n\
+             int NAME(int a)\n{{\n  for (int i = 0; i < 100000; i++) use();\n  say();\n  return a;\n}}\n"
+        )
+    };
+    let pair = common::pair_of(&unit("'n'"), &unit("'o'"), &["put"]);
+    let (old, new) = run_both(&pair, &[input("shipm_in_0", "05000000")]);
+    assert!(returned(&old) && returned(&new), "{old:?} {new:?}");
+    assert_eq!(differences(&old, &new), vec![]);
+}
+
+#[test]
+fn a_stand_in_leaves_errno_alone() {
+    let unit = "#include <errno.h>\nvoid put(const char *s);\nint NAME(int a)\n{\n  errno = a;\n  put((const char *)16);\n  return errno;\n}\n";
+    let (old, _) = run_both(&common::pair_of(unit, unit, &["put"]), &[input("shipm_in_0", "05000000")]);
+    assert!(returned(&old), "{old:?}");
+    assert_eq!(old.value("return"), Some("05000000"));
+}
+
+#[test]
 fn any_nan_equals_any_nan() {
     let text = |sign: &str| format!("double NAME(double x)\n{{\n  return x != x ? {sign}x : 1.0;\n}}\n");
     let pair = common::pair_of(&text("-"), &text(""), &[]);

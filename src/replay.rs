@@ -157,6 +157,13 @@ pub fn differences(old: &ReplayRun, new: &ReplayRun) -> Vec<Difference> {
     found
 }
 
+/// Fills every local variable that has no initial value with one fixed
+/// pattern. What such a variable holds is otherwise left over from earlier
+/// calls and not the same in two programs, so a message that a stand-in did
+/// not write (`snprintf(msg, ...); log(msg);`) would show a difference that
+/// neither version made.
+const FILL_LOCALS: &str = "-ftrivial-auto-var-init=pattern";
+
 /// Compiles `unit_text` (one version's preprocessed unit with its replay
 /// text) into a program in `dir`, a folder for this program alone, which is
 /// made here. Sanitizer reports name the unit `old.c` or `new.c`.
@@ -165,7 +172,7 @@ pub fn build(tc: &Toolchain, dir: &Path, side: Side, unit_text: &str, timeout: D
     let unit = format!("{}.c", side.name());
     fs::write(dir.join(&unit), unit_text)?;
     fs::write(dir.join("replay_runtime.c"), RUNTIME_C)?;
-    let mut argv = vec![tc.cc.to_string_lossy().into_owned()];
+    let mut argv = vec![tc.cc.to_string_lossy().into_owned(), FILL_LOCALS.into()];
     argv.extend(
         [
             // -fno-builtin: a call reaches the stand-in or the C library, never
@@ -195,7 +202,14 @@ pub fn build(tc: &Toolchain, dir: &Path, side: Side, unit_text: &str, timeout: D
         ]
         .map(String::from),
     );
-    let done = sandbox::run(tc, &Job { argv: &argv, folder: Folder::Writable(dir), timeout, ..Job::default() })?;
+    let compile =
+        |argv: &[String]| sandbox::run(tc, &Job { argv, folder: Folder::Writable(dir), timeout, ..Job::default() });
+    let mut done = compile(&argv)?;
+    if !done.output.status.success() && String::from_utf8_lossy(&done.output.stderr).contains(FILL_LOCALS) {
+        // A gcc before 12, given with --cc, does not know the flag.
+        argv.retain(|a| a != FILL_LOCALS);
+        done = compile(&argv)?;
+    }
     if done.timed_out {
         bail!("building the replay took longer than {timeout:?}");
     }

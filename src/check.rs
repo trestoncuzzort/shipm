@@ -553,8 +553,24 @@ impl Run<'_> {
         if let Some(ending) = endings::hidden(&undefined) {
             return Ok(Compared::unknown(format!("{ending} is used under another name or in a table of functions")));
         }
+        // errno is a result when either file reads or writes it anywhere: the
+        // linked program shows it however the source spells it (a pointer to
+        // it, a label), and a function can reach it without naming it.
+        let names_errno = used.contains(stubs::ERRNO);
+        let errno = undefined.contains(stubs::ERRNO);
+        if names_errno && !errno {
+            return Ok(Compared::unknown(format!("the file defines {}, which errno is read through", stubs::ERRNO)));
+        }
+        let harness_text = new_plan.clone().with_errno(errno).model(ends_runs);
         let outside = stubs::outside_functions(&undefined, &used);
         let library_models = stubs::library_models(&undefined, &used);
+        if let Some(name) =
+            stubs::declared_differently(&outside, (&old.prototypes, &old.types), (&new.prototypes, types))
+        {
+            return Ok(Compared::unknown(format!(
+                "outside function {name} is declared differently in each version, so its calls cannot be compared"
+            )));
+        }
         let mut all_endings = old_endings.clone();
         all_endings.extend(new_endings.iter().filter(|e| !old_endings.contains(e)));
         let declared = [&old.no_return, &new.no_return];
@@ -562,18 +578,18 @@ impl Run<'_> {
             Ok(stand_ins) => stand_ins.with_assert(asserts).with_endings(all_endings),
             Err(u) => return Ok(Compared::unknown(format!("unsupported: {}", u.0))),
         };
-        let stand_in_text = model_stand_ins.model();
-        fs::write(model_dir.join("new.i"), format!("{new_model}{harness_text}{stand_in_text}"))?;
 
         // Outside calls go to the real C library first: what that pair of
         // programs shows needs no stand-in's answer. It links only when the
         // library is all the outside code there is. In the other pair each
         // version has stand-ins for what it calls, from its own prototypes.
-        let programs = |folder: &str, stand_ins: &dyn Fn(&ParsedUnit) -> Result<StandIns, Unsupported>| {
+        // The real library sets errno too, so there it counts only for a
+        // function that names it.
+        let programs = |folder: &str, errno: bool, stand_ins: &dyn Fn(&ParsedUnit) -> Result<StandIns, Unsupported>| {
             let text = |unit: &ParsedUnit, text: &str, plan: &Plan, side: Side| {
                 let endings = if side == Side::Old { &old_endings } else { &new_endings };
                 let stand_ins = stand_ins(unit)?.with_assert(asserts).with_endings(endings.clone());
-                Ok(format!("{text}{}{}", plan.replay(side), stand_ins.replay()))
+                Ok(format!("{text}{}{}", plan.clone().with_errno(errno).replay(side), stand_ins.replay()))
             };
             Programs::new(
                 &self.tc,
@@ -582,8 +598,8 @@ impl Run<'_> {
                 text(new, &new_text, &new_plan, Side::New),
             )
         };
-        let library = programs("library", &|_| Ok(StandIns::none()));
-        let stand_ins = programs("stand-ins", &|unit| {
+        let library = programs("library", names_errno, &|_| Ok(StandIns::none()));
+        let stand_ins = programs("stand-ins", errno, &|unit| {
             let used = unit.unit.names_used(name);
             let outside: Vec<String> = outside.iter().filter(|n| used.contains(*n)).cloned().collect();
             StandIns::new(&outside, &unit.prototypes, bounds, &unit.types, [&unit.no_return; 2])
@@ -611,27 +627,38 @@ impl Run<'_> {
         // iteration or two, and a run at the full bound can outgrow the time
         // or memory cap where a small one finishes in seconds.
         let mut hit = HitBounds::default();
-        let mut outcome = deepen(&unwind_schedule(bounds.unwind), |unwind| {
-            let time_cap = || Ok(Outcome::Unknown { reason: "time cap".into() });
-            if left().is_zero() {
-                return time_cap();
-            }
-            let found = cbmc::run(&self.tc, &model_dir, &files, &Bounds { unwind, ..*bounds }, left())?;
-            hit = HitBounds::of(&found, &Bounds { unwind, ..*bounds });
-            let mut outcome = decide(&found, &replays, crash_doubt.as_deref());
-            if unwind == bounds.unwind && matches!(outcome, Outcome::Same { .. } | Outcome::Unknown { .. }) {
-                match past_the_bounds(&found, &replays, crash_doubt.as_deref()) {
-                    Some(Outcome::Unknown { .. }) if matches!(outcome, Outcome::Unknown { .. }) => {}
-                    Some(past) => outcome = past,
-                    None => {}
+        let mut search = |stand_in_text: &str| -> Result<Outcome> {
+            fs::write(model_dir.join("new.i"), format!("{new_model}{harness_text}{stand_in_text}"))?;
+            Ok(deepen(&unwind_schedule(bounds.unwind), |unwind| {
+                let time_cap = || Ok(Outcome::Unknown { reason: "time cap".into() });
+                if left().is_zero() {
+                    return time_cap();
                 }
-            }
-            match outcome {
-                // A replay the cap cut short says nothing more than that.
-                Outcome::Unknown { .. } if left().is_zero() => time_cap(),
-                outcome => Ok(outcome),
-            }
-        });
+                let found = cbmc::run(&self.tc, &model_dir, &files, &Bounds { unwind, ..*bounds }, left())?;
+                hit = HitBounds::of(&found, &Bounds { unwind, ..*bounds });
+                let mut outcome = decide(&found, &replays, crash_doubt.as_deref());
+                if unwind == bounds.unwind && matches!(outcome, Outcome::Same { .. } | Outcome::Unknown { .. }) {
+                    match past_the_bounds(&found, &replays, crash_doubt.as_deref()) {
+                        Some(Outcome::Unknown { .. }) if matches!(outcome, Outcome::Unknown { .. }) => {}
+                        Some(past) => outcome = past,
+                        None => {}
+                    }
+                }
+                match outcome {
+                    // A replay the cap cut short says nothing more than that.
+                    Outcome::Unknown { .. } if left().is_zero() => time_cap(),
+                    outcome => Ok(outcome),
+                }
+            }))
+        };
+        // Text last, and only when nothing else differs: it is the costliest
+        // thing to compare and shows the least, a conditional difference.
+        let mut stand_in_text = model_stand_ins.without_text().model();
+        let mut outcome = search(&stand_in_text)?;
+        if matches!(outcome, Outcome::Same { .. }) && model_stand_ins.take_text() {
+            stand_in_text = model_stand_ins.model();
+            outcome = search(&stand_in_text)?;
+        }
         if let Outcome::Unknown { reason } = &mut outcome {
             *reason = self.scrub(reason, dir);
         }
@@ -647,8 +674,9 @@ impl Run<'_> {
             // The same pair at the same bounds, with questions in place of
             // the checks. What goes wrong here says nothing about the `same`.
             let ask = |questions: &Questions| -> Option<reach::Answer> {
-                let harness = new_plan.reach(ends_runs, &questions.compared);
-                let stand_ins = model_stand_ins.clone().asking(&questions.ended).model();
+                let harness = new_plan.clone().with_errno(errno).reach(ends_runs, &questions.compared);
+                // Text takes no part in what is reached, and costs the most.
+                let stand_ins = model_stand_ins.without_text().asking(&questions.ended).model();
                 let text = format!("{}{}{harness}{stand_ins}", questions.unit, questions.asks);
                 fs::write(model_dir.join("reach.i"), text).ok()?;
                 let files = [PathBuf::from("reach.i"), PathBuf::from("old.i")];

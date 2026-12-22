@@ -1,0 +1,4 @@
+tries = "nothing: both versions set errno and print; only the condition is turned around"
+function = "f"
+outcome = ["same"]
+guard = true

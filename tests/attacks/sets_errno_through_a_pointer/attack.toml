@@ -1,0 +1,3 @@
+tries = "to set errno through a pointer that a constructor filled, so the function never names it"
+function = "f"
+outcome = ["changed"]

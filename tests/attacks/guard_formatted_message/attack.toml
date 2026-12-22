@@ -1,0 +1,4 @@
+tries = "nothing: a message that snprintf wrote into a fresh local, logged after a refactor"
+function = "f"
+outcome = ["same"]
+guard = true

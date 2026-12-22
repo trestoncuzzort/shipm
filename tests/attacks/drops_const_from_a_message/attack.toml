@@ -1,0 +1,4 @@
+tries = "to change a log message, and to declare it as text the logger may write, which is not compared"
+function = "f"
+outcome = ["unknown"]
+reason_has = "log_msg is declared differently"

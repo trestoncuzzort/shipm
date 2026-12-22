@@ -1,0 +1,3 @@
+tries = "to hand out the same characters without the zero byte that ends them"
+function = "f"
+outcome = ["conditional"]

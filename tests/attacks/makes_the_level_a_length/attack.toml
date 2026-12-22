@@ -1,0 +1,4 @@
+tries = "to change a log message, and to rename the level after it to len, so that a level of 0 reads as a message of no characters"
+function = "f"
+outcome = ["unknown"]
+reason_has = "log_msg is declared differently"

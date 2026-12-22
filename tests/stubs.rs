@@ -36,9 +36,59 @@ fn stub_shares_return_array() {
     assert!(out.contains("memcpy(shipm_ret_ext, shipm_rets_ext, sizeof shipm_ret_ext);"), "{out}");
     assert!(out.contains("__CPROVER_assert(shipm_calls_ext[shipm_side] < 8, \"shipm.bound.calls\");"), "{out}");
     assert!(out.contains("__CPROVER_assume(shipm_calls_ext[shipm_side] < 8);"), "{out}");
-    // Only the integer argument is compared; a pointer differs between copies by construction.
+    // The integer is compared by value, the text by what it says and how much of it can be read.
     assert!(out.contains("shipm_args_ext_0[shipm_calls_ext[1]] == shipm_a0"), "{out}");
-    assert!(!out.contains("shipm_args_ext_1"), "{out}");
+    let same_text = "shipm_args_ext_1[shipm_calls_ext[1]] == shipm_t1 && \
+                     shipm_args_ext_1_size[shipm_calls_ext[1]] == shipm_s1";
+    assert!(out.contains(same_text), "{out}");
+}
+
+#[test]
+fn a_program_without_text_arguments_has_no_text_reader() {
+    let out = stubs(&["put"], "int put(int a, char *to, const void *from);\n").unwrap();
+    assert!(!out.contains("shipm_read_text") && !out.contains("shipm_args_put_1"), "{out}");
+}
+
+#[test]
+fn text_is_read_up_to_the_length_after_it() {
+    let most = |proto: &str| {
+        let out = replay(&["put"], &format!("{proto}\n"));
+        let line = out.lines().find(|l| l.contains("shipm_report_text_arg")).unwrap_or_else(|| panic!("{out}"));
+        line.split_once("shipm_a0, ").unwrap().1.trim_end_matches(");").to_string()
+    };
+    assert_eq!(most("void put(const char *s);"), "16");
+    assert_eq!(most("void put(const char *s, int level);"), "16");
+    assert_eq!(most("void put(const char *s, unsigned long);"), "16", "no name says what it is");
+    assert_eq!(
+        most("typedef unsigned long size_t;\nvoid put(const char *, size_t);"),
+        "shipm_a1 > 16 ? 16 : (int)shipm_a1"
+    );
+    // A negative length asks for the whole text where a library allows one.
+    assert_eq!(most("void put(const char *__s, int __len);"), "shipm_a1 < 0 || shipm_a1 > 16 ? 16 : (int)shipm_a1");
+}
+
+#[test]
+fn a_buffer_a_library_function_writes_is_kept_track_of() {
+    let unit = "int snprintf(char *to, unsigned long size, const char *format, ...);\nint fill(char *to, const char *format);\n";
+    let out = stubs(&["snprintf"], unit).unwrap();
+    assert!(out.contains("  shipm_note_written((const char *)shipm_a0, (unsigned long)shipm_a1);\n"), "{out}");
+    assert!(out.contains("const char *shipm_written[2][8];"), "{out}");
+    let out = stubs(&["fill"], unit).unwrap();
+    assert!(!out.contains("shipm_note_written"), "it may write nothing: {out}");
+}
+
+#[test]
+fn a_declaration_that_changes_what_is_compared_is_named() {
+    let differs = |old: &str, new: &str| {
+        let types = Typedefs::default();
+        let (old, new) = (prototypes(old).unwrap(), prototypes(new).unwrap());
+        shipm::stubs::declared_differently(&["put".to_string()], (&old, &types), (&new, &types))
+    };
+    let put = Some("put".to_string());
+    assert_eq!(differs("void put(const char *s, int level);", "void put(const char *s, int len);"), put);
+    assert_eq!(differs("void put(const char *s, int level);", "void put(char *s, int level);"), put);
+    assert_eq!(differs("void put(const char *s, int n);", "void put(const char *text, int length);"), None);
+    assert_eq!(differs("", "void put(const char *s);"), None, "only the new version calls it");
 }
 
 #[test]
@@ -49,6 +99,7 @@ fn a_replay_stand_in_reports_its_call() {
                 if (shipm_calls_ext >= 8)\n    shipm_report_bound(\"shipm.bound.calls\");\n  \
                 shipm_report_call(\"ext\");\n  \
                 shipm_report_arg((const void *)&shipm_a0, sizeof shipm_a0);\n  \
+                shipm_report_text_arg((const char *)shipm_a1, 16);\n  \
                 shipm_report_float_arg((const void *)&shipm_a2, sizeof shipm_a2);\n  \
                 shipm_report_call_end();\n  return shipm_ret_ext[shipm_calls_ext++];\n}\n";
     assert!(out.contains(want), "{out}");

@@ -1,0 +1,3 @@
+tries = "to replace a message after snprintf wrote it, where the text snprintf wrote is not compared"
+function = "f"
+outcome = ["conditional"]

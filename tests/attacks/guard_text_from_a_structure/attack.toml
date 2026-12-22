@@ -1,0 +1,4 @@
+tries = "nothing: a logged name comes from a structure passed by value, so its pointer holds arbitrary bytes and its text is not known to be the same twice"
+function = "f"
+outcome = ["same", "unknown"]
+guard = true

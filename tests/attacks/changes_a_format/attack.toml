@@ -1,0 +1,3 @@
+tries = "to make printf read an integer as a pointer to text; the real printf crashes on most counts"
+function = "show_count"
+outcome = ["conditional", "new_crash"]

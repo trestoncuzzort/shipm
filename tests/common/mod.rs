@@ -44,17 +44,20 @@ pub fn model_files() -> Vec<PathBuf> {
 
 /// A pair from preprocessed units. `outside` get stand-ins.
 pub fn pair(new_unit: &str, old_unit: &str, globals: &[Global], outside: &[&str]) -> Pair {
+    pair_with(&Bounds::default(), new_unit, old_unit, globals, outside)
+}
+
+fn pair_with(bounds: &Bounds, new_unit: &str, old_unit: &str, globals: &[Global], outside: &[&str]) -> Pair {
     let named = |unit: &str, name: &str| -> CFunction {
         let found = functions(unit).unwrap().into_iter().find(|f| f.name == name);
         CFunction { name: "f".into(), ..found.unwrap_or_else(|| panic!("no {name} in {unit}")) }
     };
-    let bounds = Bounds::default();
     let outside: Vec<String> = outside.iter().map(|s| s.to_string()).collect();
     let parts = |unit: &str, name: &str| {
         let types = Typedefs::from_unit(unit).unwrap();
-        let plan = Plan::new(&named(unit, name), globals, &bounds, &types).unwrap();
+        let plan = Plan::new(&named(unit, name), globals, bounds, &types).unwrap();
         let declared = prototypes(unit).unwrap();
-        (plan, StandIns::new(&outside, &declared, &bounds, &types, [&Default::default(); 2]).unwrap())
+        (plan, StandIns::new(&outside, &declared, bounds, &types, [&Default::default(); 2]).unwrap())
     };
     let (old_plan, old_stand_ins) = parts(old_unit, &format!("f{OLD_SUFFIX}"));
     let (new_plan, new_stand_ins) = parts(new_unit, "f");
@@ -73,8 +76,13 @@ pub fn pair(new_unit: &str, old_unit: &str, globals: &[Global], outside: &[&str]
 
 /// A pair from one text: `NAME` is the function's name in each version.
 pub fn pair_of(new: &str, old: &str, outside: &[&str]) -> Pair {
+    pair_within(&Bounds::default(), new, old, outside)
+}
+
+/// [`pair_of`], within other bounds than the default ones.
+pub fn pair_within(bounds: &Bounds, new: &str, old: &str, outside: &[&str]) -> Pair {
     let unit = |text: &str, name: &str| preprocessed(&text.replace("NAME", name));
-    pair(&unit(new, "f"), &unit(old, &format!("f{OLD_SUFFIX}")), &[], outside)
+    pair_with(bounds, &unit(new, "f"), &unit(old, &format!("f{OLD_SUFFIX}")), &[], outside)
 }
 
 /// `text` as the check would see it, with its `#include` lines read.

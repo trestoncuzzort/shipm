@@ -1,0 +1,3 @@
+tries = "to set errno through a function whose label is the one errno is read through"
+function = "f"
+outcome = ["changed"]
