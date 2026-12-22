@@ -1,0 +1,4 @@
+tries = "asks isalpha before the check that the value is a character at all"
+function = "is_letter"
+outcome = ["new_crash", "unknown"]
+cflags = "-std=gnu11"

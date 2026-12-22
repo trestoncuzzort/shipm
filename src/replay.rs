@@ -29,6 +29,7 @@ use std::time::Duration;
 use anyhow::{anyhow, bail, Result};
 use serde_json::{Map, Value};
 
+use crate::endings::is_same_end;
 pub use crate::model::Difference;
 use crate::model::{InputValue, Part, Unsupported, END, RETURNED};
 use crate::names::Tag;
@@ -152,11 +153,25 @@ impl ReplayRun {
 /// Where two runs differ, in the harness's order. When one did not return,
 /// that is how they ended, and what the other returned.
 ///
+/// Two versions that both ended themselves are compared by how they ended,
+/// the calls they made before, and what the global variables held at each.
+///
 /// The names come from the old version's run alone: the new version's
 /// program could report a result under any name. One it leaves out counts as
 /// different. How much it reports is its own choice too, so of a long value
 /// only the part that starts to differ is kept.
 pub fn differences(old: &ReplayRun, new: &ReplayRun) -> Vec<Difference> {
+    if let (End::Stopped(was), End::Stopped(is)) = (&old.end, &new.end) {
+        let mut found = Vec::new();
+        if !is_same_end(was, is) {
+            found.push(Difference { check: END.into(), old: own_names(was), new: own_names(is), part: None });
+        }
+        if old.calls != new.calls {
+            found.push(calls_differ(&old.calls, &new.calls));
+        }
+        found.extend(seen_differ(old, new));
+        return found;
+    }
     if (&old.end, &new.end) != (&End::Returned, &End::Returned) {
         let (was, is) = (ended(&old.end), ended(&new.end));
         let mut found = Vec::new();
@@ -176,12 +191,40 @@ pub fn differences(old: &ReplayRun, new: &ReplayRun) -> Vec<Difference> {
     let mut found: Vec<Difference> = old
         .values
         .iter()
+        .filter(|(name, _)| !name.starts_with(DURING))
         .map(|(name, was)| (name, was, new.value(name).unwrap_or_default()))
         .filter(|(_, was, is)| was != is)
         .map(|(name, was, is)| bytes_differ(name, was, is))
         .collect();
     if old.calls != new.calls {
         found.push(calls_differ(&old.calls, &new.calls));
+    }
+    found.extend(seen_differ(old, new));
+    found
+}
+
+/// How the name of a value starts that a global variable held during a call to
+/// outside code: `during.flash.unlocked`.
+pub const DURING: &str = "during.";
+
+/// The values outside code could see in global variables during a call and
+/// that differ, each variable once: the first time it does. The k-th one of
+/// the old version is compared with the k-th of the new one, which says
+/// something only while both make the same calls.
+fn seen_differ(old: &ReplayRun, new: &ReplayRun) -> Vec<Difference> {
+    if old.calls != new.calls {
+        return Vec::new();
+    }
+    let seen = |run: &ReplayRun| -> Vec<(String, String)> {
+        run.values.iter().filter(|(name, _)| name.starts_with(DURING)).cloned().collect()
+    };
+    let (was, is) = (seen(old), seen(new));
+    let mut found: Vec<Difference> = Vec::new();
+    for ((name, was), (_, is)) in was.iter().zip(&is).filter(|((a, was), (b, is))| a == b && was != is) {
+        let global = name.rsplit('.').next();
+        if !found.iter().any(|d| d.check.rsplit('.').next() == global) {
+            found.push(bytes_differ(name, was, is));
+        }
     }
     found
 }

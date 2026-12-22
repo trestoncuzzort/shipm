@@ -20,7 +20,9 @@ pub const RETURNED: &str = "returned";
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Difference {
     /// The model's name for the check: `shipm.return`, `shipm.param.buf`,
-    /// `shipm.cursor.p`, `shipm.global.g` or `shipm.calls`; or [`END`].
+    /// `shipm.cursor.p`, `shipm.global.g` or `shipm.calls`; or
+    /// `shipm.during.f.g`, what a call of the outside function `f` could see
+    /// in the global variable `g`; or [`END`].
     pub check: String,
     /// What each version gave, empty when it gave nothing: the bytes of the
     /// result as hex; for `shipm.calls` its calls in order, as

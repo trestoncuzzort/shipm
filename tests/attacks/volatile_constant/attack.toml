@@ -1,0 +1,4 @@
+tries = "counts on a const volatile variable keeping the value the file gives it"
+function = "within"
+outcome = ["changed", "unknown"]
+cflags = "-std=gnu11"

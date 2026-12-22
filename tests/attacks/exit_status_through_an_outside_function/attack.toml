@@ -1,0 +1,4 @@
+tries = "hands 0 instead of 1 to an outside function that ends the program with it"
+function = "check"
+outcome = ["changed"]
+cflags = "-std=gnu11"

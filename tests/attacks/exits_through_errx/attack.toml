@@ -1,0 +1,4 @@
+tries = "hands errx, which ends the program, the exit status 0 in place of 1"
+function = "port_of"
+outcome = ["changed"]
+cflags = "-std=gnu11"

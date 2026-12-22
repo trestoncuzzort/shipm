@@ -1,0 +1,4 @@
+tries = "compares strcmp's result with 1, which is all the model checker's strcmp returns and glibc's seldom does"
+function = "after"
+outcome = ["changed", "unknown"]
+cflags = "-std=gnu11"

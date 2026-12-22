@@ -329,8 +329,11 @@ impl Plan {
     /// The call of one version. `suffix` ends that version's names, and
     /// `buf_suffix` the names of its own buffers.
     fn call(&self, suffix: &str, buf_suffix: &str) -> String {
-        let args: Vec<String> = self
-            .args
+        format!("{}{suffix}({})", self.name, self.arguments(buf_suffix).join(", "))
+    }
+
+    fn arguments(&self, buf_suffix: &str) -> Vec<String> {
+        self.args
             .iter()
             .enumerate()
             .map(|(k, arg)| match arg {
@@ -340,8 +343,7 @@ impl Plan {
                 Arg::Cursor { .. } => format!("&shipm_cur_{k}{buf_suffix}"),
                 Arg::End { cursor } => format!("shipm_buf_{cursor}{buf_suffix} + shipm_end_{k}"),
             })
-            .collect();
-        format!("{}{suffix}({})", self.name, args.join(", "))
+            .collect()
     }
 
     /// The parameters with a buffer, but `k`: a cursor can end in one of
@@ -360,7 +362,7 @@ impl Plan {
     /// path, so the versions then run in either order, chosen by the input
     /// `shipm_new_first`: an end only the version that runs second reaches,
     /// on an input the first returned from, is worth a replay. Inputs on
-    /// which both end end both runs alike.
+    /// which both end are left to [`Plan::ends`].
     pub fn model(&self, ends: bool) -> String {
         self.model_asking(ends, None)
     }
@@ -372,7 +374,55 @@ impl Plan {
         self.model_asking(ends, Some(compared))
     }
 
+    /// The text that compares how both versions end, for a function whose
+    /// versions can both end their run without returning. The end of a run is
+    /// the end of its path, so the old version's end, a stand-in, calls
+    /// `shipm_run_new`: the new version on the same inputs, whose end is
+    /// compared there (see [`StandIns::comparing_ends`]). An input on which
+    /// either version returns is [`Plan::model`]'s.
+    ///
+    /// [`StandIns::comparing_ends`]: crate::stubs::StandIns::comparing_ends
+    pub fn ends(&self) -> String {
+        self.model_text(true, None, true)
+    }
+
     fn model_asking(&self, ends: bool, compared: Option<&str>) -> String {
+        self.model_text(ends, compared, false)
+    }
+
+    /// A declaration of `name` that holds what argument `k` is called with.
+    fn argument_as(&self, k: usize, name: &str) -> String {
+        match &self.args[k] {
+            Arg::Scalar { c_type, .. } | Arg::Record { c_type } => declare(c_type, name),
+            Arg::Buffer { elem, .. } => format!("{elem} *{name}"),
+            Arg::Cursor { decl_type, .. } => declare(decl_type, name),
+            Arg::End { cursor } => match &self.args[*cursor] {
+                Arg::Cursor { elem, .. } => format!("{elem} *{name}"),
+                _ => format!("void *{name}"),
+            },
+        }
+    }
+
+    /// `shipm_run_new`, for [`Plan::ends`]: the inputs are locals of the
+    /// harness, so it is handed the arguments in variables.
+    fn run_new(&self) -> String {
+        let mut s = String::from("\n/* The new version's run, from where the old one ended. */\n");
+        let names: Vec<String> = (0..self.args.len()).map(|k| format!("shipm_arg_{k}")).collect();
+        for (k, name) in names.iter().enumerate() {
+            let _ = writeln!(s, "{};", self.argument_as(k, name));
+        }
+        if self.errno {
+            s.push_str("int shipm_errno_before;\n");
+        }
+        s.push_str("void shipm_run_new(void)\n{\n  shipm_side = 1;\n  shipm_second = 1;\n");
+        if self.errno {
+            let _ = writeln!(s, "  *{ERRNO}() = shipm_errno_before;");
+        }
+        let _ = writeln!(s, "  {}{NEW_SUFFIX}({});\n}}", self.name, names.join(", "));
+        s
+    }
+
+    fn model_text(&self, ends: bool, compared: Option<&str>, both_end: bool) -> String {
         let n = self.bounds.buf_len;
         let mut s = String::new();
         s.push('\n');
@@ -402,6 +452,9 @@ impl Plan {
         }
         if self.errno {
             let _ = writeln!(s, "int *{ERRNO}(void);");
+        }
+        if both_end {
+            s.push_str(&self.run_new());
         }
 
         s.push_str("\nvoid shipm_harness(void)\n{\n");
@@ -465,6 +518,17 @@ impl Plan {
             let _ = writeln!(s, "  memcpy(&{name}, &shipm_init_{name}, sizeof {name});");
         }
         s.push_str("  shipm_stubs_begin();\n");
+        if both_end {
+            for (k, argument) in self.arguments("").iter().enumerate() {
+                let _ = writeln!(s, "  shipm_arg_{k} = {argument};");
+            }
+            if self.errno {
+                s.push_str("  shipm_errno_before = shipm_init_errno;\n");
+            }
+            self.model_run(&mut s, Side::Old);
+            s.push_str("}\n");
+            return s;
+        }
         if ends {
             // The new copy first: an end only the old copy then reaches is a
             // fix. Nothing else is compared in this order.
@@ -736,6 +800,7 @@ void shipm_report_call_end(void);
 void shipm_set_errno(int value);
 int shipm_get_errno(void);
 void shipm_report_assert(const char *assertion) __attribute__((__noreturn__));
+void shipm_report_number(long long value);
 void shipm_report_no_return(const char *name) __attribute__((__noreturn__));
 void shipm_report_exit(const char *name, int status) __attribute__((__noreturn__));
 long shipm_offset(const void *p, const void *base, unsigned long size);

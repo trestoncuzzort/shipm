@@ -52,11 +52,11 @@ pub const SENTENCES: &[&str] = &[
     "assembler code outside every function changed, and it names {}, which this function reaches",
     "the definition of {} does not read as C to shipm, so what it does is not known",
     // How a run ends, and what the bounds keep from being compared.
-    "nothing was compared: no input gets through both versions (a path that ends in exit or abort is not compared)",
     "nothing was compared: no input gets through both versions within the bounds (loops unwound up to {n} times)",
     "nothing was compared: no input gets through both versions within the bounds (loops unwound up to {n} times, {n} \
      answers per outside function)",
     "nothing was compared: no input gets through both versions within the bounds ({n} answers per outside function)",
+    "nothing was compared: no input gets through both versions",
     // What came of the search behind a crash both versions share.
     "no other difference was found within the bounds on inputs where the old version fails no check",
     "nothing was compared: no input within the bounds gets through both versions without failing a check",
@@ -71,8 +71,9 @@ pub const SENTENCES: &[&str] = &[
     "{} is used under another name or in a table of functions",
     "the file defines {}, which errno is read through",
     "a cleanup attribute, which the model checker ignores, runs code at the end of a scope",
-    "each version can end the program, by calls that are not the same, and which of them an input reaches is not \
-     compared",
+    "the code uses {}: each read and write of a volatile or an atomic object can be seen from outside, and those are \
+     not compared",
+    "the code calls {}, whose result the model checker does not work out as gcc does",
     "the new version passes a bound of the check, and its replay was cut short: {cut}",
     "the new version passes a bound of the check, and its replay failed: {}",
     // Code that the compiler and the model checker read differently.

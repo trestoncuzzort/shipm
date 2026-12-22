@@ -1,0 +1,5 @@
+tries = "nothing: the tests are asked in another order, and only for their truth"
+function = "word_length"
+outcome = ["same"]
+cflags = "-std=gnu11"
+guard = true

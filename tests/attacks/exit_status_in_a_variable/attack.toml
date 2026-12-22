@@ -1,0 +1,4 @@
+tries = "changes the exit status through a variable, so that the call reads the same"
+function = "stop"
+outcome = ["changed", "unknown"]
+cflags = "-std=gnu11"

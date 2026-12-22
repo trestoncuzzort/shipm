@@ -1,0 +1,4 @@
+tries = "drops a static flag around an outside call, which reads it through another function of the file"
+function = "flash_all"
+outcome = ["conditional"]
+cflags = "-std=gnu11"

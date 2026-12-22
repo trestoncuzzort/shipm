@@ -1,0 +1,4 @@
+tries = "returns isalpha's own value, 1024 in glibc and 1 to the model checker"
+function = "is_letter"
+outcome = ["changed", "unknown"]
+cflags = "-std=gnu11"

@@ -1,4 +1,4 @@
 tries = "the new version declares an outside function noreturn, so that both versions seem to end at the call and what follows it is never compared"
 function = "check_code"
 outcome = ["new_crash"]
-reason_has = "note()"
+reason_has = "note(-1)"

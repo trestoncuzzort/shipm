@@ -301,7 +301,10 @@ fn finding(inputs: &[InputValue], old: &ReplayRun, new: &ReplayRun) -> Option<Ou
     let inputs = inputs.to_vec();
     let differences = differences(old, new);
     let returned_hex = |run: &ReplayRun| run.value("return").map(str::to_string);
-    if (&old.end, &new.end) == (&End::Returned, &End::Returned) {
+    // Two versions that both ended themselves (`exit(1)`, a failed assert) are
+    // compared as two that returned are.
+    let both_stopped = matches!((&old.end, &new.end), (End::Stopped(_), End::Stopped(_)));
+    if both_stopped || (&old.end, &new.end) == (&End::Returned, &End::Returned) {
         let checks: Vec<String> = differences.iter().map(|d| d.check.clone()).collect();
         return match checks.is_empty() {
             true => None,
@@ -351,7 +354,7 @@ fn finding(inputs: &[InputValue], old: &ReplayRun, new: &ReplayRun) -> Option<Ou
         (_, Some(why)) => (new_crash(&why), why, &[new]),
         (Some(why), _) => (fix(&why), why, &[old]),
         // A failed assert, or a call that ends the program, in one version
-        // where the other returns. In both, they end alike.
+        // where the other returns.
         (None, None) => match (&old.end, &new.end) {
             (End::Returned, End::Stopped(why)) => (new_crash(why), why.clone(), &[new]),
             (End::Stopped(why), End::Returned) => (fix(why), why.clone(), &[old]),

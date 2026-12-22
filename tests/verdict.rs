@@ -755,3 +755,42 @@ fn outcome_serialises_tagged() {
         .unwrap();
     assert!(json.starts_with(r#"{"outcome":"new_crash""#), "{json}");
 }
+
+/// Two versions that both end the program are compared by how, and by what
+/// outside code saw before.
+#[test]
+fn two_runs_that_both_ended_are_compared() {
+    let cbmc = result(vec![prop("shipm_exit.assertion.1", "shipm.end", "shipm_exit", Status::Failure)]);
+    let checks = |old: ReplayRun, new: ReplayRun| match decide_pair(&cbmc, old, new) {
+        Outcome::Changed { checks, old_crashes: false, .. } => checks,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(checks(stopped("exit(1)"), stopped("exit(0)")), ["shipm.end"]);
+    let seen =
+        |count: &str| ReplayRun { values: vec![("during.exit.count".into(), count.into())], ..stopped("exit(1)") };
+    assert_eq!(checks(seen("01000000"), seen("00000000")), ["shipm.during.exit.count"]);
+    for (old, new) in [("assert(n > 0)", "assert(n >= 0)"), ("exit(1)", "__builtin_exit(1)")] {
+        let same = decide_pair(&cbmc, stopped(old), stopped(new));
+        assert!(matches!(same, Outcome::Unknown { .. }), "{same:?}");
+    }
+    let dropped = decide_pair(&cbmc, on_an_answer(stopped("exit(1)")), stopped("exit(1)"));
+    assert!(matches!(&dropped, Outcome::Conditional { checks, .. } if checks == &["shipm.calls"]), "{dropped:?}");
+}
+
+/// A global variable is compared call by call, and named the first time it
+/// differs.
+#[test]
+fn what_a_call_could_see_is_a_difference() {
+    let cbmc = result(vec![prop("shipm_harness.assertion.1", "shipm.calls", "shipm_harness", Status::Failure)]);
+    let run = |seen: [&str; 2]| ReplayRun {
+        values: seen.iter().map(|hex| ("during.ext.on".to_string(), hex.to_string())).collect(),
+        ..on_an_answer(returned("00"))
+    };
+    match decide_pair(&cbmc, run(["01", "02"]), run(["01", "03"])) {
+        Outcome::Conditional { checks, differences, .. } => {
+            assert_eq!(checks, ["shipm.during.ext.on"]);
+            assert_eq!((differences[0].old.as_str(), differences[0].new.as_str()), ("02", "03"));
+        }
+        other => panic!("{other:?}"),
+    }
+}

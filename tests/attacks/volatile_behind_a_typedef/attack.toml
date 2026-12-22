@@ -1,0 +1,4 @@
+tries = "drops a write to a register that only a typedef calls volatile"
+function = "start"
+outcome = ["unknown"]
+cflags = "-std=gnu11"

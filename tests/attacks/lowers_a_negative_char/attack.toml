@@ -1,0 +1,4 @@
+tries = "returns what tolower gives for a negative char: 196 for -60 in glibc, -60 to the model checker"
+function = "lower"
+outcome = ["changed", "unknown"]
+cflags = "-std=gnu11"

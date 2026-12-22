@@ -1,0 +1,4 @@
+tries = "leaves out one of two writes to a volatile variable"
+function = "pulse"
+outcome = ["changed", "unknown"]
+cflags = "-std=gnu11"

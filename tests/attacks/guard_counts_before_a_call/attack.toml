@@ -1,0 +1,5 @@
+tries = "nothing: a counter that an outside function can read is raised in another way, still before the call"
+function = "note"
+outcome = ["same"]
+cflags = "-std=gnu11"
+guard = true

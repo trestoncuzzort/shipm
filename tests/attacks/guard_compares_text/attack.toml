@@ -1,0 +1,5 @@
+tries = "nothing: strcmp's number is handed on, as a comparison for qsort does"
+function = "by_name"
+outcome = ["same"]
+cflags = "-std=gnu11"
+guard = true

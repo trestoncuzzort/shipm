@@ -1,0 +1,5 @@
+tries = "nothing: only asks on which side of 0 the answers are, in other words"
+function = "rank"
+outcome = ["same"]
+cflags = "-std=gnu11"
+guard = true

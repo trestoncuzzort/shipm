@@ -4,8 +4,9 @@
 //! library) gets a stand-in. The stand-in hands both copies the same answer
 //! for their k-th call, chosen by the model checker, so a difference can
 //! only come from the changed code. It also compares the calls themselves:
-//! which outside functions each copy calls, in what order, and with which
-//! integer, floating-point and `const char *` arguments.
+//! which outside functions each copy calls, in what order, with which
+//! integer, floating-point and `const char *` arguments, and what the compared
+//! global variables hold at that moment, which the outside code can read.
 //!
 //! Text is compared by its first [`TEXT_CHARS`] characters, and read only as
 //! far as it is known to be readable: up to its zero byte, the end of its
@@ -20,16 +21,20 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 
-use crate::ctypes::{declare, is_length_name, is_unsigned, Kind, Typedefs};
-use crate::endings::{self, Ending};
-use crate::harness::{equal_floats, Bounds};
+use crate::ctypes::{declare, global_type, is_length_name, is_unsigned, Kind, Typedefs};
+use crate::endings::{self, Ending, ENDINGS};
+use crate::harness::{equal_floats, Bounds, Global};
+use crate::library;
 use crate::model::{CFunction, CParam, Unsupported};
+use crate::names::OLD_SUFFIX;
 use crate::receipt::{StandInTypes, TEXT};
+use crate::replay::Side;
 use crate::variadic::With;
 
 /// C library functions left to CBMC's own models. They read or write
 /// memory through their arguments, or allocate it, so a stand-in that only
-/// returns a number would get them wrong; CBMC models them exactly.
+/// returns a number would get them wrong. CBMC models them; where it settles a
+/// result that C leaves open, [`library`] has the definition.
 const LIBRARY_MODELS: &[&str] = &[
     "memcpy",
     "memmove",
@@ -217,6 +222,20 @@ impl StandIn {
     fn takes_text(&self) -> bool {
         self.compared.iter().any(Argument::is_text)
     }
+
+    /// The integers it is given: of a call that ends the run, these say how
+    /// it ends (`quit(1)`), as the status of `exit` does.
+    fn integers(&self) -> impl Iterator<Item = &Argument> {
+        self.compared.iter().filter(|a| a.how == How::Integer)
+    }
+}
+
+/// A global variable that code outside both versions can see during a call.
+#[derive(Debug, Clone)]
+struct Shown {
+    name: String,
+    /// One integer, which needs no loop to be compared.
+    is_integer: bool,
 }
 
 /// The stand-ins one program needs.
@@ -229,6 +248,18 @@ pub struct StandIns {
     /// [`crate::reach`]).
     ended: Option<String>,
     endings: Vec<&'static Ending>,
+    shown: Vec<Shown>,
+    /// `errno` is shown too.
+    errno: bool,
+    /// Library functions the model defines (see [`library`]).
+    open: library::Open,
+    /// The harness has `shipm_second`.
+    either_order: bool,
+    /// The old version's end runs the new version, whose end is compared
+    /// with it (see [`Plan::ends`](crate::harness::Plan::ends)).
+    comparing_ends: bool,
+    /// Whose program a replay text is for.
+    side: Side,
 }
 
 impl StandIns {
@@ -254,7 +285,7 @@ impl StandIns {
                 .ok_or_else(|| Unsupported(format!("outside function {name} has no prototype")))?;
             functions.push(stand_in(proto, types, no_return.map(|names| names.contains(name)))?);
         }
-        Ok(StandIns { functions, max_calls: bounds.max_calls, asserts: false, ended: None, endings: Vec::new() })
+        Ok(StandIns { functions, max_calls: bounds.max_calls, ..StandIns::none() })
     }
 
     /// The same, and a stand-in for each of `with` whose function has one. Its
@@ -278,7 +309,43 @@ impl StandIns {
 
     /// No stand-ins, for a program that calls the real C library.
     pub fn none() -> StandIns {
-        StandIns { functions: Vec::new(), max_calls: 0, asserts: false, ended: None, endings: Vec::new() }
+        StandIns {
+            functions: Vec::new(),
+            max_calls: 0,
+            asserts: false,
+            ended: None,
+            endings: Vec::new(),
+            shown: Vec::new(),
+            errno: false,
+            open: library::Open::default(),
+            either_order: false,
+            comparing_ends: false,
+            side: Side::New,
+        }
+    }
+
+    /// The same, and with `globals`, and `errno` when `errno`, compared at
+    /// every call as its arguments are.
+    pub fn showing(self, globals: &[Global], errno: bool, types: &Typedefs) -> StandIns {
+        let is_integer = |g: &Global| matches!(types.classify(&global_type(&g.decl)), Kind::Int { .. });
+        let shown = globals.iter().map(|g| Shown { name: g.name.clone(), is_integer: is_integer(g) }).collect();
+        StandIns { shown, errno, ..self }
+    }
+
+    /// The same, for the replay program of `side`.
+    pub fn in_program_of(self, side: Side) -> StandIns {
+        StandIns { side, ..self }
+    }
+
+    /// The same, and with definitions of the library functions `open`.
+    /// `either_order`: the harness runs the versions in either order.
+    pub fn with_library(self, open: library::Open, either_order: bool) -> StandIns {
+        StandIns { open, either_order, ..self }
+    }
+
+    /// The same, for the harness that compares how both versions end.
+    pub fn comparing_ends(self) -> StandIns {
+        StandIns { comparing_ends: true, ..self }
     }
 
     /// The same, and with the stand-in for a failed `assert` when `asserts`.
@@ -289,7 +356,7 @@ impl StandIns {
     /// The same, and where a stand-in ends the new version's run, on an input
     /// the old version has not returned from, the model calls `ended`.
     pub fn asking(self, ended: &str) -> StandIns {
-        StandIns { ended: Some(ended.to_string()), ..self }
+        StandIns { ended: Some(ended.to_string()), shown: Vec::new(), errno: false, ..self }
     }
 
     /// The same, and with the stand-ins for `endings`, which the unit calls
@@ -314,6 +381,85 @@ impl StandIns {
 
     fn answering(&self) -> impl Iterator<Item = &StandIn> {
         self.functions.iter().filter(|f| !f.never_returns())
+    }
+
+    /// Whether anything but its arguments is compared at a call.
+    fn shows(&self) -> bool {
+        self.errno || !self.shown.is_empty()
+    }
+
+    /// The function that each stand-in calls to compare the globals. A call
+    /// has the number it has among all calls of its copy; the end of a run is
+    /// one more. Only one call is watched, any one: the model checker tries
+    /// them all, in a quarter of the time that keeping a list of what every
+    /// call saw takes it.
+    fn model_look(&self) -> String {
+        let mut s = String::from(
+            "/* What the global variables hold when a copy calls outside code, which can read them. The\n   \
+             model checker picks the call to look at. */\nint shipm_watched;\n",
+        );
+        for g in &self.shown {
+            let _ = writeln!(s, "__typeof__({0}) shipm_shown_{0};", g.name);
+        }
+        if self.errno {
+            s.push_str("int shipm_shown_errno;\n");
+        }
+        s.push_str(
+            "void shipm_look(void)\n{\n  if (shipm_order[shipm_side] != shipm_watched)\n    return;\n  \
+             if (shipm_side == 0) {\n",
+        );
+        for g in &self.shown {
+            let _ = match g.is_integer {
+                true => writeln!(s, "    shipm_shown_{0} = {0}{OLD_SUFFIX};", g.name),
+                false => writeln!(s, "    memcpy(&shipm_shown_{0}, &{0}{OLD_SUFFIX}, sizeof {0});", g.name),
+            };
+        }
+        if self.errno {
+            let _ = writeln!(s, "    shipm_shown_errno = *{ERRNO}();");
+        }
+        let mut same: Vec<String> = self
+            .shown
+            .iter()
+            .map(|g| match g.is_integer {
+                true => format!("shipm_shown_{0} == {0}", g.name),
+                false => format!("memcmp(&shipm_shown_{0}, &{0}, sizeof {0}) == 0", g.name),
+            })
+            .collect();
+        if self.errno {
+            same.push(format!("shipm_shown_errno == *{ERRNO}()"));
+        }
+        let _ = writeln!(
+            s,
+            "  }} else if (shipm_watched <= shipm_order[0] && !({})) {{\n    shipm_calls_differ = 1;\n  }}\n}}",
+            same.join(" &&\n      ")
+        );
+        s
+    }
+
+    /// The body of a stand-in that ends a run, in the harness that compares
+    /// how both versions end: the old version's end runs the new version, and
+    /// that one's end is compared with it. `how` is a number for the function
+    /// that ends it, and `values` are the numbers that function is given, each
+    /// with its type; `seen` when code that can read the global variables
+    /// still runs then.
+    fn model_both_end(&self, how: usize, values: &[(&str, String)], seen: bool) -> String {
+        let look = if seen && self.shows() { "  shipm_look();\n" } else { "" };
+        let mut s = String::new();
+        for (k, (c_type, _)) in values.iter().enumerate() {
+            let _ = writeln!(s, "  static {c_type} shipm_was_{k};");
+        }
+        let _ = writeln!(s, "{look}  if (shipm_side == 0) {{\n    shipm_end = {how};");
+        let mut same = format!("shipm_end == {how}");
+        for (k, (_, value)) in values.iter().enumerate() {
+            let _ = writeln!(s, "    shipm_was_{k} = {value};");
+            let _ = write!(same, " && shipm_was_{k} == {value}");
+        }
+        let _ = writeln!(
+            s,
+            "    shipm_run_new();\n  }} else {{\n    __CPROVER_assert({same} && shipm_calls_equal(), \"shipm.end\");\n  }}\n  \
+             __CPROVER_assume(0);"
+        );
+        s
     }
 
     /// How many buffers written by [`WRITERS`] the model keeps: every one a
@@ -351,6 +497,8 @@ impl StandIns {
     /// same calls.
     pub fn model(&self) -> String {
         let n = self.max_calls;
+        let logs = !self.functions.is_empty() || self.comparing_ends;
+        let looks = self.shows() && (self.comparing_ends || self.answering().next().is_some());
         let end = match &self.ended {
             Some(ended) => format!("  if (!shipm_second && shipm_side == 1)\n    {ended}();\n{MODEL_END}"),
             None => MODEL_END.to_string(),
@@ -364,17 +512,28 @@ impl StandIns {
         if self.take_text() {
             s.push_str(&model_text_reader(self.written_slots()));
         }
-        if !self.functions.is_empty() {
-            let _ = writeln!(
-                s,
-                "int shipm_calls_differ;\nint shipm_order[2];\nint shipm_order_fn[{}];",
-                n as usize * self.functions.len()
-            );
+        if logs {
+            let calls = n as usize * self.functions.len();
+            let _ = writeln!(s, "int shipm_calls_differ;\nint shipm_order[2];\nint shipm_order_fn[{}];", calls.max(1));
+            if looks {
+                s.push_str(&self.model_look());
+            }
+        }
+        if self.comparing_ends {
+            s.push_str("/* What ended the old copy's run. */\nint shipm_end;\n");
         }
         for (id, f) in self.functions.iter().enumerate() {
             let name = &f.name;
+            let ends = |plain: &str| match self.comparing_ends {
+                true => {
+                    let values: Vec<_> =
+                        f.integers().map(|a| (a.c_type.as_str(), format!("shipm_a{}", a.position))).collect();
+                    self.model_both_end(ENDINGS.len() + 1 + id, &values, true)
+                }
+                false => plain.to_string(),
+            };
             if f.never_returns() {
-                let _ = writeln!(s, "{} {name}({})\n{{\n{end}}}", f.return_type, f.params);
+                let _ = writeln!(s, "{} {name}({})\n{{\n{}}}", f.return_type, f.params, ends(&end));
                 continue;
             }
             let function = &f.function;
@@ -398,7 +557,7 @@ impl StandIns {
             // One version declares that it never returns, the other uses
             // what it answers.
             if let Some(side) = f.no_return.iter().position(|ends| *ends) {
-                let _ = writeln!(s, "  if (shipm_side == {side}) {{\n{MODEL_END}  }}");
+                let _ = writeln!(s, "  if (shipm_side == {side}) {{\n{}  }}", ends(MODEL_END));
             }
             // A bound of the check: reaching it is a property of its own, and
             // paths past it are not explored.
@@ -441,7 +600,11 @@ impl StandIns {
             if !same_args.is_empty() {
                 let _ = writeln!(s, "  }} else if (!({})) {{\n    shipm_calls_differ = 1;", same_args.join(" && "));
             }
-            s.push_str("  }\n  shipm_order[shipm_side]++;\n");
+            s.push_str("  }\n");
+            if looks {
+                s.push_str("  shipm_look();\n");
+            }
+            s.push_str("  shipm_order[shipm_side]++;\n");
             if let (Some((j, size)), true) = (f.writes, self.written_slots() > 0) {
                 let size = size.map_or("-1".to_string(), |k| format!("shipm_a{k}"));
                 let _ = writeln!(s, "  shipm_note_written((const char *)shipm_a{j}, (unsigned long){size});");
@@ -453,13 +616,26 @@ impl StandIns {
             }
         }
         if self.asserts {
+            let end = if self.comparing_ends { self.model_both_end(ENDINGS.len(), &[], false) } else { end.clone() };
             let _ = writeln!(s, "{ASSERT_SIGNATURE}\n{{\n{end}}}");
         }
         for e in &self.endings {
-            let _ = writeln!(s, "{}\n{{\n{MODEL_END}}}", endings::signature(e));
+            let end = match self.comparing_ends {
+                true => {
+                    let how = ENDINGS.iter().position(|other| other.kind() == e.kind()).unwrap_or_default();
+                    let status = [("int", "shipm_status".to_string())];
+                    self.model_both_end(how, if e.status { &status } else { &[] }, e.runs_handlers())
+                }
+                false => end.clone(),
+            };
+            let _ = writeln!(s, "{}\n{{\n{end}}}", endings::signature(e));
         }
+        s.push_str(&library::definitions(&self.open, self.either_order));
 
         s.push_str("\nvoid shipm_stubs_begin(void)\n{\n");
+        if looks {
+            s.push_str("  int shipm_any_call;\n  shipm_watched = shipm_any_call;\n");
+        }
         for f in self.answering().filter(|f| f.is_first()) {
             if let Some(t) = &f.answer {
                 let name = &f.name;
@@ -468,10 +644,32 @@ impl StandIns {
             }
         }
         s.push_str("}\n\nint shipm_calls_equal(void)\n{\n");
-        if self.functions.is_empty() {
-            s.push_str("  return 1;\n}\n");
-        } else {
+        if logs {
             s.push_str("  return !shipm_calls_differ && shipm_order[0] == shipm_order[1];\n}\n");
+        } else {
+            s.push_str("  return 1;\n}\n");
+        }
+        s
+    }
+
+    /// Reports what the globals hold while `name` is called, by the names
+    /// [`differences`](crate::replay::differences) looks for.
+    fn replay_look(&self, name: &str) -> String {
+        let suffix = if self.side == Side::Old { OLD_SUFFIX } else { "" };
+        let mut s = String::new();
+        if self.errno {
+            let _ = writeln!(s, "  int shipm_errno_now = shipm_get_errno();");
+        }
+        for Shown { name: g, .. } in &self.shown {
+            let _ =
+                writeln!(s, "  shipm_report_value(\"during.{name}.{g}\", (void *)&{g}{suffix}, sizeof {g}{suffix});");
+        }
+        if self.errno {
+            let _ = writeln!(
+                s,
+                "  shipm_report_value(\"during.{name}.errno\", &shipm_errno_now, sizeof shipm_errno_now);\n  \
+                 shipm_set_errno(shipm_errno_now);"
+            );
         }
         s
     }
@@ -487,10 +685,16 @@ impl StandIns {
         for f in &self.functions {
             let name = &f.name;
             if f.never_returns() {
+                let numbers: String = f
+                    .integers()
+                    .map(|a| format!("  shipm_report_number((long long)shipm_a{});\n", a.position))
+                    .collect();
                 let _ = writeln!(
                     s,
-                    "{} {name}({})\n{{\n  shipm_report_no_return(\"{name}\");\n}}",
-                    f.return_type, f.params
+                    "{} {name}({})\n{{\n{}{numbers}  shipm_report_no_return(\"{name}\");\n}}",
+                    f.return_type,
+                    f.params,
+                    self.replay_look(name)
                 );
                 continue;
             }
@@ -518,6 +722,7 @@ impl StandIns {
                 };
             }
             s.push_str("  shipm_report_call_end();\n");
+            s.push_str(&self.replay_look(function));
             if f.answer.is_some() {
                 let _ = writeln!(s, "  return shipm_ret_{function}[{calls}++];\n}}");
             } else {
@@ -532,7 +737,8 @@ impl StandIns {
                 true => format!("shipm_report_exit(\"{}\", shipm_status)", e.name),
                 false => format!("shipm_report_no_return(\"{}\")", e.name),
             };
-            let _ = writeln!(s, "{}\n{{\n  {report};\n}}", endings::signature(e));
+            let look = if e.runs_handlers() { self.replay_look(e.name) } else { String::new() };
+            let _ = writeln!(s, "{}\n{{\n{look}  {report};\n}}", endings::signature(e));
         }
 
         s.push_str("\nvoid shipm_stubs_begin(void)\n{\n");

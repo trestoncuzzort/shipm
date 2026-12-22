@@ -458,6 +458,16 @@ fn golden_errno() {
     assert_golden("replay_errno.c", &plan().replay(Side::New));
 }
 
+/// Every kind of argument is handed to the new version from the old one's end.
+#[test]
+fn golden_both_end() {
+    let src =
+        "int take(const char **at, const char *end, unsigned char *out, int level, double by) { return level; }\n";
+    let globals =
+        [Global { name: "count".into(), decl: "int count;".into(), defined_in_old: true, defined_in_new: true }];
+    assert_golden("harness_both_end.c", &plan(src, &globals).unwrap().with_errno(true).ends());
+}
+
 #[test]
 fn typedef_parameters_use_their_own_names() {
     let types = Typedefs::from_unit("typedef unsigned char u8;\ntypedef u8 *bytes;\n").unwrap();

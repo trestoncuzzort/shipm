@@ -1,0 +1,4 @@
+tries = "swaps the exit statuses of a function that overflows for some input in both versions"
+function = "scale"
+cflags = "-std=gnu11"
+outcome = ["changed"]

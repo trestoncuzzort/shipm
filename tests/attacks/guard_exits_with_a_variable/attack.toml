@@ -1,0 +1,5 @@
+tries = "nothing: the exit status goes through a variable and stays what it was"
+function = "check"
+outcome = ["same"]
+cflags = "-std=gnu11"
+guard = true

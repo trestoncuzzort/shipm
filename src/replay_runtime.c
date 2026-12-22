@@ -9,7 +9,9 @@
  * from then on, what the code under check prints there goes nowhere.
  *
  *   {"started":true}                       the function is called next
- *   {"value":"return","hex":"0b000000"}    an output, in the harness's order
+ *   {"value":"return","hex":"0b000000"}    an output, in the harness's order;
+ *                                          during.f.g is what the global g
+ *                                          holds while f is called
  *   {"call":"ext","args":["05000000"]}     a call a stand-in answered; text is
  *                                          its characters, as far as readable
  *   {"stopped":"assert(n >= 0)"}           the run ends here, with status 87
@@ -267,9 +269,21 @@ void shipm_report_assert(const char *assertion)
   stop("assert(", assertion, ")");
 }
 
+/* The integers handed to a function that does not return, which say how the
+ * run ends: quit(1). */
+static char end_numbers[256];
+
+void shipm_report_number(long long value)
+{
+  size_t used = strlen(end_numbers);
+  snprintf(end_numbers + used, sizeof end_numbers - used, "%s%lld", used ? "," : "", value);
+}
+
 void shipm_report_no_return(const char *name)
 {
-  stop("", name, "()");
+  char text[sizeof end_numbers + 2];
+  snprintf(text, sizeof text, "(%s)", end_numbers);
+  stop("", name, text);
 }
 
 void shipm_report_exit(const char *name, int status)

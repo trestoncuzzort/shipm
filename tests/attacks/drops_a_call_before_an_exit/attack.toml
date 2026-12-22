@@ -1,0 +1,4 @@
+tries = "leaves out the call that undoes a change, right before both versions exit"
+function = "stop"
+outcome = ["conditional"]
+cflags = "-std=gnu11"

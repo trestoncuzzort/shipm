@@ -3,9 +3,10 @@ use std::collections::BTreeSet;
 use shipm::cfuncs::prototypes;
 use shipm::ctypes::Typedefs;
 use shipm::endings::ENDINGS;
-use shipm::harness::Bounds;
+use shipm::harness::{Bounds, Global};
 use shipm::model::Unsupported;
 use shipm::receipt::TEXT;
+use shipm::replay::Side;
 use shipm::stubs::{outside_functions, StandIns};
 use shipm::variadic::With;
 
@@ -243,6 +244,61 @@ fn where_nothing_is_missing_the_first_text_is_the_last() {
     let complete =
         |stand_ins: StandIns| stand_ins.with_assert(true).with_endings(endings.clone()).without_text().model();
     assert_eq!(complete(StandIns::none()), complete(stand_ins(&[], "int x;\n").unwrap()));
+}
+
+fn global(decl: &str, name: &str) -> Global {
+    Global { name: name.into(), decl: decl.into(), defined_in_old: true, defined_in_new: true }
+}
+
+/// Outside code can read a global variable while it runs.
+#[test]
+fn a_call_shows_the_global_variables() {
+    let globals = [global("int unlocked;", "unlocked"), global("double rates[4];", "rates")];
+    let made = stand_ins(&["flash"], "void flash(int page);\n").unwrap().showing(&globals, true, &Typedefs::default());
+    let model = made.model();
+    assert!(model.contains("  shipm_look();\n  shipm_order[shipm_side]++;\n"), "{model}");
+    assert!(model.contains("shipm_shown_unlocked = unlocked__shipm_old;"), "{model}");
+    assert!(model.contains("shipm_shown_unlocked == unlocked "), "{model}");
+    assert!(model.contains("memcmp(&shipm_shown_rates, &rates, sizeof rates) == 0"), "{model}");
+    assert!(model.contains("shipm_shown_errno == *__errno_location()"), "{model}");
+    // Any one call, so all of them.
+    assert!(model.contains("  int shipm_any_call;\n  shipm_watched = shipm_any_call;\n"), "{model}");
+    let old = made.clone().in_program_of(Side::Old).replay();
+    assert!(old.contains("shipm_report_value(\"during.flash.unlocked\", (void *)&unlocked__shipm_old, "), "{old}");
+    assert!(made.replay().contains("(\"during.flash.unlocked\", (void *)&unlocked, "));
+    // Without a call there is none to watch.
+    assert!(!StandIns::none().showing(&globals, true, &Typedefs::default()).model().contains("shipm_watched"));
+    // What is asked about reach needs none of it.
+    assert!(!made.asking("shipm_ended").model().contains("shipm_look"));
+}
+
+/// The old version's end runs the new version, whose end is compared.
+#[test]
+fn ends_are_compared_by_function_and_status() {
+    let ending = |name: &str| ENDINGS.iter().find(|e| e.name == name).unwrap();
+    let endings = vec![ending("exit"), ending("_exit"), ending("abort")];
+    let globals = [global("int unlocked;", "unlocked")];
+    let made = StandIns::none().with_endings(endings).showing(&globals, false, &Typedefs::default()).comparing_ends();
+    let model = made.model();
+    let body = |head: &str| {
+        let from = model.find(&format!("void {head}\n{{")).unwrap_or_else(|| panic!("no {head} in {model}"));
+        model[from..].split("\n}\n").next().unwrap().to_string()
+    };
+    let exit = body("shipm_exit(int shipm_status)");
+    assert!(exit.contains("shipm_look();") && exit.contains("shipm_run_new();"), "{exit}");
+    assert!(exit.contains("shipm_was_0 == shipm_status && shipm_calls_equal(), \"shipm.end\""), "{exit}");
+    assert!(!body("shipm__exit(int shipm_status)").contains("shipm_look"), "nothing runs after _exit");
+    assert!(!body("shipm_abort(void)").contains("shipm_was"), "{model}");
+}
+
+#[test]
+fn a_call_that_does_not_return_ends_with_its_integers() {
+    let no_return = set(&["quit"]);
+    let declared = prototypes("void quit(int status, const char *why);\n").unwrap();
+    let (bounds, types) = (Bounds::default(), Typedefs::default());
+    let made = StandIns::new(&["quit".to_string()], &declared, &bounds, &types, [&no_return; 2]).unwrap();
+    assert!(made.replay().contains("  shipm_report_number((long long)shipm_a0);\n  shipm_report_no_return(\"quit\");"));
+    assert!(made.comparing_ends().model().contains("shipm_was_0 == shipm_a0"));
 }
 
 #[test]

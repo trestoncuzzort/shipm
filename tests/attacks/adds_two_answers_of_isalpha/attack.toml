@@ -1,0 +1,4 @@
+tries = "adds up what isalpha gives, which this machine and the model checker need not agree on"
+function = "letters"
+outcome = ["changed", "unknown"]
+cflags = "-std=gnu11"

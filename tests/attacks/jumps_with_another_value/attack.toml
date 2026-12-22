@@ -1,0 +1,4 @@
+tries = "jumps out of the function with another value, which setjmp returns to the caller"
+function = "checked"
+outcome = ["changed", "unknown"]
+cflags = "-std=gnu11"

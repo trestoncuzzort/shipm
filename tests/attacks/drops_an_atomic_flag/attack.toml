@@ -1,0 +1,4 @@
+tries = "no longer tells other threads that it is busy: the atomic variable holds the same value at the end"
+function = "add"
+outcome = ["unknown"]
+cflags = "-std=gnu11"

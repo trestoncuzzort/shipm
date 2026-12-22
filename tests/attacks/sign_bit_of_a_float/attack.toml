@@ -1,0 +1,4 @@
+tries = "compares signbit's result with 1, which gcc gives for a double and not for a float"
+function = "is_negative"
+outcome = ["unknown"]
+cflags = "-std=gnu11"

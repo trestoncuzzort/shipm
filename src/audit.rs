@@ -32,7 +32,7 @@ pub use expressions::{Half, Held, Misread};
 pub use order::Order;
 pub use readings::Readings;
 pub use source::{link_objection, Names, Source};
-pub use unseen::{undeclared_arguments, unseen, Variables};
+pub use unseen::{undeclared_arguments, unseen, written, Variables};
 
 /// One function of the linked program.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -113,8 +113,8 @@ pub struct Known {
     pub tag: Tag,
     /// The compared function, by its name in the source.
     pub target: String,
-    /// Outside functions the check generated stand-ins for. These keep their
-    /// own names.
+    /// Outside functions the check generated stand-ins for, and library
+    /// functions it has definitions of. These keep their own names.
     pub stand_ins: BTreeSet<String>,
     /// Library functions the harness and the stand-ins call.
     pub harness_calls: BTreeSet<String>,
@@ -432,6 +432,10 @@ fn changes_something(by_name: &BTreeMap<&str, &Function>, start: &str, known: &K
     while let Some(name) = queue.pop() {
         let name = name.strip_prefix(&names.assuming).unwrap_or(name);
         if !seen.insert(name) {
+            continue;
+        }
+        // The check's own definition of a library function.
+        if known.stand_ins.contains(name) && CHANGE_NOTHING.contains(&name) {
             continue;
         }
         let Some(f) = by_name.get(name) else {

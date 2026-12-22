@@ -1,0 +1,4 @@
+tries = "leaves the store unlocked only while the last of three calls runs"
+function = "flash_all"
+outcome = ["conditional"]
+cflags = "-std=gnu11"

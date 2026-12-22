@@ -87,6 +87,7 @@ fn look(pair: &common::Pair, known: &Known, old_model: &str, left: &dyn Fn() -> 
         known,
         old_model,
         models: vec![std::fs::read_to_string(pair.model_dir().join("new.i")).unwrap()],
+        ends: None,
         asks: (String::new(), &Questions::none("")),
         has_constructors: false,
         bounds: Bounds { unwind: 1, ..Bounds::default() },

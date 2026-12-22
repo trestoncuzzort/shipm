@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use shipm::endings::{anywhere, hidden, reached, rewrite, unseen, Ending, Version};
+use shipm::endings::{anywhere, can_end, hidden, is_same_end, reached, rewrite, unseen, Ending, Version};
 use shipm::names::Tag;
 use shipm::rename::Unit;
 
@@ -12,16 +12,8 @@ fn names(endings: &[&Ending]) -> Vec<&'static str> {
     endings.iter().map(|e| e.name).collect()
 }
 
-/// [`unseen`] for `f` in two units that declare `die` not to return.
 fn unseen_in(old: &str, new: &str) -> Option<String> {
-    let (old, new) = (unit(old), unit(new));
-    let no_return = BTreeSet::from(["die".to_string()]);
-    let (old_endings, new_endings) = (reached(&old, "f"), reached(&new, "f"));
-    unseen(
-        "f",
-        &Version { unit: &old, endings: &old_endings, no_return: &no_return },
-        &Version { unit: &new, endings: &new_endings, no_return: &no_return },
-    )
+    unseen("f", &unit(old), &unit(new))
 }
 
 #[test]
@@ -82,17 +74,39 @@ fn a_cleanup_attribute_is_seen_in_every_spelling() {
 }
 
 #[test]
-fn two_versions_that_end_by_different_calls_are_not_the_same() {
-    let f = |body: &str| {
-        format!("void exit(int);\nvoid abort(void);\nvoid die(const char *);\nint f(int x) {{ {body} return x; }}")
+fn a_function_can_end_by_a_call_an_assert_or_an_outside_function() {
+    let ends = |body: &str| {
+        let f = unit(&format!(
+            "void exit(int);\nvoid die(const char *);\nvoid __assert_fail(const char *, const char *, unsigned, const \
+             char *);\nstatic void stop(void) {{ exit(2); }}\nint f(int x) {{ {body} return x; }}"
+        ));
+        let no_return = BTreeSet::from(["die".to_string()]);
+        can_end("f", &Version { unit: &f, endings: &reached(&f, "f"), no_return: &no_return })
     };
-    let differ = |old: &str, new: &str| unseen_in(&f(old), &f(new)).is_some();
-    assert!(differ("if (x) exit(1);", "if (x) exit(0);"));
-    assert!(differ("if (x) exit(1);", "if (x) abort();"));
-    assert!(differ("if (x) die(\"no\");", "if (x) exit(1);"));
-    assert!(!differ("if (x) exit( 1 );", "if (x != 0) { exit(1); }"), "spacing");
-    assert!(!differ("if (x) die(\"no\");", "if (x) die(\"not this\");"), "a message");
-    // With an ending in one version only, the model compares it with the
-    // other version's return.
-    assert!(!differ("", "if (x) exit(1);") && !differ("if (x) exit(1);", ""));
+    assert!(ends("if (x) exit(1);") && ends("if (x) stop();") && ends("if (x) die(\"no\");"));
+    assert!(ends("if (x) __assert_fail(\"x\", \"f.c\", 1, \"f\");"));
+    assert!(!ends("x++;"));
+}
+
+#[test]
+fn two_ends_are_the_same_by_what_ends_them_and_the_status() {
+    for (was, is) in [
+        ("exit(1)", "exit(1)"),
+        ("exit(1)", "__builtin_exit(1)"),
+        ("_exit(1)", "_Exit(1)"),
+        ("assert(n > 0)", "assert(n >= 0)"),
+        ("quit(1,2)", "quit(1,2)"),
+    ] {
+        assert!(is_same_end(was, is), "{was} and {is}");
+    }
+    for (was, is) in [
+        ("exit(1)", "exit(0)"),
+        ("exit(1)", "_exit(1)"),
+        ("exit(1)", "abort()"),
+        ("assert(n > 0)", "abort()"),
+        ("die()", "quit()"),
+        ("quit(1)", "quit(0)"),
+    ] {
+        assert!(!is_same_end(was, is), "{was} and {is}");
+    }
 }

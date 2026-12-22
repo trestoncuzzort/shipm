@@ -7,8 +7,13 @@
 //! ends a run is renamed to a stand-in that says so, in the model and in the
 //! replay programs alike, as a failed `assert` is.
 //!
-//! Two things are left that the model cannot see and no replay is asked
-//! about; [`unseen`] names them, and they turn a `same` into `unknown`.
+//! On an input where the first version ends its run, the model has nothing to
+//! return to. How both end is compared by a harness of its own, in which the
+//! old version's end runs the new version (see
+//! [`Plan::ends`](crate::harness::Plan::ends)); [`can_end`] says when.
+//!
+//! One thing is left that the model cannot see: [`unseen`] names it, and it
+//! turns a `same` into `unknown`.
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -31,6 +36,39 @@ pub struct Ending {
     /// The replay keeps the real one, because a sanitizer reports it with
     /// its line.
     pub sanitized: bool,
+}
+
+impl Ending {
+    /// What it does, which a few go by two names for.
+    pub fn kind(&self) -> &'static str {
+        let name = self.name.strip_prefix("__builtin_").unwrap_or(self.name);
+        if name == "_Exit" {
+            "_exit"
+        } else {
+            name
+        }
+    }
+
+    /// Functions registered to run at the end still run, and can read every
+    /// global variable.
+    pub fn runs_handlers(&self) -> bool {
+        matches!(self.kind(), "exit" | "quick_exit")
+    }
+}
+
+/// Whether two runs that ended themselves, as a replay writes it
+/// (`exit(1)`, `die()`, `assert(n > 0)`), ended alike: by the same function
+/// with the same status. What an assert checks is no part of that.
+pub fn is_same_end(was: &str, is: &str) -> bool {
+    let plain = |end: &str| -> String {
+        let (name, rest) = end.split_once('(').unwrap_or((end, ""));
+        match ENDINGS.iter().find(|e| e.name == name) {
+            _ if name == "assert" => name.into(),
+            Some(e) => format!("{}({rest}", e.kind()),
+            None => end.into(),
+        }
+    };
+    plain(was) == plain(is)
 }
 
 const fn ending(name: &'static str, stand_in: &'static str, status: bool) -> Ending {
@@ -104,52 +142,30 @@ pub fn signature(e: &Ending) -> String {
     format!("void {}({})", e.stand_in, if e.status { "int shipm_status" } else { "void" })
 }
 
-/// One version, for [`unseen`]: its unit, the endings it calls and the
-/// functions it declares not to return.
+/// One version: its unit, the endings it calls and the functions it declares
+/// not to return.
 pub struct Version<'a> {
     pub unit: &'a Unit,
     pub endings: &'a [&'static Ending],
     pub no_return: &'a BTreeSet<String>,
 }
 
-/// Why two versions of `function` that seem to do the same may not:
-///
-/// - A `cleanup` attribute runs a function at the end of a scope, and CBMC
-///   ignores it.
-/// - On an input where both versions end their run, the model stops at the
-///   first ending and cannot compare it with the second. That is fine when
-///   both are written alike; `exit(1)` against `exit(0)` is not.
-pub fn unseen(function: &str, old: &Version, new: &Version) -> Option<String> {
-    if [old, new].iter().any(|v| v.unit.bodies(function).any(has_cleanup)) {
-        return Some("a cleanup attribute, which the model checker ignores, runs code at the end of a scope".into());
-    }
-    let (was, is) = (written(function, old), written(function, new));
-    if was.is_empty() || is.is_empty() || was == is {
-        return None;
-    }
-    Some(
-        "each version can end the program, by calls that are not the same, and which of them an input reaches is not compared"
-            .into(),
-    )
+/// Why two versions of `function` that seem to do the same may not: a
+/// `cleanup` attribute runs a function at the end of a scope, and CBMC
+/// ignores it.
+pub fn unseen(function: &str, old: &Unit, new: &Unit) -> Option<String> {
+    [old, new]
+        .iter()
+        .any(|unit| unit.bodies(function).any(has_cleanup))
+        .then(|| "a cleanup attribute, which the model checker ignores, runs code at the end of a scope".into())
 }
 
-/// How a version can end its run, as its code writes it: `exit(1)`, `die`,
-/// `assert`. A message or a condition may change without a change in how the
-/// run ends, an exit status may not.
-fn written(function: &str, v: &Version) -> BTreeSet<String> {
-    let mut ways = BTreeSet::new();
+/// Whether `function` can end its run without returning: by an ending, a
+/// failed `assert`, or a call to an outside function that does not return.
+pub fn can_end(function: &str, v: &Version) -> bool {
     let defined = v.unit.defined_functions();
-    for body in v.unit.bodies(function) {
-        let tokens = tokens(body);
-        for (k, token) in tokens.iter().enumerate() {
-            if v.endings.iter().any(|e| e.name == *token) {
-                ways.insert(format!("{token}{}", in_parentheses(&tokens[k + 1..]).join(" ")));
-            } else if *token == stubs::ASSERT_FAIL || (v.no_return.contains(*token) && !defined.contains(*token)) {
-                ways.insert(token.to_string());
-            }
-        }
-    }
-    ways
+    let ends = |name: &String| name == stubs::ASSERT_FAIL || (v.no_return.contains(name) && !defined.contains(name));
+    !v.endings.is_empty() || v.unit.names_used(function).iter().any(ends)
 }
 
 /// Whether a declaration in `body` carries `__attribute__((cleanup(f)))` or
@@ -182,7 +198,7 @@ fn in_parentheses<'a, 'b>(tokens: &'b [&'a str]) -> &'b [&'a str] {
 }
 
 /// Preprocessed C as words, literals and single characters.
-fn tokens(text: &str) -> Vec<&str> {
+pub fn tokens(text: &str) -> Vec<&str> {
     let is_word = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
     let mut found = Vec::new();
     let mut rest = text.trim_start();

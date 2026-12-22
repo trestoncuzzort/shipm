@@ -1,0 +1,5 @@
+tries = "drops a write to a register in a function that overflows for some input in both versions"
+function = "scale"
+cflags = "-std=gnu11"
+outcome = ["both_misbehave"]
+reason_has = "settled nothing: the code uses pin"

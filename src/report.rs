@@ -587,6 +587,9 @@ impl Writer<'_> {
         if d.check == "shipm.calls" {
             return self.first_call(f, d);
         }
+        if d.check == END {
+            return format!("the old version {}, the new one {}", self.fails(&d.old), self.fails(&d.new));
+        }
         let shape = self.shape_of_result(f, &d.check);
         // A program that ends well without a result it should have reported
         // is the pull request's doing.
@@ -600,6 +603,8 @@ impl Writer<'_> {
         };
         let value = |hex: &str| self.value(&shape, hex);
         let name = d.check.splitn(3, '.').nth(2).unwrap_or_default();
+        let during = during(&d.check);
+        let name = during.map_or(name, |(_, global)| global);
         if d.check == "shipm.return" {
             let (old, new) = (or_nothing(&d.old, &value), or_nothing(&d.new, &value));
             return format!("the old version returns {old}, the new one {new}");
@@ -618,6 +623,7 @@ impl Writer<'_> {
                 };
                 format!("{what} is {} in the old version, {} in the new one", self.code(&old), self.code(&new))
             }
+            None if during.is_some() => two(format!("{} is", self.code(name)), &value),
             None => two(format!("{} ends as", self.code(name)), &value),
         }
     }
@@ -676,7 +682,9 @@ impl Writer<'_> {
             let status = why.strip_prefix(e.name).and_then(|s| s.strip_prefix('(')?.strip_suffix(')'));
             e.status && status.is_some_and(|s| s.parse::<i32>().is_ok())
         };
-        let is_call = why.ends_with("()") && !why.contains(' ');
+        let is_call = why.strip_suffix(')').and_then(|w| w.split_once('(')).is_some_and(|(name, numbers)| {
+            name != "assert" && !name.contains(' ') && numbers.bytes().all(|b| b.is_ascii_digit() || b"-,".contains(&b))
+        });
         let stops = is_call || ENDINGS.iter().any(is_exit);
         format!("{} {}", if stops { "stops in" } else { "fails" }, self.code(why))
     }
@@ -731,6 +739,8 @@ impl Writer<'_> {
             format!("the text {} points to", self.code(p))
         } else if let Some(g) = check.strip_prefix("shipm.global.") {
             format!("the global {}", self.code(g))
+        } else if let Some((callee, g)) = during(check) {
+            format!("the global {} during a call to {}", self.code(g), self.code(&format!("{callee}()")))
         } else {
             self.code(check)
         }
@@ -856,7 +866,7 @@ impl Writer<'_> {
         };
         let shape = if check == "shipm.return" {
             Some(Shape::of(&f.return_type, &f.return_base_type))
-        } else if let Some(g) = check.strip_prefix("shipm.global.") {
+        } else if let Some(g) = check.strip_prefix("shipm.global.").or(during(check).map(|(_, g)| g)) {
             f.globals.iter().find(|p| p.name == g).map(global)
         } else {
             check.strip_prefix("shipm.param.").or(check.strip_prefix("shipm.cursor.")).and_then(labelled)
@@ -948,6 +958,12 @@ fn is_hang(end: &str) -> bool {
 /// Whether a harness input is an argument of the call itself.
 fn is_argument(name: &str) -> bool {
     name.starts_with("shipm_in_") || name.starts_with("shipm_end_")
+}
+
+/// The outside function and the global variable of a check on what the one
+/// could see in the other: `shipm.during.flash.unlocked`.
+fn during(check: &str) -> Option<(&str, &str)> {
+    check.strip_prefix("shipm.during.")?.split_once('.')
 }
 
 /// Whether a check is about memory that also has a value before the call.

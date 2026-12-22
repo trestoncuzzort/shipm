@@ -1,0 +1,4 @@
+tries = "counts on memcmp giving the difference of two bytes, which some of glibc's do not"
+function = "low_byte"
+outcome = ["unknown"]
+cflags = "-std=gnu11"

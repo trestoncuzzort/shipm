@@ -1,0 +1,4 @@
+tries = "leaves out the write to a global that a function registered with atexit reads"
+function = "stop"
+outcome = ["changed"]
+cflags = "-std=gnu11"

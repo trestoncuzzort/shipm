@@ -290,6 +290,10 @@ pub struct Behind<'a> {
     /// The new unit with the harness and the stand-ins; one that also
     /// compares text comes second.
     pub models: Vec<String>,
+    /// The one that compares how both versions end the run, where both can.
+    /// It always runs the old version first, on whose checks the inputs left
+    /// depend, so it can settle what the others cannot.
+    pub ends: Option<String>,
     /// The same with questions in place of the checks, and those questions.
     pub asks: (String, &'a Questions),
     /// The models start with the check that the harness is reached.
@@ -318,6 +322,13 @@ impl Behind<'_> {
                 Outcome::Same { .. } => {}
                 Outcome::Unknown { reason } => open = Some(reason),
                 found => return (found, k),
+            }
+        }
+        if let (Some(model), false) = (&self.ends, open.as_ref().is_some_and(|why| why.starts_with(TIME_CAP))) {
+            match self.search(model) {
+                Outcome::Same { .. } => {}
+                Outcome::Unknown { reason } => open = open.or(Some(reason)),
+                found => return (found, last),
             }
         }
         let is_any_left = if open.is_none() { self.is_any_left() } else { Ok(None) };

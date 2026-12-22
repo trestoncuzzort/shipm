@@ -115,6 +115,48 @@ pub fn undeclared_arguments(program: &[Function], outside: &[String], declared: 
     Some(format!("outside function {name} is declared without its parameters, so what it is given is not compared"))
 }
 
+/// What outside code could find changed when a version calls it.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Written {
+    /// The file-scope variables, as the source names them, that a version may
+    /// assign to or write through a pointer.
+    pub variables: BTreeSet<String>,
+    /// A version may write through a pointer, which is also how it sets errno.
+    pub stores: bool,
+}
+
+/// What either version may write. Both start from the same values, and the
+/// stand-ins write nothing: any other variable holds the same in both
+/// throughout.
+pub fn written(program: &[Function], known: &Known) -> Written {
+    let names = Given::of(known);
+    let by_name: BTreeMap<&str, &Function> =
+        program.iter().filter(|f| f.has_body).map(|f| (f.name.as_str(), f)).collect();
+    let entry = known.tag.apply(ENTRY);
+    let reached = reached_from(&by_name, vec![entry.as_str()]);
+    let mut all = Written::default();
+    for suffix in [Version::New, Version::Old].map(|version| names.suffix(version)) {
+        let run = || by_name.values().filter(|f| f.name.ends_with(suffix) && reached.contains(f.name.as_str()));
+        let stores = run().any(|f| may_store(f, &by_name, known, &names));
+        let assigned = run().flat_map(|f| &f.sets);
+        let pointed = run().chain(by_name.get("__CPROVER_initialize")).flat_map(|f| &f.addresses).filter(|_| stores);
+        all.variables.extend(assigned.chain(pointed).filter(|v| !v.contains("::")).map(|v| source_name(v, suffix)));
+        all.stores |= stores;
+    }
+    all
+}
+
+/// Whether `f` writes through a pointer, or hands one to code that may.
+fn may_store(f: &Function, by_name: &BTreeMap<&str, &Function>, known: &Known, names: &Given) -> bool {
+    let writes = |callee: &String| {
+        !by_name.contains_key(callee.as_str())
+            && !known.stand_ins.contains(callee)
+            && !callee.starts_with(&names.harness)
+            && !writes_nothing(callee)
+    };
+    f.stores || f.calls.iter().any(writes)
+}
+
 /// Why a program in which no difference was found may still hold one: a
 /// variable that is not among the `compared` ones may be changed, or may hold
 /// another value than the one it starts with.
@@ -149,15 +191,7 @@ pub fn unseen(
         let constant = |v: &str| variables.constant.contains(&source_name(v, suffix));
         let own: Vec<&Function> = by_name.values().copied().filter(|f| f.name.ends_with(suffix)).collect();
         let run: Vec<&Function> = own.iter().copied().filter(|f| reached.contains(f.name.as_str())).collect();
-        let stores = |f: &&Function| {
-            let writes = |callee: &String| {
-                !by_name.contains_key(callee.as_str())
-                    && !known.stand_ins.contains(callee)
-                    && !callee.starts_with(&names.harness)
-                    && !writes_nothing(callee)
-            };
-            f.stores || f.calls.iter().any(writes)
-        };
+        let stores = |f: &&Function| may_store(f, &by_name, known, &names);
         // An address that a version takes anywhere may be what it writes
         // through; so may one that a pointer it reaches starts with.
         let handed = |f: &Function| -> Vec<String> {

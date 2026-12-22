@@ -1,0 +1,4 @@
+tries = "locks before a call with arguments after ..., which then finds the store locked"
+function = "flash"
+outcome = ["conditional"]
+cflags = "-std=gnu11"

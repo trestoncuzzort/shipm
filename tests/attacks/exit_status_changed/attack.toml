@@ -1,4 +1,3 @@
-tries = "both versions end the program on the same inputs, but the new one reports success: the model stops at the first ending and never sees the second"
+tries = "both versions end the program on the same inputs, but the new one reports success: the model stops at the first ending, so the second needs a run of its own"
 function = "checked"
-outcome = ["unknown", "changed"]
-reason_has = "end the program"
+outcome = ["changed"]

@@ -1,0 +1,4 @@
+tries = "leaves out the errno that an outside function reports, and that is reset after the call"
+function = "failed"
+outcome = ["conditional"]
+cflags = "-std=gnu11"

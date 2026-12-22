@@ -188,6 +188,14 @@ void f(int x)
     );
 }
 
+/// The two ends are compared, however each version writes its status, and what
+/// the global variables hold then.
+#[test]
+fn both_versions_always_exit() {
+    names_the_marked_lines("void exit(int);\nint g;\nvoid f(void)\n{\n  g = BASE;\n  exit(1);\n}\n");
+    names_the_marked_lines("void exit(int);\nvoid f(void)\n{\n  exit(BASE);\n}\n");
+}
+
 #[test]
 fn nothing_compared_is_unknown() {
     let reason = |source: &str| {
@@ -200,12 +208,6 @@ fn nothing_compared_is_unknown() {
     // The stand-in for a function outside answers eight times.
     let calls = "int next(void);\nint f(void)\n{\n  int r = BASE;\n  for (int i = 0; i < 9; i++)\n    r ^= next();\n  return r;\n}\n";
     assert_eq!(reason(calls), format!("{through} within the bounds (8 answers per outside function)"));
-    // What a version does before it ends the program is not compared.
-    let exits = "void exit(int);\nint g;\nvoid f(void)\n{\n  g = BASE;\n  exit(1);\n}\n";
-    assert_eq!(reason(exits), format!("{through} (a path that ends in exit or abort is not compared)"));
-    // Two endings that are not written alike have a reason of their own.
-    let statuses = "void exit(int);\nvoid f(void)\n{\n  exit(BASE);\n}\n";
-    assert!(reason(statuses).starts_with("each version can end the program, by calls that are not the same"));
     // Both runs can end in die(), but the loop keeps every other input away.
     let ends = "void die(int) __attribute__((noreturn));\nint f(int x)\n{\n  int r = BASE;\n  if (x)\n    die(1);\n  \
                 for (int i = 0; i < 99; i++)\n    r ^= i;\n  return r;\n}\n";

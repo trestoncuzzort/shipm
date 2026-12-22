@@ -1,0 +1,4 @@
+tries = "ends with the statuses 1 and 2 as before, each where the other was"
+function = "check"
+outcome = ["changed"]
+cflags = "-std=gnu11"

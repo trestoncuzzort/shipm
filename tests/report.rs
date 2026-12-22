@@ -620,6 +620,23 @@ fn one_finding_can_never_fill_the_report() {
 }
 
 #[test]
+fn what_outside_code_could_see_says_when() {
+    let mut f = differing(vec![differs("shipm.during.flash.unlocked", "01000000", "00000000")]);
+    f.globals = vec![variable("unlocked", "int", "int")];
+    let (line, details) = entry_and_details(f);
+    assert!(line.contains("the global `unlocked` during a call to `flash()` differs"), "{line}");
+    assert!(line.contains("`unlocked` is `1` in the old version, `0` in the new one"), "{line}");
+    assert!(!details.contains("shipm.during"), "{details}");
+}
+
+#[test]
+fn two_ends_read_with_their_status() {
+    let (line, _) = entry_and_details(differing(vec![differs("shipm.end", "exit(2)", "quit(1)")]));
+    assert!(line.contains("how the run ends differs"), "{line}");
+    assert!(line.contains("the old version stops in `exit(2)`, the new one stops in `quit(1)`"), "{line}");
+}
+
+#[test]
 fn large_floats_stay_short() {
     assert_eq!(decode(&hex::encode(f64::MAX.to_le_bytes()), "double"), "1.7976931348623157e308");
     assert_eq!(decode(&hex::encode((-1.5e-30f32).to_le_bytes()), "float"), "-1.5e-30");

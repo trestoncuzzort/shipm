@@ -1,0 +1,4 @@
+tries = "leaves out the write to a global that an outside function sees, and that is overwritten after the call"
+function = "write_page"
+outcome = ["conditional"]
+cflags = "-std=gnu11"

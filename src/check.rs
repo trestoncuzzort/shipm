@@ -37,10 +37,12 @@ use crate::facts::{self, Enums};
 use crate::flags::{another_compiler, Flags};
 use crate::git::{ChangedFile, CheckoutFiles, Repo, Sources, TempWorktree};
 use crate::harness::{self, Bounds, Global, Plan};
+use crate::library::{self, Uses};
 use crate::model::{
     CFunction, ChangeStatus, ChangedFunction, FileChange, FunctionChange, InputValue, LineRange, Outcome, Unsupported,
 };
 use crate::names::{Tag, NEW_SUFFIX, OLD_SUFFIX};
+use crate::observed;
 use crate::others;
 use crate::parsed::ParsedUnit;
 use crate::probe::{self, Probe};
@@ -503,7 +505,7 @@ impl HitBounds {
         }
         let through = "nothing was compared: no input gets through both versions";
         match bounds.is_empty() {
-            true => format!("{through} (a path that ends in exit or abort is not compared)"),
+            true => through.into(),
             false => format!("{through} within the bounds ({})", bounds.join(", ")),
         }
     }
@@ -709,7 +711,10 @@ impl Run<'_> {
         // does it say anything when the model checker took a type for
         // something else than gcc does.
         if found_nothing(&compared.outcome) {
-            let unseen = self.unseen_change(&change.path, name, &old, &new).map(|why| shorten(&why));
+            let unseen = || self.unseen_change(&change.path, name, &old, &new).map(|why| shorten(&why));
+            let unseen = endings::unseen(name, &old.unit, &new.unit)
+                .or_else(|| observed::unseen(name, &old.unit, &new.unit).unwrap_or_else(|e| Some(format!("{e:#}"))))
+                .or_else(unseen);
             let why = unseen.or_else(|| {
                 // A finding was replayed on what gcc compiles. That there is
                 // none rests on the model checker's reading of the code.
@@ -1028,10 +1033,23 @@ impl Run<'_> {
         }
         known.stand_ins = outside.iter().cloned().collect();
         let declared = [&old.no_return, &new.no_return];
+        // What a call shows of the variables neither version writes is the
+        // same in both, and comparing it takes the model checker long.
+        let written = audit::written(&program, &known);
+        let is_shown = |g: &&Global| tracked.contains(&g.name.as_str()) && written.variables.contains(&g.name);
+        let shown: Vec<Global> = globals.iter().filter(is_shown).cloned().collect();
+        let shows_errno = errno && written.stores;
+        let uses = Uses::of(old_unit, name)?.and(Uses::of(new_unit, name)?);
+        let open = library::open(&undefined, uses);
+        known.stand_ins.extend(open.names.iter().cloned());
         let model_stand_ins = StandIns::new(&outside, &new.prototypes, bounds, types, declared)
             .and_then(|all| all.with_more(calls.with(), &new.prototypes, types));
         let model_stand_ins = match model_stand_ins {
-            Ok(stand_ins) => stand_ins.with_assert(asserts).with_endings(all_endings),
+            Ok(stand_ins) => stand_ins
+                .with_assert(asserts)
+                .with_endings(all_endings)
+                .showing(&shown, shows_errno, types)
+                .with_library(open, ends_runs),
             Err(u) => return Ok(Compared::unknown(format!("unsupported: {}", u.0))),
         };
 
@@ -1047,7 +1065,7 @@ impl Run<'_> {
                         stand_ins: &dyn Fn(&ParsedUnit) -> Result<StandIns, Unsupported>| {
             let text = |unit: &ParsedUnit, text: &str, plan: &Plan, side: Side| {
                 let endings = if side == Side::Old { &old_endings } else { &new_endings };
-                let stand_ins = stand_ins(unit)?.with_assert(asserts).with_endings(endings.clone());
+                let stand_ins = stand_ins(unit)?.with_assert(asserts).with_endings(endings.clone()).in_program_of(side);
                 let generated = format!("{}{}", plan.clone().with_errno(errno).replay(side), stand_ins.replay());
                 Ok(format!("{text}{}", tag.apply(&generated)))
             };
@@ -1063,11 +1081,9 @@ impl Run<'_> {
         let stand_ins = programs("stand-ins", [&replayed[0], &replayed[1]], errno, &|unit| {
             let used = unit.unit.names_used(name);
             let outside: Vec<String> = outside.iter().filter(|n| used.contains(*n)).cloned().collect();
-            StandIns::new(&outside, &unit.prototypes, bounds, &unit.types, [&unit.no_return; 2])?.with_more(
-                calls.with(),
-                &unit.prototypes,
-                &unit.types,
-            )
+            let stand_ins = StandIns::new(&outside, &unit.prototypes, bounds, &unit.types, [&unit.no_return; 2])?;
+            let stand_ins = stand_ins.with_more(calls.with(), &unit.prototypes, &unit.types)?;
+            Ok(stand_ins.showing(&shown, shows_errno, &unit.types))
         });
         let run = |programs: &Programs, inputs: &[InputValue], side: Side| {
             let bin = programs.get(side, REPLAY_BUILD_CAP.min(left()))?;
@@ -1095,7 +1111,7 @@ impl Run<'_> {
         // or memory cap where a small one finishes in seconds.
         // One link for each generated text, not for each bound.
         let mut hit = HitBounds::default();
-        let mut search = |stand_in_text: &str| -> Outcome {
+        let mut search = |harness_text: &str, stand_in_text: &str, full: bool| -> Outcome {
             let generated = format!("{harness_text}{stand_in_text}");
             if generated != linked {
                 match link([&old_model, &new_model], &generated, &known) {
@@ -1114,8 +1130,10 @@ impl Run<'_> {
                 if has_constructors && !found.timed_out && !found.take_started() {
                     return Ok(Outcome::Unknown { reason: NEVER_STARTED.into() });
                 }
-                hit = HitBounds::of(&found, &bounds_now);
-                match settle(&found, &replays, crash_doubt.as_deref(), unwind == bounds.unwind) {
+                if full {
+                    hit = HitBounds::of(&found, &bounds_now);
+                }
+                match settle(&found, &replays, crash_doubt.as_deref(), full && unwind == bounds.unwind) {
                     // A replay the cap cut short says nothing more than that.
                     Outcome::Unknown { .. } if left().is_zero() => time_cap(),
                     outcome => Ok(outcome),
@@ -1125,10 +1143,28 @@ impl Run<'_> {
         // Text last, and only when nothing else differs: it is the costliest
         // thing to compare and shows the least, a conditional difference.
         let mut stand_in_text = model_stand_ins.without_text().model();
-        let mut outcome = search(&stand_in_text);
+        let mut outcome = search(&harness_text, &stand_in_text, true);
         if matches!(outcome, Outcome::Same { .. }) && model_stand_ins.take_text() {
             stand_in_text = model_stand_ins.model();
-            outcome = search(&stand_in_text);
+            outcome = search(&harness_text, &stand_in_text, true);
+        }
+        // Then the inputs on which both versions end their run. What passes a
+        // bound was looked at above.
+        let versions = [
+            Version { unit: old_unit, endings: &old_endings, no_return: &old.no_return },
+            Version { unit: new_unit, endings: &new_endings, no_return: &new.no_return },
+        ];
+        let ends = versions.iter().all(|v| endings::can_end(name, v)).then(|| {
+            let harness = if has_constructors { plan.clone().after_constructors().ends() } else { plan.ends() };
+            (harness, model_stand_ins.clone().comparing_ends().model())
+        });
+        if let (Outcome::Same { bounded, .. }, Some((harness, stand_ins))) = (&outcome, &ends) {
+            match search(harness, stand_ins, false) {
+                Outcome::Same { bounded: cut, .. } => {
+                    outcome = Outcome::Same { bounded: *bounded || cut, reason: None };
+                }
+                found => outcome = found,
+            }
         }
         // The same runs with questions in place of the checks. Text takes no
         // part in what is reached, and costs the most.
@@ -1144,13 +1180,15 @@ impl Run<'_> {
                 texts.push(model_stand_ins.model());
             }
             let questions = Questions::none(&new_model);
-            let model = |text: &String| tell(&format!("{new_model}{}", tag.apply(&format!("{harness_text}{text}"))));
+            let model =
+                |harness: &str, text: &str| tell(&format!("{new_model}{}", tag.apply(&format!("{harness}{text}"))));
             let behind = Behind {
                 tc: &self.tc,
                 dir: &model_dir,
                 known: &known,
                 old_model: &enums[0].tell(&old_model),
-                models: texts.iter().map(model).collect(),
+                models: texts.iter().map(|text| model(&harness_text, text)).collect(),
+                ends: ends.as_ref().map(|(harness, text)| model(harness, text)),
                 asks: (asking(&questions), &questions),
                 has_constructors,
                 bounds: hit.within,
@@ -1179,13 +1217,6 @@ impl Run<'_> {
         }
         if let Some(why) = uncompared {
             outcome = variadic::hold_back(outcome, why);
-        }
-        if let Outcome::Same { .. } = outcome {
-            let old = Version { unit: old_unit, endings: &old_endings, no_return: &old.no_return };
-            let new = Version { unit: new_unit, endings: &new_endings, no_return: &new.no_return };
-            if let Some(reason) = endings::unseen(name, &old, &new) {
-                outcome = Outcome::Unknown { reason };
-            }
         }
         if found_nothing(&outcome) {
             let open = self.open_order(name, [old, new], &model_dir, left());
