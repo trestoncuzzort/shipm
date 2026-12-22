@@ -87,9 +87,27 @@ impl PullRequest {
         self.check_range("HEAD~1..HEAD")
     }
 
+    /// [`PullRequest::check`] with a compile database, beside the repository,
+    /// that compiles each file with each command given for it.
+    pub fn check_built(&self, builds: &[(&str, &str)]) -> Run {
+        self.commit();
+        let repo = self.repo().canonicalize().unwrap();
+        let entry = |(file, build): &(&str, &str)| {
+            let command = format!("{build} -o x.o -c {file}");
+            serde_json::json!({ "directory": repo, "file": file, "command": command })
+        };
+        let db = self.dir.path().join("compile_commands.json");
+        fs::write(&db, Value::from(builds.iter().map(entry).collect::<Vec<_>>()).to_string()).unwrap();
+        self.check_with("HEAD~1..HEAD", &["--compile-commands", db.to_str().unwrap()])
+    }
+
     pub fn check_range(&self, range: &str) -> Run {
+        self.check_with(range, &["--cflags", "-std=c11"])
+    }
+
+    fn check_with(&self, range: &str, build: &[&str]) -> Run {
         let mut cmd = Command::new(super::SHIPM);
-        cmd.args(["check", range, "--cflags", "-std=c11", "--repo"]).arg(self.repo());
+        cmd.args(["check", range]).args(build).arg("--repo").arg(self.repo());
         cmd.arg("--out").arg(self.dir.path().join("out"));
         cmd.envs([("GIT_CONFIG_GLOBAL", "/dev/null"), ("GIT_CONFIG_NOSYSTEM", "1")]);
         cmd.envs(self.env.iter().map(|(k, v)| (k, v)));
@@ -136,6 +154,12 @@ impl Run {
 
     pub fn reason(&self, name: &str) -> &str {
         self.function(name)["outcome"]["reason"].as_str().unwrap_or_default()
+    }
+
+    /// Every unchecked file, as (path, reason).
+    pub fn all_unchecked(&self) -> Vec<(&str, &str)> {
+        let files = self.receipt["unchecked_files"].as_array().unwrap();
+        files.iter().map(|f| (f["path"].as_str().unwrap(), f["reason"].as_str().unwrap())).collect()
     }
 
     /// The reason the one unchecked file, `path`, is listed with.

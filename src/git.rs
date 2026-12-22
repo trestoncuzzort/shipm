@@ -7,8 +7,9 @@
 //! request's own. So every git command goes through [`Git`], which turns
 //! them all off.
 
+use std::fs::{self, File};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use anyhow::{bail, Context, Result};
 
@@ -75,6 +76,11 @@ impl Git {
     }
 
     fn bytes(&self, args: &[&str]) -> Result<Vec<u8>> {
+        self.run(args, None, Stdio::null())
+    }
+
+    /// Runs git, with `index` in place of the repository's own index.
+    fn run(&self, args: &[&str], index: Option<&Path>, stdin: Stdio) -> Result<Vec<u8>> {
         let out = Command::new("git")
             .arg("-C")
             .arg(&self.dir)
@@ -82,6 +88,8 @@ impl Git {
             .args(&self.off)
             .args(args)
             .envs([EMPTY, FALSE])
+            .envs(index.map(|index| ("GIT_INDEX_FILE", index)))
+            .stdin(stdin)
             .output()
             .context("running git (is it installed?)")?;
         if !out.status.success() {
@@ -185,6 +193,48 @@ impl Repo {
         let mut files: Vec<String> = out.split('\0').filter(|p| !p.is_empty()).map(str::to_string).collect();
         files.sort();
         Ok(files)
+    }
+
+    /// Every path the range touches, sorted, a renamed file by both names.
+    pub fn changed_paths(&self, base: &str, head: &str) -> Result<Vec<String>> {
+        let out = self.git.text(&["diff", "--name-only", "--no-renames", "-z", "--no-ext-diff", base, head])?;
+        let mut paths: Vec<String> = out.split('\0').filter(|p| !p.is_empty()).map(str::to_string).collect();
+        paths.sort();
+        Ok(paths)
+    }
+
+    /// Every path in a revision, in git's order.
+    pub fn files_at(&self, rev: &str) -> Result<Vec<Vec<u8>>> {
+        let out = self.git.bytes(&["ls-tree", "-r", "-z", "--name-only", "--full-tree", rev])?;
+        Ok(out.split(|b| *b == 0).filter(|p| !p.is_empty()).map(<[u8]>::to_vec).collect())
+    }
+
+    /// The values of the attributes `names` for each of `paths`, as a
+    /// checkout of `rev` applies them. They are read from an index of that
+    /// revision, as a checkout does: an attributes file on disk can itself
+    /// have been rewritten. (`check-attr --source` would need git 2.40.)
+    pub fn attributes(&self, rev: &str, paths: &[Vec<u8>], names: &[&str]) -> Result<Vec<Vec<String>>> {
+        if paths.is_empty() {
+            return Ok(Vec::new());
+        }
+        let dir = tempfile::Builder::new().prefix("shipm-ix-").tempdir()?;
+        let (index, list) = (dir.path().join("index"), dir.path().join("paths"));
+        // The whole tree, and all of it in that one file.
+        let whole = ["core.splitIndex=false", "core.sparseCheckout=false", "index.sparse=false"];
+        let mut args: Vec<&str> = whole.iter().flat_map(|setting| ["-c", setting]).collect();
+        args.extend(["read-tree", rev]);
+        self.git.run(&args, Some(&index), Stdio::null())?;
+        fs::write(&list, paths.join(&0))?;
+        let args = [&["check-attr", "--cached", "--stdin", "-z"], names].concat();
+        let out = self.git.run(&args, Some(&index), File::open(&list)?.into())?;
+        // "<path> <name> <value>" for each, in the order asked.
+        let fields: Vec<&[u8]> = out.split(|b| *b == 0).collect();
+        let values: Vec<String> =
+            fields.as_chunks::<3>().0.iter().map(|[_, _, value]| String::from_utf8_lossy(value).into_owned()).collect();
+        if values.len() != paths.len() * names.len() {
+            bail!("git check-attr gave {} values, not {}", values.len(), paths.len() * names.len());
+        }
+        Ok(values.chunks(names.len()).map(<[String]>::to_vec).collect())
     }
 
     /// What the user's checkout holds: the files git tracks (submodules

@@ -45,6 +45,17 @@ pub fn build_info(db: Option<&CompileDb>, cflags: Option<&str>, repo_relative: &
     }
 }
 
+/// The other ways the database compiles a file whose first one is
+/// [`build_info`]'s: those that do not come to the same flags.
+pub fn other_builds(db: Option<&CompileDb>, cflags: Option<&str>, repo_relative: &str) -> Vec<Flags> {
+    let mut builds = db.map(|d| d.builds_of(repo_relative)).unwrap_or_default();
+    if let Some(cflags) = cflags {
+        let extra = Flags::read(&cflag_words(cflags), Source::User, &str::to_string);
+        builds.iter_mut().for_each(|flags| flags.extend(extra.clone()));
+    }
+    builds.into_iter().skip(1).collect()
+}
+
 /// The words of `--cflags`: each `@file` replaced by the words in it, read
 /// from the current folder, as the shell that ran shipm would.
 fn cflag_words(cflags: &str) -> Vec<String> {
@@ -124,12 +135,27 @@ impl CompileDb {
     }
 
     /// How the database compiles a file, or `None` if it does not. When it
-    /// lists a file more than once, the first entry is used.
+    /// lists a file more than once, this is the first entry.
     pub fn build_of(&self, repo_relative: &str) -> Option<Flags> {
-        let entry = self.entries.iter().find(|e| e.file == repo_relative)?;
+        self.entries.iter().find(|e| e.file == repo_relative).map(|e| self.flags_of(e))
+    }
+
+    /// Every way the database compiles a file, in its order: a program and a
+    /// library can hold the same file, each with flags of its own.
+    fn builds_of(&self, repo_relative: &str) -> Vec<Flags> {
+        let mut builds: Vec<Flags> = Vec::new();
+        for flags in self.entries.iter().filter(|e| e.file == repo_relative).map(|e| self.flags_of(e)) {
+            if !builds.contains(&flags) {
+                builds.push(flags);
+            }
+        }
+        builds
+    }
+
+    fn flags_of(&self, entry: &Entry) -> Flags {
         let (compiler, words) = split_compiler(&entry.args, &entry.directory);
         let flags = Flags::read(words, Source::Build, &|path| self.rewrite(&entry.directory, path));
-        Some(Flags { compiler, ..flags })
+        Flags { compiler, ..flags }
     }
 
     /// A path from the database, made repository-relative when it lies

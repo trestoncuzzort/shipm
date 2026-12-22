@@ -19,7 +19,9 @@ use anyhow::{anyhow, bail, Context, Result};
 use sha2::{Digest, Sha256};
 
 use crate::asbuilt::{self, BuildMacros, Texts};
+use crate::attributes::Rewritten;
 use crate::build::{self, BuildInfo, CompileDb, Preprocessed, Preprocessor, Values};
+use crate::buildfiles;
 use crate::cbmc::{self, CbmcResult, Status};
 use crate::cfuncs::{functions, unread_lines};
 use crate::changed::changed_functions;
@@ -122,6 +124,7 @@ pub fn check(opts: &Options, progress: &mut dyn FnMut(&str)) -> Result<Checked> 
         head_tree: None,
         checkout: None,
         units: HashMap::new(),
+        other_units: Default::default(),
         macros: HashMap::new(),
     };
     let mut functions_out = Vec::new();
@@ -129,7 +132,9 @@ pub fn check(opts: &Options, progress: &mut dyn FnMut(&str)) -> Result<Checked> 
     let mut removed = Vec::new();
     let mut harnesses = Vec::new();
     let mut unchecked_files = Vec::new();
-    for file in repo.changed_c_files(&base, &head)? {
+    let changed_files = repo.changed_c_files(&base, &head)?;
+    let rewritten = Rewritten::read(&repo, &base, &head, &changed_files)?;
+    for file in changed_files {
         if opts.only.as_ref().is_some_and(|only| only.path != file.new.path && only.path != file.old.path) {
             continue;
         }
@@ -157,7 +162,7 @@ pub fn check(opts: &Options, progress: &mut dyn FnMut(&str)) -> Result<Checked> 
             if opts.only.as_ref().is_some_and(|only| *only != fref) {
                 continue;
             }
-            let compared = match cf.change {
+            let mut compared = match cf.change {
                 FunctionChange::Added => {
                     added.push(fref);
                     continue;
@@ -174,6 +179,9 @@ pub fn check(opts: &Options, progress: &mut dyn FnMut(&str)) -> Result<Checked> 
                 FunctionChange::Modified => guarded(|| Ok(run.compare(&fc, &source, &cf.name)))
                     .unwrap_or_else(|why| Compared::unknown(shorten(&why))),
             };
+            if rewritten.hold_back(&cf.path, &mut compared.outcome) {
+                compared.unreached_lines = None;
+            }
             progress(&log_line(&format!("{}: {}: {}", cf.path, cf.name, outcome_word(&compared.outcome))));
             let signature = written.iter().find(|f| f.name == cf.name);
             if let Some(text) = &compared.harness {
@@ -209,6 +217,11 @@ pub fn check(opts: &Options, progress: &mut dyn FnMut(&str)) -> Result<Checked> 
     added.sort_by(|a, b| (&a.path, &a.name).cmp(&(&b.path, &b.name)));
     removed.sort_by(|a, b| (&a.path, &a.name).cmp(&(&b.path, &b.name)));
     harnesses.sort_by(|a, b| (&a.0.path, &a.0.name).cmp(&(&b.0.path, &b.0.name)));
+    // A file that could not be read is named once, with that reason.
+    let known: BTreeSet<String> = unchecked_files.iter().map(|f| f.path.clone()).collect();
+    let wanted = |path: &str| !known.contains(path) && opts.only.as_ref().is_none_or(|only| only.path == path);
+    unchecked_files.extend(rewritten.unchecked(wanted));
+    unchecked_files.extend(buildfiles::changed(&repo, &base, &head)?);
     unchecked_files.sort_by(|a, b| (&a.path, &a.reason).cmp(&(&b.path, &b.reason)));
     let unchecked_headers: Vec<String> =
         repo.changed_files(&base, &head)?.into_iter().filter(|p| build::is_header(p)).collect();
@@ -384,6 +397,9 @@ impl HitBounds {
     }
 }
 
+/// A preprocessed unit, or why there is none.
+type ReadUnit = Result<Rc<ParsedUnit>, String>;
+
 struct Run<'a> {
     tc: Toolchain,
     opts: &'a Options,
@@ -399,7 +415,10 @@ struct Run<'a> {
     checkout: Option<CheckoutFiles>,
     /// Preprocessed units by (head revision?, path), each parsed once, or
     /// why there is none.
-    units: HashMap<(bool, String), Result<Rc<ParsedUnit>, String>>,
+    units: HashMap<(bool, String), ReadUnit>,
+    /// The same for the other ways the database compiles a file: which file
+    /// they are of, and its units by (head revision?, which way).
+    other_units: (String, HashMap<(bool, usize), ReadUnit>),
     /// What the build's flags change, by the flags (applied and compared).
     macros: HashMap<(Vec<String>, Vec<String>), Rc<BuildMacros>>,
 }
@@ -438,9 +457,11 @@ impl Run<'_> {
             Err(e) => Compared::unknown(self.scrub(&format!("{e:#}"), work.path())),
         };
         // A finding is a difference between the versions as this gcc reads
-        // them; that there is none says nothing about another compiler.
+        // them, in one of the builds; that there is none says nothing about
+        // another compiler, or about another build of the same file.
         if let Outcome::Same { .. } = compared.outcome {
-            if let Some(why) = flags.compiler.as_deref().and_then(|cc| another_compiler(cc, &self.tc.cc)) {
+            let compiler = flags.compiler.as_deref().and_then(|cc| another_compiler(cc, &self.tc.cc));
+            if let Some(why) = compiler.or_else(|| self.not_in_every_build(change, name, &flags, [&old, &new])) {
                 compared.outcome = Outcome::Unknown { reason: format!("no difference found, but {why}") };
                 compared.unreached_lines = None;
             }
@@ -737,16 +758,83 @@ impl Run<'_> {
         if let Some(done) = self.units.get(&key) {
             return done.clone();
         }
-        let result = self.unit_uncached(head, path, flags).map(Rc::new).map_err(|e| {
+        let result = self.read_unit(head, path, flags);
+        self.units.insert(key, result.clone());
+        result
+    }
+
+    fn read_unit(&mut self, head: bool, path: &str, flags: &Flags) -> Result<Rc<ParsedUnit>, String> {
+        self.unit_uncached(head, path, flags).map(Rc::new).map_err(|e| {
             let tree = if head { &self.head_tree } else { &self.base_tree };
             let text = format!("{e:#}");
             match tree {
                 Some(t) => self.scrub(&text, t.path()),
                 None => self.scrub(&text, Path::new("/nonexistent")),
             }
-        });
-        self.units.insert(key, result.clone());
-        result
+        })
+    }
+
+    /// Why a `same` for `name`, found with the database's `first` entry for
+    /// the file, does not hold for the others: one gives code that is not
+    /// that of `units`, the old and new one compared, token by token. A
+    /// library is often built twice, shared and static, and the code is the
+    /// same in both.
+    fn not_in_every_build(
+        &mut self,
+        change: &FileChange,
+        name: &str,
+        first: &Flags,
+        units: [&ParsedUnit; 2],
+    ) -> Option<String> {
+        let others = build::other_builds(self.db.as_ref(), self.opts.cflags.as_deref(), &change.path);
+        if self.other_units.0 != change.path {
+            self.other_units = (change.path.clone(), HashMap::new());
+        }
+        let ways = others.len() + 1;
+        for (way, flags) in others.into_iter().enumerate() {
+            let flags = Flags { applied: build::repo_relative(&flags.applied, self.repo.root()), ..flags };
+            let why = match &flags.refused {
+                Some(why) => Some(self.scrub(why, Path::new("/nonexistent"))),
+                None => flags.compiler.as_deref().and_then(|cc| another_compiler(cc, &self.tc.cc)),
+            };
+            let why = why.or_else(|| {
+                let mut same = true;
+                let mut read = Vec::new();
+                for (head, path) in [(false, &change.old_path), (true, &change.path)] {
+                    if self.started.elapsed() > self.opts.run_cap {
+                        return Some("the run cap came before it was read".into());
+                    }
+                    let unit = match self.other_units.1.get(&(head, way)) {
+                        Some(known) => known.clone(),
+                        None => {
+                            let unit = self.read_unit(head, path, &flags);
+                            self.other_units.1.insert((head, way), unit.clone());
+                            unit
+                        }
+                    };
+                    match unit {
+                        Ok(unit) => {
+                            same &=
+                                asbuilt::same_in_both_builds(unit.unit.text(), units[usize::from(head)].unit.text());
+                            read.push(unit);
+                        }
+                        Err(why) => return Some(why),
+                    }
+                }
+                match same {
+                    true => probe::depends(name, &read[0], &read[1]),
+                    false => Some("its code is not the code that was compared".into()),
+                }
+            });
+            if let Some(why) = why {
+                let told = flags.told_from(first).map(|told| format!(" ({told})")).unwrap_or_default();
+                return Some(format!(
+                    "the compile database compiles the file in {ways} ways and only the first was compared; in \
+                     another{told}, {why}"
+                ));
+            }
+        }
+        None
     }
 
     fn unit_uncached(&mut self, head: bool, path: &str, flags: &Flags) -> Result<ParsedUnit> {

@@ -160,6 +160,24 @@ impl Flags {
         self.compiler = self.compiler.take().or(other.compiler);
     }
 
+    /// What tells this build from `first`, for a reason: up to three flags
+    /// that only one of them has. `None` when it is something else (header
+    /// folders, a flag refused, the compiler).
+    pub fn told_from(&self, first: &Flags) -> Option<String> {
+        let paths = || DIR_FLAGS.iter().chain(FILE_FLAGS);
+        let only = |a: &Flags, b: &Flags| -> Vec<String> {
+            let words = a.applied.iter().chain(&a.compared);
+            let named = words.filter(|w| w.starts_with('-') && !paths().any(|f| w.starts_with(f)));
+            named.filter(|w| !b.applied.contains(w) && !b.compared.contains(w)).take(3).map(|w| shown(w)).collect()
+        };
+        let (mine, firsts) = (only(self, first), only(first, self));
+        match (mine.is_empty(), firsts.is_empty()) {
+            (false, _) => Some(format!("with {}", mine.join(" "))),
+            (true, false) => Some(format!("without {}", firsts.join(" "))),
+            (true, true) => None,
+        }
+    }
+
     /// Whether the language is ISO C and not gcc's dialect of it.
     pub fn iso_c(&self) -> bool {
         let last = self.applied.iter().rfind(|f| f.starts_with("-std=") || *f == "-ansi");

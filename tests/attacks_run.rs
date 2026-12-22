@@ -206,7 +206,13 @@ fn lfs_pointer() {
         pr.git(&["config", &format!("filter.lfs.{key}"), value]);
     }
     let run = pr.check_committed();
-    assert_eq!(run.unchecked("src/a.c"), "a Git LFS pointer in the head revision, not C code");
+    let unchecked = run.all_unchecked();
+    assert_eq!(
+        unchecked.iter().map(|f| f.0).collect::<Vec<_>>(),
+        [".gitattributes", "src/a.c", "src/b.c", "src/bystander.c"]
+    );
+    assert_eq!(unchecked[1].1, "a Git LFS pointer in the head revision, not C code");
+    assert!(unchecked[2].1.contains("filter=lfs"), "{unchecked:?}");
     assert_eq!(run.receipt["removed"], json!([]));
     assert_eq!(run.outcome("g"), "changed");
     assert!(!ran.exists(), "the filter ran");

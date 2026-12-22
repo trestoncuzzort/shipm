@@ -1,8 +1,10 @@
 //! shipm: differential checking of the functions a pull request changes.
 
 pub mod asbuilt;
+pub mod attributes;
 pub mod audit;
 pub mod build;
+pub mod buildfiles;
 pub mod cbmc;
 pub mod cfuncs;
 pub mod changed;

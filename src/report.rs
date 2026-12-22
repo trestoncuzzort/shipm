@@ -4,6 +4,7 @@
 
 use std::fmt::Write as _;
 
+use crate::buildfiles::is_build_file;
 use crate::ctypes::{classify, is_unsigned, Kind};
 use crate::endings::ENDINGS;
 use crate::model::{InputValue, Outcome};
@@ -30,10 +31,16 @@ pub fn markdown(r: &Receipt) -> String {
     }
     let summary = if counts.is_empty() { "no function in a `.c` file changed".to_string() } else { counts.join(", ") };
     let mut unchecked = Vec::new();
-    match r.unchecked_files.len() {
+    let builds = r.unchecked_files.iter().filter(|f| is_build_file(&f.path)).count();
+    match r.unchecked_files.len() - builds {
         0 => {}
         1 => unchecked.push("1 file not fully checked".to_string()),
         n => unchecked.push(format!("{n} files not fully checked")),
+    }
+    match builds {
+        0 => {}
+        1 => unchecked.push("1 changed build file not checked".to_string()),
+        n => unchecked.push(format!("{n} changed build files not checked")),
     }
     match r.unchecked_headers.len() {
         0 => {}

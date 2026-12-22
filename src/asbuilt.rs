@@ -788,6 +788,33 @@ fn same_tokens(a: &str, b: &str) -> bool {
     tokens_with_marks(a).map(|t| t.text).eq(tokens_with_marks(b).map(|t| t.text))
 }
 
+/// Whether two builds of one file compile the same code: the same tokens, but
+/// for `__attribute__((visibility("...")))`, which says what a shared library
+/// exports and nothing about what a function does.
+pub(crate) fn same_in_both_builds(a: &str, b: &str) -> bool {
+    let read = |text| {
+        let all: Vec<Token> = tokens_with_marks(text).collect();
+        let mut kept = Vec::new();
+        let mut at = 0;
+        while at < all.len() {
+            let words = all[at..].iter().take(9).map(|t| t.text).collect::<Vec<_>>();
+            match words[..] {
+                ["__attribute__", "(", "(", "visibility" | "__visibility__", "(", level, ")", ")", ")"]
+                    if level.starts_with('"') =>
+                {
+                    at += words.len();
+                }
+                _ => {
+                    kept.push(words[0]);
+                    at += 1;
+                }
+            }
+        }
+        kept
+    };
+    read(a) == read(b)
+}
+
 /// `source` with its comments blanked, line for line.
 fn without_comments(source: &str) -> String {
     let mut out = String::with_capacity(source.len());
