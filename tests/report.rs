@@ -231,3 +231,42 @@ fn a_call_that_does_not_return_reads_as_stopping() {
         "{text}"
     );
 }
+
+#[test]
+fn a_file_name_cannot_leave_its_code_span() {
+    // git allows a carriage return in a file name, and two of them end a
+    // Markdown paragraph, with the code span around the name.
+    let mut r = receipt(vec![function("f", Outcome::Unknown { reason: "a\r# heading \u{202e}emas".into() })]);
+    r.functions[0].path = "src/a\r\r<img src=x>.c".into();
+    let text = markdown(&r);
+    assert!(!text.contains('\r') && !text.contains('\u{202e}'), "{text}");
+    assert!(text.contains("- `f` in `src/a / <img src=x>.c`: a / # heading \u{fffd}emas."), "{text}");
+    // An empty name must not leave two backticks that a later text closes.
+    r.functions[0].name = String::new();
+    r.functions[0].path = "x``<img src=x>".into();
+    assert!(markdown(&r).contains("- ` ` in ```x``<img src=x>```: "), "{}", markdown(&r));
+}
+
+#[test]
+fn text_from_tools_makes_no_link_and_no_formula() {
+    let reason = "see https://a.example (www.b.example) #12 GH-12 o/r#5 me@c.example 0123abc $x$ but #include x";
+    let text = markdown(&receipt(vec![function("f", Outcome::Unknown { reason: reason.into() })]));
+    assert!(
+        text.contains(
+            "see `https://a.example` `(www.b.example)` `#12` `GH-12` `o/r#5` `me@c.example` `0123abc` `$x$` but \
+             #include x."
+        ),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_name_that_is_not_plain_c_stands_in_a_code_span() {
+    let checks = ["shipm.param.<b>", "shipm.global.@octocat"];
+    let input = InputValue { name: "shipm_in_0".into(), bytes_hex: "00`<i>".into() };
+    let mut f = function("f", changed(&checks, vec![input], None, None));
+    f.parameters[0].name = "`<u>".into();
+    let text = markdown(&receipt(vec![f]));
+    assert!(text.contains("the buffer behind `<b>` and the global `@octocat` differ for "), "{text}");
+    assert!(text.contains("- `` `<u> `` = ``0x00`<i>``"), "{text}");
+}

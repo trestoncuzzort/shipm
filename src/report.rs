@@ -9,7 +9,7 @@ use crate::model::{InputValue, Outcome};
 use crate::receipt::{FunctionReceipt, Receipt};
 
 /// Outcome words in the order the report lists them, most serious first.
-const ORDER: &[&str] = &["new_crash", "changed", "both_misbehave", "conditional", "unknown", "same"];
+pub const ORDER: &[&str] = &["new_crash", "changed", "both_misbehave", "conditional", "unknown", "same"];
 
 pub fn markdown(r: &Receipt) -> String {
     let mut s = String::new();
@@ -84,7 +84,8 @@ pub fn markdown(r: &Receipt) -> String {
     for limit in &r.limits {
         let _ = writeln!(s, "- {limit}");
     }
-    let _ = writeln!(s, "\nshipm {}, CBMC {}, {}.\n</details>", r.tools.shipm, r.tools.cbmc, r.tools.cc);
+    let t = &r.tools;
+    let _ = writeln!(s, "\nshipm {}, CBMC {}, {}.\n</details>", plain(&t.shipm), plain(&t.cbmc), plain(&t.cc));
     s
 }
 
@@ -100,43 +101,80 @@ fn section(s: &mut String, r: &Receipt, title: &str, word: &str) {
 }
 
 /// `text` on one line: its lines joined with " / ", so text from a tool
-/// never starts a list item or a heading of its own.
+/// never starts a list item or a heading of its own. A carriage return alone
+/// ends a line in Markdown too, and git allows one in a file name: two of
+/// them would end the paragraph, and with it any code span around the name.
+/// Characters that hide or reorder text are shown as U+FFFD.
 fn one_line(text: &str) -> String {
-    let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
-    lines.join(" / ")
+    let lines: Vec<&str> = text.split(['\n', '\r']).map(str::trim).filter(|l| !l.is_empty()).collect();
+    let shown = |c: char| match c {
+        '\t' => ' ',
+        '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}' => '\u{fffd}',
+        c if c.is_control() => '\u{fffd}',
+        c => c,
+    };
+    lines.join(" / ").chars().map(shown).collect()
 }
 
 /// Text from a tool (a compiler's error, CBMC's words), safe in running
 /// Markdown: on one line, every character that could start markup escaped,
-/// and each `@name` in a code span, where GitHub mentions nobody.
+/// and each word GitHub would turn into a mention, a link or a formula in a
+/// code span, where it stays text.
 fn plain(text: &str) -> String {
-    let text = one_line(text);
-    let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        let mention = |c: &char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '/');
-        match c {
-            '@' if chars.peek().is_some_and(mention) => {
-                let mut name = String::from("@");
-                while let Some(n) = chars.next_if(mention) {
-                    name.push(n);
+    let mut out = String::new();
+    for word in one_line(text).split_inclusive(' ') {
+        let (word, space) = word.strip_suffix(' ').map_or((word, ""), |w| (w, " "));
+        if is_live(word) {
+            out.push_str(&code(word));
+        } else {
+            for c in word.chars() {
+                if matches!(c, '\\' | '`' | '*' | '_' | '[' | ']' | '<' | '>' | '|' | '~' | '&') {
+                    out.push('\\');
                 }
-                out.push_str(&code(&name));
-            }
-            '\\' | '`' | '*' | '_' | '[' | ']' | '<' | '>' | '|' | '~' | '&' => {
-                out.push('\\');
                 out.push(c);
             }
-            _ => out.push(c),
         }
+        out.push_str(space);
     }
     out
 }
 
+/// Whether GitHub gives `word` a meaning no backslash takes away: `@name`,
+/// an address, `#12` and `GH-12`, a commit's hash, `$math$`.
+fn is_live(word: &str) -> bool {
+    let lower = word.to_ascii_lowercase();
+    let digit_after = |mark: &str| {
+        lower.match_indices(mark).any(|(at, _)| lower[at + mark.len()..].starts_with(|c: char| c.is_ascii_digit()))
+    };
+    word.contains(['@', '$'])
+        || lower.contains("://")
+        || lower.contains("www.")
+        || digit_after("#")
+        || digit_after("gh-")
+        || lower
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|run| run.len() >= 7 && run.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// A C name in running text: as it is when it is only letters, digits and
+/// underscores, else in a code span (C allows `$` and `\u00e9` in names, and
+/// a receipt read back from a file may hold anything).
+fn word(name: &str) -> String {
+    if name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        name.to_string()
+    } else {
+        code(name)
+    }
+}
+
 /// `text` as a code span on one line, fenced with more backticks than any
-/// run inside it, so nothing in it is read as Markdown.
+/// run inside it, so nothing in it is read as Markdown. An empty one holds a
+/// space: two backticks alone would open a span that later text could close.
 fn code(text: &str) -> String {
     let text = one_line(text);
+    if text.is_empty() {
+        return "` `".to_string();
+    }
     let mut longest = 0;
     let mut run = 0;
     for c in text.chars() {
@@ -238,11 +276,11 @@ fn differ(checks: &[String]) -> String {
             } else if c == "shipm.calls" {
                 "the calls to outside code".to_string()
             } else if let Some(p) = c.strip_prefix("shipm.param.") {
-                format!("the buffer behind {p}")
+                format!("the buffer behind {}", word(p))
             } else if let Some(p) = c.strip_prefix("shipm.cursor.") {
-                format!("where {p} stops")
+                format!("where {} stops", word(p))
             } else if let Some(g) = c.strip_prefix("shipm.global.") {
-                format!("the global {g}")
+                format!("the global {}", word(g))
             } else {
                 code(c)
             }
@@ -282,7 +320,7 @@ fn arguments(f: &FunctionReceipt, inputs: &[InputValue]) -> String {
     inputs
         .iter()
         .filter(|i| i.name.starts_with("shipm_in_") || i.name.starts_with("shipm_end_"))
-        .map(|i| format!("`{} = {}`", label(f, &i.name), value_of(f, i).trim_matches('`')))
+        .map(|i| code(&format!("{} = {}", label(f, &i.name), value_of(f, i).trim_matches('`'))))
         .collect::<Vec<_>>()
         .join(", ")
 }
@@ -291,27 +329,27 @@ fn arguments(f: &FunctionReceipt, inputs: &[InputValue]) -> String {
 fn label(f: &FunctionReceipt, name: &str) -> String {
     let param = |k: &str| {
         k.parse::<usize>().ok().and_then(|k| {
-            f.parameters.get(k).map(|p| if p.name.is_empty() { format!("parameter {k}") } else { p.name.clone() })
+            f.parameters.get(k).map(|p| if p.name.is_empty() { format!("parameter {k}") } else { word(&p.name) })
         })
     };
     if let Some(k) = name.strip_prefix("shipm_in_") {
-        param(k).unwrap_or_else(|| name.to_string())
+        param(k).unwrap_or_else(|| word(name))
     } else if let Some(k) = name.strip_prefix("shipm_buf_") {
-        param(k).map(|p| format!("the buffer behind {p}")).unwrap_or_else(|| name.to_string())
+        param(k).map(|p| format!("the buffer behind {p}")).unwrap_or_else(|| word(name))
     } else if let Some(k) = name.strip_prefix("shipm_end_") {
-        param(k).unwrap_or_else(|| name.to_string())
+        param(k).unwrap_or_else(|| word(name))
     } else if let Some(g) = name.strip_prefix("shipm_init_") {
-        format!("{g} at the start")
+        format!("{} at the start", word(g))
     } else if let Some(callee) = name.strip_prefix("shipm_rets_") {
-        format!("answers of {callee}()")
+        format!("answers of {}()", word(callee))
     } else {
-        name.to_string()
+        word(name)
     }
 }
 
 fn value_of(f: &FunctionReceipt, input: &InputValue) -> String {
     if input.name.starts_with("shipm_end_") {
-        return format!("`buffer start + {}`", decode(&input.bytes_hex, "unsigned int"));
+        return code(&format!("buffer start + {}", decode(&input.bytes_hex, "unsigned int")));
     }
     let c_type = input
         .name
@@ -320,13 +358,13 @@ fn value_of(f: &FunctionReceipt, input: &InputValue) -> String {
         .and_then(|k| f.parameters.get(k))
         .map(|p| read_as(&p.c_type, &p.base_type));
     match c_type {
-        Some(t) => format!("`{}`", decode(&input.bytes_hex, t)),
-        None => format!("bytes `{}`", input.bytes_hex),
+        Some(t) => code(&decode(&input.bytes_hex, t)),
+        None => format!("bytes {}", code(&input.bytes_hex)),
     }
 }
 
 fn ret(f: &FunctionReceipt, hex: &str) -> String {
-    format!("`{}`", decode(hex, read_as(&f.return_type, &f.return_base_type)))
+    code(&decode(hex, read_as(&f.return_type, &f.return_base_type)))
 }
 
 /// The type a value's bytes are read as: what a typedef name stands for,
