@@ -31,7 +31,10 @@ inputs:
       adds, so the comment trusts the file and not the name.
     default: .github/workflows/shipm.yml
   token:
-    description: Reads the receipt and writes the comment. Needs actions read, contents read and pull-requests write.
+    description: >-
+      Reads the receipt and writes the comment. Leave it as the job's own token, with actions read, contents read and
+      pull-requests write: shipm knows its comment by its author, github-actions[bot], so with a personal token or an
+      app's it would not find the comment again and would add a new one on every run.
     default: ${{ github.token }}
 
 runs:

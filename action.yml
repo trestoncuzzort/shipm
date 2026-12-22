@@ -103,6 +103,6 @@ runs:
         name: shipm-receipt
         path: ${{ runner.temp }}/shipm/out/receipt.json
         if-no-files-found: error
-        # Running the workflow again replaces the receipt.
+        # A second attempt of a run must not fail on the first one's receipt.
         overwrite: true
         retention-days: 14

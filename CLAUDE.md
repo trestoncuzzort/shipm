@@ -41,7 +41,7 @@ Without `cbmc` on PATH the tests do not skip. They fail: 73 of 244 on 2026-12-20
 - Exit codes: 0 when the check finished, whatever the outcomes. 2 for a missing tool, a sandbox that cannot start, or bad input. 3 only with `--fail-on-change`, when a function changed or newly crashes.
 - Code from the pull request runs only inside the bubblewrap sandbox: no network, one writable work folder, everything else read-only. Only base-revision code runs outside it.
 - Milestone 2 plan: the write-token workflow never checks out, builds or runs pull request code. It reads the receipt as untrusted data and renders the report again from a validated receipt.
-- Every third-party GitHub action is pinned by full commit SHA. The existing `actions/*@v4` lines in `.github/workflows` are still tags. Do not copy that pattern.
+- Every third-party GitHub action is pinned by full commit SHA, with its version in a comment. CI runs `actionlint` and `zizmor` over the workflows and actions.
 - Receipts are byte-identical across runs on the same commits: sorted keys, no times, no machine paths.
 - Text from tools or from the pull request must not change the report's Markdown.
 - Precision beats recall. Prefer `unknown` to a guess.

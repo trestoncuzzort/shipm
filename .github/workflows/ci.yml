@@ -38,6 +38,22 @@ jobs:
       - name: Timing on a 50,000-line unit (release build)
         run: cargo test --release --test rename -- --ignored large_unit
 
+  # The library the demonstration pull requests change. It has to build and
+  # pass its own tests with the sanitizers on, or the demonstrations show
+  # nothing.
+  example:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build and test examples/ringbuf
+        run: |
+          cmake -S examples/ringbuf -B "$RUNNER_TEMP/ringbuf" -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-sanitize-recover=all"
+          cmake --build "$RUNNER_TEMP/ringbuf"
+          ctest --test-dir "$RUNNER_TEMP/ringbuf" --output-on-failure
+
   # The workflows and actions themselves: actionlint finds mistakes, zizmor
   # finds ways in for an attacker.
   actionlint:
