@@ -225,7 +225,7 @@ EqBench is a published set of program pairs that its authors labelled equivalent
 [`evals/tools/import_eqbench.py`](../../tools/import_eqbench.py) writes this whole folder, this file included. Nothing here is edited by hand, and the script has no exceptions for single pairs.
 
 1. **Pairs.** Every folder of EqBench that holds C files is one case.
-2. **Files.** `old.c` and `new.c` are EqBench's files, byte for byte.
+2. **Files.** `old.c` and `new.c` are EqBench's files, byte for byte. The `.gitattributes` here keeps git from converting the line ends of the few that use CRLF.
 3. **Name.** `<benchmark>-<program>-<label>` in lowercase, with `-` for every other character: `CLEVER/is_prime1/Neq` is `clever-is-prime1-neq`.
 4. **Label.** `Eq` is `expect = "same"`, `Neq` is `expect = "changed"`. The published label is kept even where it is disputed (see below).
 5. **Flags.** `{CFLAGS}` for every pair. EqBench names no flags, and this is what gcc 13 uses when given none. `-std=c11` would hide `M_PI`, which some of the files use.
@@ -288,6 +288,8 @@ def main():
         (folder / "case.toml").write_bytes(case_toml(pair).encode())
     licence = files["LICENSE.md"]
     (args.out / "LICENSE.md").write_bytes(licence)
+    # Some of EqBench's files have CRLF line ends, which git may otherwise convert.
+    (args.out / ".gitattributes").write_bytes(b"* -text\n")
     (args.out / RECORD).write_bytes(record(pairs).encode())
     (args.out / "README.md").write_bytes(readme(pairs, licence.decode()).encode())
 

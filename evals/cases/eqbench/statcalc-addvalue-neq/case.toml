@@ -1,0 +1,4 @@
+function = "addValue"
+expect = "changed"
+source = "https://github.com/shrBadihi/EqBench/tree/3724fce5b287cc63165028444daf904f25b0158b/benchmarks/statcalc/addValue/Neq"
+cflags = "-std=gnu17"

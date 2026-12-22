@@ -1,0 +1,4 @@
+function = "snippet"
+expect = "changed"
+source = "https://github.com/shrBadihi/EqBench/tree/3724fce5b287cc63165028444daf904f25b0158b/benchmarks/ell/dbrent/Neq"
+cflags = "-std=gnu17"

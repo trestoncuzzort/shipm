@@ -1,0 +1,4 @@
+function = "chebev_c1d"
+expect = "same"
+source = "https://github.com/shrBadihi/EqBench/tree/3724fce5b287cc63165028444daf904f25b0158b/benchmarks/airy/chebev_c1d/Eq"
+cflags = "-std=gnu17"

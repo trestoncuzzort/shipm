@@ -1,0 +1,4 @@
+function = "beschb"
+expect = "same"
+source = "https://github.com/shrBadihi/EqBench/tree/3724fce5b287cc63165028444daf904f25b0158b/benchmarks/airy/beschb/Eq"
+cflags = "-std=gnu17"
