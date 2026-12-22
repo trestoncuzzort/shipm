@@ -17,13 +17,14 @@
 //! a replay program, where the stand-ins report the one version's calls and
 //! [`differences`](crate::replay::differences) compares them.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 
 use crate::ctypes::{declare, is_length_name, is_unsigned, Kind, Typedefs};
 use crate::endings::{self, Ending};
 use crate::harness::{equal_floats, Bounds};
 use crate::model::{CFunction, CParam, Unsupported};
+use crate::receipt::{StandInTypes, TEXT};
 
 /// C library functions left to CBMC's own models. They read or write
 /// memory through their arguments, or allocate it, so a stand-in that only
@@ -293,6 +294,18 @@ impl StandIns {
             return 0;
         }
         self.answering().filter(|f| f.writes.is_some()).count() * self.max_calls as usize
+    }
+
+    /// What the values a stand-in gives and is given are read as, by its
+    /// name, with typedefs followed: for the report.
+    pub fn number_types(&self, types: &Typedefs) -> BTreeMap<String, StandInTypes> {
+        let number = |c_type: &String| types.number_type(c_type).unwrap_or_else(|| c_type.clone());
+        let argument = |a: &Argument| if a.is_text() { TEXT.to_string() } else { number(&a.c_type) };
+        let of = |f: &StandIn| StandInTypes {
+            answer: f.answer.as_ref().map(number).unwrap_or_default(),
+            arguments: f.compared.iter().map(argument).collect(),
+        };
+        self.functions.iter().map(|f| (f.name.clone(), of(f))).collect()
     }
 
     /// The text for the model checker: each stand-in, then the two functions

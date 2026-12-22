@@ -1,0 +1,1 @@
+{"function": "put", "outcome": "changed", "old_crashes": false, "checks": ["shipm.param.out", "shipm.global.head"]}

@@ -1,7 +1,9 @@
 use shipm::harness::Bounds;
-use shipm::model::{InputValue, Outcome};
-use shipm::receipt::{FunctionReceipt, FunctionRef, Parameter, Receipt, Tools, UncheckedFile, LIMITS, SCHEMA};
-use shipm::report::{decode, markdown};
+use shipm::model::{Difference, InputValue, Outcome, Part};
+use shipm::receipt::{
+    FunctionReceipt, FunctionRef, Parameter, Receipt, StandInTypes, Tools, UncheckedFile, LIMITS, SCHEMA, TEXT,
+};
+use shipm::report::{decode, markdown, MOST_CHARS};
 
 fn receipt(functions: Vec<FunctionReceipt>) -> Receipt {
     Receipt {
@@ -57,7 +59,7 @@ fn unchecked_files_are_named_with_their_reason() {
         text.lines().next().unwrap(),
         "**shipm** `aaaaaaaaaaaa..bbbbbbbbbbbb`: 1 same, 1 added; 1 file not fully checked, 1 changed header not checked."
     );
-    assert!(text.contains("\n- `src/a / # b.c`: a symbolic link / \\<!-- `@someone`.\n"), "{text}");
+    assert!(text.contains("\n- `src/a / # b.c`: `a symbolic link / <!-- @someone`.\n"), "{text}");
 }
 
 #[test]
@@ -74,9 +76,11 @@ fn function(name: &str, outcome: Outcome) -> FunctionReceipt {
         return_type: "int".into(),
         return_base_type: String::new(),
         parameters: vec![Parameter { name: "i".into(), c_type: "int".into(), base_type: String::new() }],
+        globals: vec![],
         outcome,
         harness_sha256: None,
         stand_ins: vec![],
+        stand_in_types: Default::default(),
         library_models: vec![],
         unreached_lines: Some(vec![]),
     }
@@ -89,7 +93,16 @@ fn changed(checks: &[&str], inputs: Vec<InputValue>, old: Option<&str>, new: Opt
         old_return_hex: old.map(str::to_string),
         new_return_hex: new.map(str::to_string),
         old_crashes: false,
+        differences: old.zip(new).map(|(old, new)| differs("shipm.return", old, new)).into_iter().collect(),
     }
+}
+
+fn differs(check: &str, old: &str, new: &str) -> Difference {
+    Difference { check: check.into(), old: old.into(), new: new.into(), part: None }
+}
+
+fn variable(name: &str, c_type: &str, base_type: &str) -> Parameter {
+    Parameter { name: name.into(), c_type: c_type.into(), base_type: base_type.into() }
 }
 
 #[test]
@@ -121,21 +134,27 @@ fn changed_entry_reads_as_a_call_with_both_results() {
 fn check_names_read_as_words() {
     let checks = ["shipm.param.buf", "shipm.global.count", "shipm.calls"];
     let text = markdown(&receipt(vec![function("f", changed(&checks, vec![], None, None))]));
-    assert!(text.contains("the buffer behind buf, the global count and the calls to outside code differ."), "{text}");
+    assert!(
+        text.contains("the buffer behind `buf`, the global `count` and the calls to outside code differ."),
+        "{text}"
+    );
 }
 
 #[test]
-fn a_conditional_crash_reads_as_a_crash() {
-    let input = InputValue { name: "shipm_in_0".into(), bytes_hex: "00000000".into() };
-    let sanitizer = "UndefinedBehaviorSanitizer: index 4 out of bounds for type 'int [4]' (new.c:8)";
-    let outcome = Outcome::Conditional { checks: vec![sanitizer.into()], inputs: vec![input] };
-    let text = markdown(&receipt(vec![function("read_at", outcome)]));
-    assert!(
-        text.contains(&format!(
-            "- `read_at` in `src/a.c`: crashes for `i = 0` with the stand-ins' answers: `{sanitizer}`."
-        )),
-        "{text}"
-    );
+fn a_conditional_crash_says_which_version_crashes() {
+    let sanitizer = "UndefinedBehaviorSanitizer: index 4 out of bounds for type 'int [4]' (src/a.c:8)";
+    let line = |differences: Vec<Difference>| {
+        let inputs = vec![InputValue { name: "shipm_in_0".into(), bytes_hex: "00000000".into() }];
+        let outcome = Outcome::Conditional { checks: vec![sanitizer.into()], inputs, differences };
+        let text = markdown(&receipt(vec![function("read_at", outcome)]));
+        text.lines().find_map(|l| l.strip_prefix("- `read_at` in `src/a.c`: ")).unwrap().to_string()
+    };
+    let new = vec![differs("shipm.end", "returned", sanitizer), differs("shipm.return", "07000000", "")];
+    let on = "for `i = 0` with the stand-ins' answers;";
+    assert_eq!(line(new), format!("the new version fails `{sanitizer}` {on} the old version returns `7`."));
+    let old = vec![differs("shipm.end", sanitizer, "returned")];
+    assert_eq!(line(old), format!("a fix. The old version fails `{sanitizer}` {on} the new version does not."));
+    assert_eq!(line(vec![]), format!("both versions stop {on} the new one fails `{sanitizer}`."));
 }
 
 #[test]
@@ -159,13 +178,13 @@ fn text_from_tools_cannot_change_the_markdown() {
     let input = InputValue { name: "shipm_in_0".into(), bytes_hex: "00000000".into() };
     let r = receipt(vec![
         function("weird", Outcome::Unknown { reason: reason.into() }),
-        function("crashy", Outcome::NewCrash { inputs: vec![input], sanitizer: sanitizer.into() }),
+        function("crashy", Outcome::NewCrash { inputs: vec![input], sanitizer: sanitizer.into(), differences: vec![] }),
     ]);
     let text = markdown(&r);
     let unknown = text.lines().find(|l| l.contains("`weird`")).unwrap();
     assert_eq!(
         unknown,
-        r"- `weird` in `src/a.c`: cc1: error: \`x\` in \_\_init\_\_ \<img src=x\> \| \[a\](b) `@octocat` / - injected / ### heading."
+        "- `weird` in `src/a.c`: ``cc1: error: `x` in __init__ <img src=x> | [a](b) @octocat / - injected / ### heading``."
     );
     assert!(!text.contains("\n- injected") && !text.contains("\n### heading"), "{text}");
     let crash = text.lines().find(|l| l.contains("`crashy`")).unwrap();
@@ -189,7 +208,7 @@ fn typedef_values_read_as_the_type_they_stand_for() {
         ),
         "{text}"
     );
-    assert!(text.contains("- x = `4294967295`"), "{text}");
+    assert!(text.contains("- `x = 4294967295`"), "{text}");
 }
 
 #[test]
@@ -219,7 +238,7 @@ fn both_misbehave_reads_as_kept_not_as_wrong() {
     // the line must say the change keeps the crash, not that both are wrong.
     let input = InputValue { name: "shipm_in_0".into(), bytes_hex: "09000000".into() };
     let sanitizer = "UndefinedBehaviorSanitizer: index 9 out of bounds for type 'int [8]' (new.c:4)";
-    let outcome = Outcome::BothMisbehave { inputs: vec![input], sanitizer: sanitizer.into() };
+    let outcome = Outcome::BothMisbehave { inputs: vec![input], sanitizer: sanitizer.into(), differences: vec![] };
     let text = markdown(&receipt(vec![function("at", outcome)]));
     assert!(
         text.contains(&format!(
@@ -235,7 +254,7 @@ fn a_call_that_does_not_return_reads_as_stopping() {
     // die() is declared not to return: the new version stops there, it does
     // not fail a check called die().
     let input = InputValue { name: "shipm_in_0".into(), bytes_hex: "2f000000".into() };
-    let outcome = Outcome::NewCrash { inputs: vec![input.clone()], sanitizer: "die()".into() };
+    let outcome = Outcome::NewCrash { inputs: vec![input.clone()], sanitizer: "die()".into(), differences: vec![] };
     let text = markdown(&receipt(vec![function("at", outcome)]));
     assert!(
         text.contains("- `at` in `src/a.c`: the new version stops in `die()` for `i = 47`; the old version does not."),
@@ -247,6 +266,7 @@ fn a_call_that_does_not_return_reads_as_stopping() {
         old_return_hex: None,
         new_return_hex: Some("00000000".into()),
         old_crashes: true,
+        differences: vec![differs("shipm.end", "die()", "returned"), differs("shipm.return", "", "00000000")],
     };
     let text = markdown(&receipt(vec![function("at", outcome)]));
     assert!(
@@ -264,7 +284,7 @@ fn an_exit_and_a_hang_read_as_what_they_are() {
         ("still running after 10 s", "is still running after 10 s"),
         ("assert(exit_code(1))", "fails `assert(exit_code(1))`"),
     ] {
-        let outcome = Outcome::NewCrash { inputs: vec![input.clone()], sanitizer: why.into() };
+        let outcome = Outcome::NewCrash { inputs: vec![input.clone()], sanitizer: why.into(), differences: vec![] };
         let text = markdown(&receipt(vec![function("at", outcome)]));
         assert!(text.contains(&format!("the new version {words} for `i = 47`; the old version does not.")), "{text}");
     }
@@ -278,7 +298,7 @@ fn a_file_name_cannot_leave_its_code_span() {
     r.functions[0].path = "src/a\r\r<img src=x>.c".into();
     let text = markdown(&r);
     assert!(!text.contains('\r') && !text.contains('\u{202e}'), "{text}");
-    assert!(text.contains("- `f` in `src/a / <img src=x>.c`: a / # heading \u{fffd}emas."), "{text}");
+    assert!(text.contains("- `f` in `src/a / <img src=x>.c`: `a / # heading \u{fffd}emas`."), "{text}");
     // An empty name must not leave two backticks that a later text closes.
     r.functions[0].name = String::new();
     r.functions[0].path = "x``<img src=x>".into();
@@ -289,13 +309,7 @@ fn a_file_name_cannot_leave_its_code_span() {
 fn text_from_tools_makes_no_link_and_no_formula() {
     let reason = "see https://a.example (www.b.example) #12 GH-12 o/r#5 me@c.example 0123abc $x$ but #include x";
     let text = markdown(&receipt(vec![function("f", Outcome::Unknown { reason: reason.into() })]));
-    assert!(
-        text.contains(
-            "see `https://a.example` `(www.b.example)` `#12` `GH-12` `o/r#5` `me@c.example` `0123abc` `$x$` but \
-             #include x."
-        ),
-        "{text}"
-    );
+    assert!(text.contains(&format!("- `f` in `src/a.c`: `{reason}`.\n")), "{text}");
 }
 
 #[test]
@@ -306,5 +320,320 @@ fn a_name_that_is_not_plain_c_stands_in_a_code_span() {
     f.parameters[0].name = "`<u>".into();
     let text = markdown(&receipt(vec![f]));
     assert!(text.contains("the buffer behind `<b>` and the global `@octocat` differ for "), "{text}");
-    assert!(text.contains("- `` `<u> `` = ``0x00`<i>``"), "{text}");
+    assert!(text.contains("- `` `<u> = 0x00`<i> ``"), "{text}");
+}
+
+/// The entry of the one function `f`, and all that stands below the bounds.
+fn entry_and_details(f: FunctionReceipt) -> (String, String) {
+    let text = markdown(&receipt(vec![f]));
+    let line = text.lines().find(|l| l.starts_with("- `f` in `src/a.c`: ")).unwrap_or_else(|| panic!("{text}"));
+    let details = text.split_once("<summary>Inputs and results</summary>").map_or("", |(_, rest)| rest);
+    let details = details.split_once("</details>").map_or("", |(details, _)| details);
+    (line["- `f` in `src/a.c`: ".len()..].to_string(), details.to_string())
+}
+
+/// A changed `f` whose results differ as `differences` say.
+fn differing(differences: Vec<Difference>) -> FunctionReceipt {
+    let checks: Vec<&str> = differences.iter().map(|d| d.check.as_str()).collect();
+    let mut f = function("f", changed(&checks, vec![], None, None));
+    let Outcome::Changed { differences: all, .. } = &mut f.outcome else { unreachable!() };
+    *all = differences;
+    f
+}
+
+#[test]
+fn a_buffer_shows_the_first_element_that_differs() {
+    let old = "0100000002000000030000000000000000000000000000000000000000000000";
+    let new = "01000000feffffff040000000000000000000000000000000000000000000000";
+    let mut f = differing(vec![differs("shipm.param.out", old, new)]);
+    f.parameters = vec![variable("out", "s32 *", "int")];
+    let (line, details) = entry_and_details(f);
+    assert_eq!(line, "the buffer behind `out` differs: `out[1]` is `2` in the old version, `-2` in the new one.");
+    assert!(
+        details.contains(
+            "\n- the buffer behind `out` after the call: `{1, 2, 3, 0, 0, 0, 0, 0}` in the old version, \
+             `{1, -2, 4, 0, 0, 0, 0, 0}` in the new one\n"
+        ),
+        "{details}"
+    );
+}
+
+#[test]
+fn a_char_buffer_reads_as_c_writes_it() {
+    let mut f = differing(vec![differs("shipm.param.s", "6122005c0a800031", "6122275c0a800031")]);
+    f.parameters = vec![variable("s", "char *", "")];
+    let (line, details) = entry_and_details(f);
+    assert_eq!(line, r"the buffer behind `s` differs: `s[2]` is `'\0'` in the old version, `'\''` in the new one.");
+    // `\0` before a digit would read as another character.
+    assert!(details.contains(r#"`"a\"\0\\\n\200\0001"` in the old version"#), "{details}");
+}
+
+#[test]
+fn a_global_reads_as_its_type() {
+    let mut f = differing(vec![
+        differs("shipm.global.head", "affeff80", "00000000"),
+        differs("shipm.global.table", "01000200", "01000300"),
+        differs("shipm.global.grid", "0102", "0202"),
+        differs("shipm.global.last", "01", "02"),
+    ]);
+    f.globals = vec![
+        variable("grid", "unsigned char [][]", ""),
+        variable("head", "int", ""),
+        variable("last", "u8", "unsigned char"),
+        variable("table", "u16 []", "unsigned short"),
+    ];
+    let (line, details) = entry_and_details(f);
+    assert_eq!(
+        line,
+        "the global `head`, the global `table`, the global `grid` and the global `last` differ: `head` ends as `-2130706769` in \
+         the old version, `0` in the new one; `table[1]` is `2` in the old version, `3` in the new one; element 0 of \
+         `grid` is `1` in the old version, `2` in the new one; 1 more."
+    );
+    // What the entry shows a part of, and what it leaves out.
+    assert!(!details.contains("global `head`"), "{details}");
+    for item in
+        ["global `table` after the call: `{1, 2}` in the old version, `{1, 3}`", "global `last` after the call: `1`"]
+    {
+        assert!(details.contains(item), "no {item} in {details}");
+    }
+}
+
+#[test]
+fn a_part_of_a_long_value_is_counted_from_its_place() {
+    let mut difference = differs("shipm.global.table", "0000000001000000", "0000000002000000");
+    difference.part = Some(Part { offset: 4096, size: 65536 });
+    let mut f = differing(vec![difference]);
+    f.globals = vec![variable("table", "int []", "")];
+    let (line, details) = entry_and_details(f);
+    assert_eq!(line, "the global `table` differs: `table[1025]` is `1` in the old version, `2` in the new one.");
+    assert!(details.contains("the global `table` after the call, from byte 4096 of 65536: `{0, 1}` in"), "{details}");
+}
+
+#[test]
+fn calls_read_with_their_arguments() {
+    let (old, new) = ("ext(05000000), put(ffffffff, 41)", "ext(05000000), put(ffffffff, 42), put(00000000, 41)");
+    let mut f = differing(vec![differs("shipm.calls", old, new)]);
+    let types = |arguments: &[&str]| StandInTypes {
+        answer: "int".into(),
+        arguments: arguments.iter().map(|a| a.to_string()).collect(),
+    };
+    f.stand_in_types =
+        [("ext".to_string(), types(&["unsigned int"])), ("put".to_string(), types(&["int", "char"]))].into();
+    let (line, details) = entry_and_details(f.clone());
+    assert_eq!(
+        line,
+        "the calls to outside code differ: call 2 is `put(-1, 65)` in the old version, `put(-1, 66)` in the new one."
+    );
+    assert!(details.contains("`ext(5)`, `put(-1, 66)`, `put(0, 65)` in the new one"), "{details}");
+    // One version makes a call the other does not.
+    let Outcome::Changed { differences, .. } = &mut f.outcome else { unreachable!() };
+    differences[0].old = String::new();
+    let (line, _) = entry_and_details(f);
+    assert!(line.ends_with("call 1 is missing in the old version, `ext(5)` in the new one."), "{line}");
+}
+
+#[test]
+fn a_cursor_reads_as_a_place_in_its_buffer() {
+    let stops = |hex: &str| format!("{hex}00000000000000");
+    let mut f = differing(vec![differs("shipm.cursor.p", &stops("04"), "ffffffffffffffff")]);
+    f.parameters = vec![variable("p", "const u16 **", "unsigned short")];
+    let (line, _) = entry_and_details(f);
+    assert_eq!(
+        line,
+        "where `p` stops differs: `p` stops at `buffer start + 2` in the old version, `a place outside its buffer` in the \
+         new one."
+    );
+}
+
+#[test]
+fn a_new_crash_says_what_the_old_version_did() {
+    let crash = |differences| Outcome::NewCrash { inputs: vec![], sanitizer: "assert(n > 0)".into(), differences };
+    let (line, _) = entry_and_details(function(
+        "f",
+        crash(vec![differs("shipm.end", "returned", "assert(n > 0)"), differs("shipm.return", "f9ffffff", "")]),
+    ));
+    assert_eq!(line, "the new version fails `assert(n > 0)`; the old version returns `-7`.");
+    let (line, _) = entry_and_details(function("f", crash(vec![differs("shipm.end", "die()", "assert(n > 0)")])));
+    assert_eq!(line, "the new version fails `assert(n > 0)`; the old version stops in `die()`.");
+}
+
+#[test]
+fn a_finding_says_which_globals_it_starts_from() {
+    let input = |name: &str, hex: &str| InputValue { name: name.into(), bytes_hex: hex.into() };
+    let inputs = vec![input("shipm_init_head", "affeff80"), input("shipm_init_table", "0100ffff")];
+    let mut f = function("f", changed(&["shipm.return"], inputs, Some("00000000"), Some("01000000")));
+    f.globals = vec![variable("head", "int", ""), variable("table", "short []", "")];
+    let (line, details) = entry_and_details(f.clone());
+    let says = " It starts from `head = -2130706769` and `table = {1, -1}`, values shipm chose and the program may \
+                never have.";
+    assert!(line.ends_with(says), "{line}");
+    assert!(details.contains("- `head` at the start = `-2130706769`\n"), "{details}");
+    let Outcome::Changed { inputs, .. } = &mut f.outcome else { unreachable!() };
+    inputs.clear();
+    assert!(!entry_and_details(f).0.contains("It starts from"));
+}
+
+#[test]
+fn a_reason_names_inputs_as_the_function_does() {
+    let reason = "not reproduced: shipm_in_0 = 4d000000, shipm_buf_1 = 6100, shipm_init_t = 00ff..., 2 more; no \
+                  difference up to unwind 4";
+    let mut f = function("f", Outcome::Unknown { reason: reason.into() });
+    f.parameters.push(variable("name", "char *", ""));
+    assert_eq!(
+        entry_and_details(f).0,
+        "not reproduced: `i = 77`, the buffer behind `name` = `\"a\\0\"`, `t` at the start starts with `0x00ff`, 2 more; \
+         no difference up to unwind 4."
+    );
+}
+
+#[test]
+fn functions_with_the_same_to_say_share_a_line() {
+    let unknown = |name: &str, reason: &str| function(name, Outcome::Unknown { reason: reason.into() });
+    let mut fs =
+        vec![unknown("a", "run cap"), unknown("b", "run cap"), unknown("c", "time cap"), unknown("d", "run cap")];
+    fs.push(FunctionReceipt { path: "src/b.c".into(), ..unknown("e", "run cap") });
+    fs.extend((0..20).map(|k| function(&format!("s{k}"), Outcome::Same { bounded: true, reason: None })));
+    let text = markdown(&receipt(fs));
+    for line in ["- `a`, `b` in `src/a.c`: run cap.", "- `c` in `src/a.c`: time cap.", "- `d` in `src/a.c`: run cap."] {
+        assert!(text.contains(&format!("\n{line}\n")), "no {line} in {text}");
+    }
+    assert!(text.contains("\n- `e` in `src/b.c`: run cap.\n"), "{text}");
+    assert!(text.contains("`s15` in `src/a.c` (bounded)\n- `s16`, "), "{text}");
+}
+
+#[test]
+fn a_long_report_is_cut_and_says_so() {
+    // Hundreds of findings, then functions the run cap left, then more.
+    let finding = |k: usize| {
+        let inputs = vec![InputValue { name: "shipm_in_0".into(), bytes_hex: "08000000".into() }];
+        function(&format!("changed_{k:03}"), changed(&["shipm.return"], inputs, Some("07000000"), Some("08000000")))
+    };
+    let mut fs: Vec<FunctionReceipt> = (0..500).map(finding).collect();
+    fs.extend((0..300).map(|k| function(&format!("late_{k}"), Outcome::Unknown { reason: "run cap".into() })));
+    let last = Outcome::NewCrash { inputs: vec![], sanitizer: "AddressSanitizer: SEGV".into(), differences: vec![] };
+    fs.push(function("crashes", last));
+    let text = markdown(&receipt(fs.clone()));
+    let length = text.chars().count();
+    assert!((MOST_CHARS - 1000..=MOST_CHARS).contains(&length), "{length}");
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines[0], "**shipm** `aaaaaaaaaaaa..bbbbbbbbbbbb`: 1 new_crash, 500 changed, 300 unknown, 1 added.");
+    assert!(text.contains("\n- `crashes` in `src/a.c`: the new version fails"), "the most serious is kept: {text}");
+    // Whole findings, and the numbers add up.
+    let shown = text.matches("\n- `changed_").count();
+    assert!(shown > 100 && shown < 500, "{shown}");
+    assert_eq!(text.matches("the old version returns `7`, the new one `8`.\n").count(), shown);
+    assert_eq!(text.matches("` in `src/a.c`:\n\n- `i = 8`\n").count(), shown);
+    let left = format!(
+        "Left out below, to keep this short: {} changed, 300 unknown, 1 added. `receipt.json` holds all of it.",
+        500 - shown
+    );
+    assert_eq!(lines[2], left);
+    assert_eq!(text.matches("<details>").count(), text.matches("</details>").count());
+    assert!(text.ends_with("`gcc 13`.\n</details>\n"), "whole to its end");
+
+    // One more finding never makes the report say less than it could.
+    fs.truncate(5);
+    let whole = markdown(&receipt(fs));
+    assert!(!whole.contains("Left out") && !whole.contains("are cut"), "{whole}");
+}
+
+#[test]
+fn one_finding_can_never_fill_the_report() {
+    // As much as one receipt can hold, in what needs the most escaping.
+    let long = "`".repeat(5000);
+    let input = |k: usize| InputValue { name: format!("shipm_in_{k}"), bytes_hex: long.clone() };
+    let checks: Vec<String> = (0..500).map(|k| format!("shipm.param.{k}{long}")).collect();
+    let mut f = function(&long, Outcome::Unknown { reason: long.clone() });
+    f.path = long.clone();
+    f.outcome = Outcome::Changed {
+        inputs: (0..500).map(input).collect(),
+        differences: checks.iter().map(|c| differs(c, &long, "00")).collect(),
+        checks,
+        old_return_hex: None,
+        new_return_hex: None,
+        old_crashes: false,
+    };
+    let text = markdown(&receipt(vec![f]));
+    assert!(text.chars().count() <= MOST_CHARS);
+    assert!(text.contains("1 changed") && !text.contains("Left out"), "it is shown: {}", &text[..500]);
+    assert!(text.contains("\nLong texts and lists are cut. `receipt.json` holds all of it.\n"), "{}", &text[..500]);
+}
+
+#[test]
+fn large_floats_stay_short() {
+    assert_eq!(decode(&hex::encode(f64::MAX.to_le_bytes()), "double"), "1.7976931348623157e308");
+    assert_eq!(decode(&hex::encode((-1.5e-30f32).to_le_bytes()), "float"), "-1.5e-30");
+    assert_eq!(decode(&hex::encode(0.25f32.to_le_bytes()), "float"), "0.25");
+}
+
+#[test]
+fn a_text_argument_reads_as_text() {
+    let told = |old: &str, new: &str| {
+        let types = StandInTypes { answer: String::new(), arguments: vec!["int".into(), TEXT.into()] };
+        let mut f = function("f", changed(&["shipm.calls"], vec![], None, None));
+        f.stand_in_types = [("log_msg".to_string(), types)].into();
+        let Outcome::Changed { differences, .. } = &mut f.outcome else { unreachable!() };
+        *differences = vec![differs("shipm.calls", old, new)];
+        entry_and_details(f).0
+    };
+    let line = told("log_msg(02000000, 6469736b00)", "log_msg(02000000, 6469736b0a22601b00)");
+    let both =
+        "call 1 is `log_msg(2, \"disk\")` in the old version, ``log_msg(2, \"disk\\n\\\"`\\033\")`` in the new one";
+    assert!(line.contains(both), "{line}");
+    // Cut at the most a stand-in reads; and a pointer to nothing.
+    let line = told("log_msg(02000000, 6e6f207370616365206c656674206f6e)", "log_msg(02000000, )");
+    let both = "`log_msg(2, \"no space left on\"...)` in the old version, `log_msg(2, no text)` in the new one";
+    assert!(line.contains(both), "{line}");
+}
+
+#[test]
+fn two_versions_that_go_wrong_in_different_ways_are_told_apart() {
+    const HANG: &str = "still running after 10 s";
+    const OVERFLOW: &str = "UndefinedBehaviorSanitizer: signed integer overflow (src/a.c:7)";
+    let differences = vec![differs("shipm.end", OVERFLOW, HANG)];
+    let sanitizer = format!("{OVERFLOW} (old version), {HANG} (new version)");
+    let both =
+        Outcome::BothMisbehave { inputs: vec![], sanitizer: sanitizer.clone(), differences: differences.clone() };
+    let conditional = Outcome::Conditional { checks: vec![sanitizer], inputs: vec![], differences };
+    let words = format!("the old version fails `{OVERFLOW}` and the new one is still running after 10 s");
+    for outcome in [both, conditional] {
+        let (line, _) = entry_and_details(function("f", outcome));
+        assert!(line.contains(&words), "{line}");
+    }
+}
+
+#[test]
+fn unreached_lines_are_named_and_a_forged_list_has_an_end() {
+    let told = |unreached_lines| {
+        let same = Outcome::Same { bounded: true, reason: None };
+        let text = markdown(&receipt(vec![FunctionReceipt { unreached_lines, ..function("f", same) }]));
+        text.lines().find(|l| l.starts_with("- `f` in ")).unwrap().to_string()
+    };
+    let named = |lines: &str| {
+        format!(
+            "- `f` in `src/a.c` (bounded): the bounds never reach code on {lines}, so what it does was not compared."
+        )
+    };
+    assert_eq!(told(Some(vec![])), "- `f` in `src/a.c` (bounded)");
+    assert_eq!(told(Some(vec![5])), named("line 5"));
+    assert_eq!(told(Some(vec![5, 7, 8, 9, 12])), named("lines 5, 7 to 9 and 12"));
+    assert_eq!(told(Some(vec![1234567])), named("line `1234567`"));
+    assert!(told(None).ends_with(": whether the bounds reach the changed lines is not known."));
+    let many = told(Some((0..100_000).map(|k| k * 2).collect()));
+    assert!(many.contains(" and 99968 more, so ") && many.len() < 1000, "{many}");
+}
+
+#[test]
+fn changed_build_files_are_counted_apart() {
+    let why =
+        "a changed build file; both versions were read with the flags and generated headers the check was given, \
+               and what this change does to those was not checked";
+    let mut r = receipt(vec![]);
+    r.added.clear();
+    let unchecked = |path: &str, reason: &str| UncheckedFile { path: path.into(), reason: reason.into() };
+    r.unchecked_files = vec![unchecked("Makefile", why), unchecked("big.c", "larger than 4 MB")];
+    let text = markdown(&r);
+    let first = "changed; 1 file not fully checked, 1 changed build file not checked.";
+    assert!(text.lines().next().unwrap().ends_with(first), "{text}");
+    assert!(text.contains(&format!("- `Makefile`: {why}.\n")), "{text}");
 }

@@ -11,7 +11,40 @@ pub struct InputValue {
     pub bytes_hex: String,
 }
 
-/// What shipm says about one changed function.
+/// How a run ended, among the results in [`Difference::check`].
+pub const END: &str = "shipm.end";
+/// What [`END`] says of a version that returned.
+pub const RETURNED: &str = "returned";
+
+/// One result in which the two versions differ.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Difference {
+    /// The model's name for the check: `shipm.return`, `shipm.param.buf`,
+    /// `shipm.cursor.p`, `shipm.global.g` or `shipm.calls`; or [`END`].
+    pub check: String,
+    /// What each version gave, empty when it gave nothing: the bytes of the
+    /// result as hex; for `shipm.calls` its calls in order, as
+    /// `ext(05000000), log_it()`; for [`END`] [`RETURNED`], or what stopped it.
+    pub old: String,
+    pub new: String,
+    /// Set when the values are too long to keep whole.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part: Option<Part>,
+}
+
+/// Which part of two long values a [`Difference`] holds: the one where they
+/// start to differ. Counted in bytes, or in calls for `shipm.calls`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Part {
+    /// How much comes before it.
+    pub offset: u64,
+    /// The size of the old version's whole value.
+    pub size: u64,
+}
+
+/// What shipm says about one changed function. Each finding holds the input
+/// it was replayed on, and in `differences` every result the two versions
+/// disagree on there, with both values.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub enum Outcome {
@@ -31,26 +64,54 @@ pub enum Outcome {
         old_return_hex: Option<String>,
         new_return_hex: Option<String>,
         old_crashes: bool,
+        differences: Vec<Difference>,
     },
     /// A difference that replays only with a stand-in's answer for outside
     /// code: it holds if that code can return what the stand-in returned.
     Conditional {
         checks: Vec<String>,
         inputs: Vec<InputValue>,
+        differences: Vec<Difference>,
     },
     /// The new version fails a sanitizer check on an input where the old one does not.
     NewCrash {
         inputs: Vec<InputValue>,
         sanitizer: String,
+        differences: Vec<Difference>,
     },
     /// Both versions fail a sanitizer check on the same input.
     BothMisbehave {
         inputs: Vec<InputValue>,
         sanitizer: String,
+        differences: Vec<Difference>,
     },
     Unknown {
         reason: String,
     },
+}
+
+impl Outcome {
+    /// The input a finding was replayed on.
+    pub fn inputs(&self) -> &[InputValue] {
+        match self {
+            Outcome::Changed { inputs, .. }
+            | Outcome::Conditional { inputs, .. }
+            | Outcome::NewCrash { inputs, .. }
+            | Outcome::BothMisbehave { inputs, .. } => inputs,
+            Outcome::Same { .. } | Outcome::Unknown { .. } => &[],
+        }
+    }
+
+    /// What a finding's two versions disagree on.
+    pub fn differences(&self) -> &[Difference] {
+        match self {
+            Outcome::Changed { differences, .. }
+            | Outcome::Conditional { differences, .. }
+            | Outcome::NewCrash { differences, .. }
+            | Outcome::BothMisbehave { differences, .. } => differences,
+            Outcome::Same { .. } | Outcome::Unknown { .. } => &[],
+        }
+    }
 }
 
 /// A span of lines, 1-based and inclusive at both ends.

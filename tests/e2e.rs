@@ -229,6 +229,74 @@ fn struct_by_value() {
     run_case("struct_by_value");
 }
 
+/// The receipt's one function and the report, after a check of `case`.
+fn checked_case(case: &str) -> (Value, String) {
+    let dir = fixture_repo(case);
+    let out = shipm_check(dir.path(), &["--cflags", "-std=c11"]);
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    let report = fs::read_to_string(dir.path().join("out/report.md")).unwrap();
+    (receipt(dir.path())["functions"][0].clone(), report)
+}
+
+#[test]
+fn differences_show_both_values() {
+    run_case("buffer_and_global");
+    let (f, report) = checked_case("buffer_and_global");
+    let differences = f["outcome"]["differences"].as_array().unwrap();
+    let checks: Vec<&str> = differences.iter().map(|d| d["check"].as_str().unwrap()).collect();
+    assert_eq!(checks, ["shipm.param.out", "shipm.global.head"], "{f:#}");
+    for (d, digits) in differences.iter().zip([16, 4]) {
+        assert_eq!((d["old"].as_str().unwrap().len(), d["new"].as_str().unwrap().len()), (digits, digits), "{d}");
+        assert_ne!(d["old"], d["new"]);
+    }
+    let head = serde_json::json!([{ "name": "head", "c_type": "uint16_t", "base_type": "unsigned short int" }]);
+    assert_eq!(f["globals"], head, "{f:#}");
+    // The solver picks the values; the words around them are the report's.
+    let line = report.lines().find(|l| l.starts_with("- `put` in ")).unwrap();
+    assert!(line.contains(": `out[") && line.contains("; `head` ends as `"), "{line}");
+    assert!(line.contains(" It starts from `head = ") && report.contains("- `head` at the start = `"), "{report}");
+
+    // The calls a version made are results too.
+    run_case("calls_outside");
+    let (f, report) = checked_case("calls_outside");
+    let calls = &f["outcome"]["differences"][0];
+    assert!(calls["old"].as_str().unwrap().starts_with("send_byte("), "{f:#}");
+    assert_eq!(f["stand_in_types"]["send_byte"]["arguments"], serde_json::json!(["int", "unsigned char"]));
+    assert!(report.contains(": call 1 is `send_byte("), "{report}");
+}
+
+#[test]
+fn positions_name_the_source_file() {
+    // A crash inside memcpy is the project's call to it.
+    run_case("crash_in_library");
+    let (f, report) = checked_case("crash_in_library");
+    let want = "AddressSanitizer: stack-buffer-overflow in memcpy, called from copy_name (src/case.c:10)";
+    assert_eq!(f["outcome"]["sanitizer"], want, "{f:#}");
+    let end = serde_json::json!({ "check": "shipm.end", "old": "returned", "new": want });
+    assert_eq!(f["outcome"]["differences"][0], end, "{f:#}");
+    assert!(report.contains(&format!("the new version fails `{want}` for `n = ")), "{report}");
+
+    // A line of a header is that header's; the old version's place is its own.
+    let source =
+        |above: &str| format!("{above}#include \"../include/table.h\"\n\nint at(int i)\n{{\n  return get(i);\n}}\n");
+    let header = "static int table[8];\n\nstatic int get(int i)\n{\n  return table[i];\n}\n";
+    let dir = repo_with_files(&[
+        ("src/a.c", &source(""), &source("").replace("get(i)", "get(i + 0)")),
+        ("include/table.h", header, header),
+        ("src/b.c", "int f(int a)\n{\n  return a + 1;\n}\n", "\n\nint f(int a)\n{\n  return 1 + a;\n}\n"),
+    ]);
+    let out = shipm_check(dir.path(), &["--cflags", "-std=c11"]);
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    let r = receipt(dir.path());
+    let sanitizer = r["functions"][0]["outcome"]["sanitizer"].as_str().unwrap();
+    assert!(sanitizer.ends_with("(include/table.h:5)"), "{r:#}");
+    let end = &r["functions"][1]["outcome"]["differences"][0];
+    let [old, new] = [&end["old"], &end["new"]].map(|end| end.as_str().unwrap_or_default());
+    assert!(old.ends_with("(src/b.c:3)") && new.ends_with("(src/b.c:5)"), "{r:#}");
+    let report = fs::read_to_string(dir.path().join("out/report.md")).unwrap();
+    assert!(report.contains("- how the run ends: `UndefinedBehaviorSanitizer: signed integer overflow"), "{report}");
+}
+
 #[test]
 fn print_empty_bin() {
     run_case("print_empty_bin");

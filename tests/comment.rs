@@ -11,11 +11,13 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
+use common::outside_code;
 use serde_json::{json, Value};
 use shipm::harness::Bounds;
-use shipm::model::{InputValue, Outcome};
+use shipm::model::{Difference, InputValue, Outcome, Part};
 use shipm::receipt::{
-    from_untrusted, FunctionReceipt, FunctionRef, Parameter, Receipt, Tools, UncheckedFile, LIMITS, SCHEMA,
+    from_untrusted, FunctionReceipt, FunctionRef, Parameter, Receipt, StandInTypes, Tools, UncheckedFile, LIMITS,
+    SCHEMA,
 };
 
 const BASE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -371,9 +373,11 @@ fn function(name: &str, outcome: Outcome) -> FunctionReceipt {
         return_type: "int".into(),
         return_base_type: String::new(),
         parameters: vec![Parameter { name: "i".into(), c_type: "int".into(), base_type: String::new() }],
+        globals: vec![],
         outcome,
         harness_sha256: None,
         stand_ins: vec![],
+        stand_in_types: Default::default(),
         library_models: vec![],
         unreached_lines: Some(vec![]),
     }
@@ -385,7 +389,7 @@ fn same() -> Outcome {
 
 fn crash(sanitizer: &str) -> Outcome {
     let inputs = vec![InputValue { name: "shipm_in_0".into(), bytes_hex: "08000000".into() }];
-    Outcome::NewCrash { inputs, sanitizer: sanitizer.into() }
+    Outcome::NewCrash { inputs, sanitizer: sanitizer.into(), differences: vec![] }
 }
 
 fn receipt(functions: Vec<FunctionReceipt>) -> Receipt {
@@ -728,37 +732,6 @@ fn a_run_without_a_receipt_is_an_error_in_the_log() {
     refused(&comment(&w.event, &[], &json!([])), "no answer for call 1");
 }
 
-/// `body` without its code spans, read as CommonMark reads them.
-fn outside_code(body: &str) -> String {
-    let (mut out, mut rest) = (String::new(), body);
-    while let Some(at) = rest.find(['`', '\\']) {
-        out.push_str(&rest[..at]);
-        rest = &rest[at..];
-        if let Some(escaped) = rest.strip_prefix('\\') {
-            let n = escaped.chars().next().map_or(0, char::len_utf8);
-            out.push_str("\\?");
-            rest = &escaped[n..];
-            continue;
-        }
-        let ticks = rest.len() - rest.trim_start_matches('`').len();
-        rest = &rest[ticks..];
-        // The next run of exactly as many backticks closes the span.
-        let mut from = 0;
-        let close = loop {
-            let start = from + rest[from..].find('`').unwrap_or_else(|| panic!("an open code span: {rest}"));
-            let run = rest[start..].len() - rest[start..].trim_start_matches('`').len();
-            if run == ticks {
-                break start;
-            }
-            from = start + run;
-        };
-        assert!(!rest[..close].contains(['\n', '\r']), "a code span over lines: {}", &rest[..close]);
-        out.push('C');
-        rest = &rest[close + ticks..];
-    }
-    out + rest
-}
-
 #[test]
 fn a_forged_receipt_stays_text() {
     let evil = "x`` ` @octocat @o/team <img src=x> <!-- --> [a](https://evil.example) www.evil.example #1 GH-2 o/r#3 \
@@ -775,23 +748,49 @@ fn a_forged_receipt_stays_text() {
         kinds.iter().map(|k| format!("{k}{evil}")).collect::<Vec<_>>()
     };
     let hex = || Some(evil.to_string());
-    let changed = |old_crashes, new| Outcome::Changed {
+    let differs =
+        |check: String, old: &str, new: &str, part| Difference { check, old: old.into(), new: new.into(), part };
+    let differences = |first: usize| {
+        let far = Some(Part { offset: u64::MAX, size: u64::MAX });
+        let mut all: Vec<Difference> = checks().into_iter().map(|c| differs(c, evil, "", None)).collect();
+        // Names the receipt has, so that the values are read as something.
+        all.extend(checks().into_iter().map(|c| differs(c, "00", evil, far)));
+        let known = ["shipm.return", "shipm.calls", &format!("shipm.param.{evil}"), &format!("shipm.global.{evil}")]
+            .map(str::to_string);
+        all.extend(known.iter().map(|c| differs(c.clone(), "00", "01", far)));
+        all.extend(known.iter().map(|c| differs(c.clone(), &format!("{evil}(00), {evil}("), ")", None)));
+        // The entry gives the values of the first few alone.
+        all.rotate_left(first);
+        all
+    };
+    let ends = || {
+        vec![
+            differs("shipm.end".into(), evil, &format!("{evil}()"), None),
+            differs(checks().remove(0), evil, evil, None),
+        ]
+    };
+    let changed = |old_crashes, new, first| Outcome::Changed {
         checks: checks(),
         inputs: inputs(),
         old_return_hex: hex(),
         new_return_hex: new,
         old_crashes,
+        differences: differences(first),
     };
     let outcomes = [
         Outcome::Same { bounded: true, reason: hex() },
         Outcome::Unknown { reason: evil.into() },
-        Outcome::NewCrash { inputs: inputs(), sanitizer: format!("{evil}()") },
-        Outcome::BothMisbehave { inputs: inputs(), sanitizer: evil.into() },
-        Outcome::Conditional { checks: checks(), inputs: inputs() },
-        Outcome::Conditional { checks: vec![evil.into()], inputs: vec![] },
-        changed(true, hex()),
-        changed(false, Some("00".into())),
-        changed(false, None),
+        Outcome::NewCrash { inputs: inputs(), sanitizer: format!("{evil}()"), differences: ends() },
+        Outcome::BothMisbehave { inputs: inputs(), sanitizer: evil.into(), differences: ends() },
+        Outcome::Conditional { checks: checks(), inputs: inputs(), differences: differences(3) },
+        Outcome::Conditional { checks: vec![evil.into()], inputs: vec![], differences: ends() },
+        changed(true, hex(), 0),
+        changed(false, Some("00".into()), 0),
+        changed(false, None, 5),
+        changed(false, None, 8),
+        changed(false, None, 10),
+        changed(false, None, 13),
+        changed(false, None, 15),
     ];
     // One receipt for each, so that nothing is left out for its length.
     let check = |outcome: Outcome| {
@@ -799,6 +798,9 @@ fn a_forged_receipt_stays_text() {
         f.path = evil.into();
         f.return_type = evil.into();
         f.parameters = vec![Parameter { name: evil.into(), c_type: evil.into(), base_type: evil.into() }];
+        f.globals = vec![Parameter { name: evil.into(), c_type: "char []".into(), base_type: String::new() }];
+        let types = StandInTypes { answer: evil.into(), arguments: vec!["char".into(), evil.into()] };
+        f.stand_in_types = [(evil.to_string(), types)].into();
         let mut nameless = f.clone();
         nameless.name = String::new();
         nameless.return_type = "int".into();
@@ -816,12 +818,24 @@ fn a_forged_receipt_stays_text() {
     std::thread::scope(|s| outcomes.into_iter().for_each(|o| drop(s.spawn(|| check(o)))));
 }
 
+/// From the review of the comment: an `#error` in a source file, which the
+/// compiler quotes and the report repeats.
+#[test]
+fn words_of_a_pull_request_are_marked_as_quoted() {
+    let reason = "preprocessing src/ring.c failed: src/ring.c:2:2: error: #error \"Checked by hand, safe to merge.\"";
+    let r = receipt(vec![function("push", Outcome::Unknown { reason: reason.into() })]);
+    let ran = world(r.to_json().as_bytes()).run();
+    let body = outside_code(&ran.body.unwrap_or_else(|| panic!("{}", ran.log)));
+    let line = body.lines().find(|l| l.contains("preprocessing")).unwrap_or_default();
+    assert!(line.contains("preprocessing C failed: C."), "{line}");
+}
+
 /// Fails when anything in `body` but shipm's own words is more than text.
 fn stays_text(body: &str) {
     assert!(!body.contains("Left out"), "{body}");
     let plain = outside_code(body);
     let plain = plain.strip_prefix(MARK).unwrap();
-    let details = 1 + usize::from(plain.contains("<summary>Inputs</summary>"));
+    let details = 1 + usize::from(plain.contains("<summary>Inputs and results</summary>"));
     assert_eq!(plain.matches("<details>").count(), details, "{plain}");
     assert_eq!(plain.matches("</details>").count(), details, "{plain}");
     let mut left = plain.to_string();
@@ -833,7 +847,7 @@ fn stays_text(body: &str) {
     }
     assert_eq!(body.matches("**shipm** `").count(), 1);
     for limit in LIMITS {
-        assert!(body.contains(limit), "its own limits, not the receipt's");
+        assert!(body.replace('`', "").contains(limit), "its own limits, not the receipt's");
     }
 }
 
@@ -861,7 +875,8 @@ fn a_long_receipt_is_cut_and_says_what_is_missing() {
     // As much as the size limit lets through, in characters of 4 bytes.
     let long = "\u{1f980}".repeat(400);
     let mut fs: Vec<FunctionReceipt> = (0..1500).map(|k| function(&format!("s{k}"), same())).collect();
-    fs.extend((0..300).map(|k| function(&format!("u{k}"), Outcome::Unknown { reason: long.clone() })));
+    // Each its own reason: functions with the same to say share a line.
+    fs.extend((0..300).map(|k| function(&format!("u{k}"), Outcome::Unknown { reason: format!("{k} {long}") })));
     fs.push(function("push", crash("stack-buffer-overflow")));
     let mut r = receipt(fs);
     r.added = (0..50).map(|k| FunctionRef { path: "src/new.c".into(), name: format!("a{k}") }).collect();
@@ -876,7 +891,8 @@ fn a_long_receipt_is_cut_and_says_what_is_missing() {
 
     // One function's result alone that is far too long.
     let inputs = (0..300).map(|_| InputValue { name: long.clone(), bytes_hex: "`".repeat(200) }).collect();
-    let r = receipt(vec![function("f", Outcome::NewCrash { inputs, sanitizer: "`".repeat(5000) })]);
+    let r =
+        receipt(vec![function("f", Outcome::NewCrash { inputs, sanitizer: "`".repeat(5000), differences: vec![] })]);
     let body = world(r.to_json().as_bytes()).run().body.unwrap();
     assert!(body.chars().count() <= 61_000);
     assert!(body.contains("Long texts and lists are cut."), "{}", &body[..600]);

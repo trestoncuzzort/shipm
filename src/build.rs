@@ -812,7 +812,7 @@ fn is_relative(p: &str) -> bool {
 
 /// Joins `p` onto `dir` (unless `p` is absolute) and removes `.` and `..`
 /// segments, without looking at the file system.
-fn join_norm(dir: &str, p: &str) -> String {
+pub(crate) fn join_norm(dir: &str, p: &str) -> String {
     let joined = if is_relative(p) { format!("{dir}/{p}") } else { p.to_string() };
     let absolute = joined.starts_with('/');
     let mut parts: Vec<&str> = Vec::new();

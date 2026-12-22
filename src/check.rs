@@ -7,7 +7,7 @@
 //! and decide by what the two programs do. After a `same`, CBMC is asked once
 //! more, for the changed lines no input reached.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
@@ -25,7 +25,7 @@ use crate::buildfiles;
 use crate::cbmc::{self, CbmcResult, Status};
 use crate::cfuncs::{functions, unread_lines};
 use crate::changed::changed_functions;
-use crate::ctypes::{global_kind, GlobalKind, Kind};
+use crate::ctypes::{global_kind, global_type, GlobalKind, Kind};
 use crate::diffparse::parse_unified_zero;
 use crate::endings::{self, Ending, Version};
 use crate::flags::{another_compiler, Flags};
@@ -37,12 +37,14 @@ use crate::model::{
 use crate::parsed::ParsedUnit;
 use crate::probe::{self, Probe};
 use crate::reach::{self, Questions};
-use crate::receipt::{FunctionReceipt, FunctionRef, Parameter, Receipt, Tools, UncheckedFile, LIMITS, SCHEMA};
+use crate::receipt::{
+    FunctionReceipt, FunctionRef, Parameter, Receipt, StandInTypes, Tools, UncheckedFile, LIMITS, SCHEMA,
+};
 use crate::rename::{Unit, OLD_SUFFIX};
 use crate::replay::{self, Programs, Side};
 use crate::report::outcome_word;
 use crate::stubs::{self, StandIns};
-use crate::text::{self, log_line, shorten, without_temp_names};
+use crate::text::{self, log_line, shorten, without_program_folders, without_temp_names};
 use crate::tools::{Toolchain, PINNED_CBMC};
 use crate::verdict::{decide, deepen, past_the_bounds, unwind_schedule, Replay};
 
@@ -136,6 +138,9 @@ pub fn check(opts: &Options, progress: &mut dyn FnMut(&str)) -> Result<Checked> 
         repo.changed_files(&base, &head)?.into_iter().filter(|p| build::is_header(p)).collect();
     let changed_files = repo.changed_c_files(&base, &head)?;
     let rewritten = Rewritten::read(&repo, &base, &head, &changed_files)?;
+    // Listed before any function is checked: a check that uses its run cap up
+    // leaves git no time, and would end without a receipt.
+    let build_files = buildfiles::changed(&repo, &base, &head)?;
     for file in changed_files {
         if opts.only.as_ref().is_some_and(|only| only.path != file.new.path && only.path != file.old.path) {
             continue;
@@ -208,9 +213,11 @@ pub fn check(opts: &Options, progress: &mut dyn FnMut(&str)) -> Result<Checked> 
                             .collect()
                     })
                     .unwrap_or_default(),
+                globals: compared.globals,
                 harness_sha256: compared.harness.as_ref().map(|t| hex::encode(Sha256::digest(t.as_bytes()))),
                 outcome: compared.outcome,
                 stand_ins: compared.stand_ins,
+                stand_in_types: compared.stand_in_types,
                 library_models: compared.library_models,
                 unreached_lines: compared.unreached_lines,
             });
@@ -225,7 +232,7 @@ pub fn check(opts: &Options, progress: &mut dyn FnMut(&str)) -> Result<Checked> 
     let known: BTreeSet<String> = unchecked_files.iter().map(|f| f.path.clone()).collect();
     let wanted = |path: &str| !known.contains(path) && opts.only.as_ref().is_none_or(|only| only.path == path);
     unchecked_files.extend(rewritten.unchecked(wanted));
-    unchecked_files.extend(buildfiles::changed(&repo, &base, &head)?);
+    unchecked_files.extend(build_files);
     unchecked_files.sort_by(|a, b| (&a.path, &a.reason).cmp(&(&b.path, &b.reason)));
 
     let receipt = Receipt {
@@ -338,7 +345,9 @@ struct Compared {
     outcome: Outcome,
     harness: Option<String>,
     stand_ins: Vec<String>,
+    stand_in_types: BTreeMap<String, StandInTypes>,
     library_models: Vec<String>,
+    globals: Vec<Parameter>,
     /// See [`FunctionReceipt::unreached_lines`].
     unreached_lines: Option<Vec<u32>>,
     /// What the return type and each parameter's type stand for, when the
@@ -353,7 +362,9 @@ impl Compared {
             outcome,
             harness: None,
             stand_ins: Vec::new(),
+            stand_in_types: BTreeMap::new(),
             library_models: Vec::new(),
+            globals: Vec::new(),
             unreached_lines: None,
             return_base_type: String::new(),
             base_types: Vec::new(),
@@ -648,7 +659,9 @@ impl Run<'_> {
         });
         let run = |programs: &Programs, inputs: &[InputValue], side: Side| {
             let bin = programs.get(side, REPLAY_BUILD_CAP.min(left()))?;
-            replay::run(&self.tc, bin, inputs, replay::HANG_AFTER.min(left()), REPLAY_MEMORY_CAP_MB)
+            let done = replay::run(&self.tc, bin, inputs, replay::HANG_AFTER.min(left()), REPLAY_MEMORY_CAP_MB)?;
+            let unit = if side == Side::Old { old } else { new };
+            Ok(done.located(&unit.origins, &|file| self.source_name(file)))
         };
         let with_library = |inputs: &[InputValue], side: Side| run(&library, inputs, side);
         let with_stand_ins = |inputs: &[InputValue], side: Side| run(&stand_ins, inputs, side);
@@ -739,14 +752,26 @@ impl Run<'_> {
                 }
             }
         }
+        let global = |g: &Global| {
+            let c_type = global_type(&g.decl);
+            Parameter { name: g.name.clone(), base_type: types.number_type(&c_type).unwrap_or_default(), c_type }
+        };
+        let mut compared_globals: Vec<Parameter> =
+            globals.iter().filter(|g| tracked.contains(&g.name.as_str())).map(global).collect();
+        if errno {
+            compared_globals.push(Parameter { name: "errno".into(), c_type: "int".into(), base_type: String::new() });
+            compared_globals.sort_by(|a, b| a.name.cmp(&b.name));
+        }
         Ok(Compared {
             outcome,
             harness: Some(format!("{harness_text}{stand_in_text}")),
             stand_ins: outside,
+            stand_in_types: model_stand_ins.number_types(types),
             library_models,
+            globals: compared_globals,
             unreached_lines,
             return_base_type: types.base_type(&f.return_type).unwrap_or_default(),
-            base_types: f.params.iter().map(|p| types.base_type(&p.type_text).unwrap_or_default()).collect(),
+            base_types: f.params.iter().map(|p| types.number_type(&p.type_text).unwrap_or_default()).collect(),
         })
     }
 
@@ -887,6 +912,18 @@ impl Run<'_> {
         Ok(unit)
     }
 
+    /// A source file as a report names it: by its path in the repository,
+    /// or, for a header from anywhere else, by its name alone.
+    fn source_name(&self, file: &str) -> String {
+        let trees = [&self.base_tree, &self.head_tree].into_iter().flatten().map(TempWorktree::path);
+        let inside = trees.chain([self.repo.root()]).find_map(|root| Path::new(file).strip_prefix(root).ok());
+        let path = inside.unwrap_or(Path::new(file));
+        if path.is_absolute() {
+            return path.file_name().map_or(String::new(), |name| name.to_string_lossy().into_owned());
+        }
+        build::join_norm(".", &path.to_string_lossy())
+    }
+
     /// The macros the build's flags change. Most files of a project have the
     /// same flags, so they are asked for once.
     fn build_macros(&mut self, flags: &Flags) -> Result<Rc<BuildMacros>> {
@@ -919,6 +956,7 @@ impl Run<'_> {
                 out = out.replace(&dir, name);
             }
         }
+        let out = without_program_folders(&out);
         let lines: Vec<&str> = out.lines().take(6).collect();
         shorten(&lines.join("\n"))
     }

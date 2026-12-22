@@ -24,9 +24,9 @@ use serde_json::{json, Map, Value};
 use crate::build::split_command;
 use crate::check::{self, Options};
 use crate::harness::Bounds;
-use crate::model::{InputValue, Outcome};
+use crate::model::Outcome;
 use crate::receipt::{FunctionRef, Receipt};
-use crate::report::{markdown, outcome_word};
+use crate::report::{markdown_for, Place};
 
 /// The revision whose requests each carry their version.
 const REVISION: &str = "2026-07-28";
@@ -51,8 +51,6 @@ const DEFAULT_RUN_CAP_SECS: u32 = 600;
 /// The most bytes a report may take in an agent's context. Claude Code warns
 /// at 10,000 tokens, and hexadecimal costs about a token for two bytes.
 pub const REPORT_BYTES: usize = 20_000;
-/// The most characters of one input's bytes, or of one message from a tool.
-const FIELD_CHARS: usize = 512;
 
 const INSTRUCTIONS: &str = "shipm shows what a patch to a C project changes in the program's behaviour, function by \
 function. Commit your work, call `check` on the range, and read every outcome that is not `same` before you open a \
@@ -480,112 +478,21 @@ fn run_check(arguments: Value, progress: &mut dyn FnMut(&str)) -> Result<String>
     Ok(format!("Only `{}` in `{}` was checked.\n\n{}", only.name, only.path, report(&receipt, REPORT_BYTES)))
 }
 
-/// The maintainer's report, cut to about `limit` bytes for an agent's
-/// context. The first line counts everything; the most serious outcomes are
-/// kept, and what is left out is counted too.
+/// The maintainer's report, in at most `limit` bytes for an agent's context
+/// (see [`markdown_for`]).
 pub fn report(receipt: &Receipt, limit: usize) -> String {
-    let mut all = receipt.clone();
-    all.functions.sort_by_key(|f| seriousness(&f.outcome));
-    all.functions.iter_mut().for_each(|f| shorten(&mut f.outcome));
-
-    // The first `n` entries: functions, then what was not checked or compared.
-    let first = |n: usize| {
-        let mut left = n;
-        let mut take = |len: usize| {
-            let taken = len.min(left);
-            left -= taken;
-            taken
-        };
-        let mut kept = all.clone();
-        kept.functions.truncate(take(all.functions.len()));
-        kept.unchecked_files.truncate(take(all.unchecked_files.len()));
-        kept.unchecked_headers.truncate(take(all.unchecked_headers.len()));
-        kept.added.truncate(take(all.added.len()));
-        kept.removed.truncate(take(all.removed.len()));
-        kept
-    };
-    let others = all.unchecked_files.len() + all.unchecked_headers.len() + all.added.len() + all.removed.len();
-    let total = all.functions.len() + others;
-    let (mut fits, mut over) = (0, total + 1);
-    while over - fits > 1 {
-        let n = fits + (over - fits) / 2;
-        if markdown(&first(n)).len() <= limit {
-            fits = n;
-        } else {
-            over = n;
-        }
-    }
-    let kept = first(fits);
-
-    let whole = markdown(receipt);
-    let mut text = whole.lines().next().unwrap_or_default().to_string();
-    text.push('\n');
-    let mut missing: Vec<String> = all.functions[kept.functions.len()..]
-        .chunk_by(|a, b| outcome_word(&a.outcome) == outcome_word(&b.outcome))
-        .map(|same| format!("{} {}", same.len(), outcome_word(&same[0].outcome)))
-        .collect();
-    for (n, what) in [
-        (all.unchecked_files.len() - kept.unchecked_files.len(), "of the files not fully checked"),
-        (all.unchecked_headers.len() - kept.unchecked_headers.len(), "of the changed headers"),
-        (all.added.len() - kept.added.len(), "added"),
-        (all.removed.len() - kept.removed.len(), "removed"),
-    ] {
-        if n > 0 {
-            missing.push(format!("{n} {what}"));
-        }
-    }
-    if !missing.is_empty() {
-        text.push_str(&format!(
-            "\nLeft out below, to keep this short: {}. Call `check` with `file` and `function` to see one.\n",
-            missing.join(", ")
-        ));
-    }
     let no_flags = |o: &Outcome| matches!(o, Outcome::Unknown { reason } if reason == "no build information");
-    if receipt.functions.iter().any(|f| no_flags(&f.outcome)) {
-        text.push_str("\nFor `no build information`, call `check` again with `compile_commands` or `cflags`.\n");
-    }
-    text.push_str(markdown(&kept).split_once('\n').map_or("", |(_, body)| body));
-    text
-}
-
-/// The report's order: what needs a look first.
-fn seriousness(o: &Outcome) -> u8 {
-    match o {
-        Outcome::NewCrash { .. } => 0,
-        Outcome::Changed { .. } => 1,
-        Outcome::BothMisbehave { .. } => 2,
-        Outcome::Conditional { .. } => 3,
-        Outcome::Unknown { .. } => 4,
-        Outcome::Same { .. } => 5,
-    }
-}
-
-/// Cuts what can be long in an outcome: the bytes behind a pointer, and a
-/// tool's message. No number is cut: the longest is 32 digits.
-fn shorten(o: &mut Outcome) {
-    let bytes = |inputs: &mut Vec<InputValue>| {
-        for hex in inputs.iter_mut().map(|i| &mut i.bytes_hex).filter(|hex| hex.len() > FIELD_CHARS) {
-            let count = hex.len() / 2;
-            hex.truncate(FIELD_CHARS);
-            hex.push_str(&format!("... ({count} bytes in all)"));
-        }
+    let note = if receipt.functions.iter().any(|f| no_flags(&f.outcome)) {
+        "For `no build information`, call `check` again with `compile_commands` or `cflags`."
+    } else {
+        ""
     };
-    let words = |text: &mut String| {
-        if let Some((end, _)) = text.char_indices().nth(FIELD_CHARS) {
-            text.truncate(end);
-            text.push_str("... (cut)");
-        }
+    let place = Place {
+        most: limit,
+        size: str::len,
+        note: note.to_string(),
+        entry_hint: "Call `check` with `file` and `function` to see one.",
+        rest_hint: "",
     };
-    match o {
-        Outcome::Changed { checks, inputs, .. } | Outcome::Conditional { checks, inputs } => {
-            bytes(inputs);
-            checks.iter_mut().for_each(words);
-        }
-        Outcome::NewCrash { inputs, sanitizer } | Outcome::BothMisbehave { inputs, sanitizer } => {
-            bytes(inputs);
-            words(sanitizer);
-        }
-        Outcome::Unknown { reason } => words(reason),
-        Outcome::Same { .. } => {}
-    }
+    markdown_for(receipt, &place)
 }

@@ -172,7 +172,7 @@ fn a_new_crash_is_reported_with_its_input() {
     assert!(!failed);
     assert!(text.lines().next().unwrap().ends_with(": 1 new_crash."), "{text}");
     assert!(text.contains("- `get_or_default` in `src/case.c`: the new version fails `AddressSanitizer"), "{text}");
-    assert!(text.contains("\n- i = `"), "{text}");
+    assert!(text.contains("\n- `i = "), "{text}");
 }
 
 #[test]
@@ -193,7 +193,7 @@ fn same_comes_with_its_bounds_and_limits() {
     assert!(text.lines().next().unwrap().ends_with(": 1 same."), "{text}");
     assert!(text.contains("loops unwound up to 17 times, 8 elements behind each pointer parameter"), "{text}");
     for limit in LIMITS {
-        assert!(text.contains(limit), "no {limit} in {text}");
+        assert!(text.replace('`', "").contains(limit), "no {limit} in {text}");
     }
     // With no flags nothing is decided, and the agent is told what to add.
     let (text, failed) = said(&answers[1]);
@@ -380,9 +380,11 @@ fn function(name: String, outcome: Outcome) -> FunctionReceipt {
         return_type: "int".into(),
         return_base_type: String::new(),
         parameters: vec![Parameter { name: "p".into(), c_type: "char *".into(), base_type: String::new() }],
+        globals: vec![],
         outcome,
         harness_sha256: None,
         stand_ins: vec![],
+        stand_in_types: Default::default(),
         library_models: vec![],
         unreached_lines: Some(vec![]),
     }
@@ -405,7 +407,7 @@ fn a_large_report_keeps_what_is_serious_and_counts_the_rest() {
         .collect();
     let inputs = vec![InputValue { name: "shipm_buf_0".into(), bytes_hex: "ab".repeat(100_000) }];
     let sanitizer = "AddressSanitizer: heap-buffer-overflow".to_string();
-    functions.push(function("crashes".into(), Outcome::NewCrash { inputs, sanitizer }));
+    functions.push(function("crashes".into(), Outcome::NewCrash { inputs, sanitizer, differences: vec![] }));
     let mut r = receipt(functions);
     r.added = vec![FunctionRef { path: "src/a.c".into(), name: "fresh".into() }];
     r.unchecked_files = vec![UncheckedFile { path: "src/big.c".into(), reason: "larger than 32 MB".into() }];
@@ -420,7 +422,7 @@ fn a_large_report_keeps_what_is_serious_and_counts_the_rest() {
         "{text}"
     );
     assert!(text.contains("`crashes` in `src/a.c`: the new version fails"), "{text}");
-    assert!(text.contains("... (100000 bytes in all)"), "{text}");
+    assert!(text.contains(", ... (100000 in all)`"), "{text}");
     // What is shown and what is left out add up.
     let shown = text.matches("- `unknown_").count();
     assert!(shown > 0 && shown < 200, "{shown}");
@@ -428,6 +430,6 @@ fn a_large_report_keeps_what_is_serious_and_counts_the_rest() {
     let left_out = format!("Left out below, to keep this short: {} unknown, {rest}.", 200 - shown);
     assert!(text.contains(&left_out), "{text}");
     for limit in LIMITS {
-        assert!(text.contains(limit), "no {limit}");
+        assert!(text.replace('`', "").contains(limit), "no {limit}");
     }
 }

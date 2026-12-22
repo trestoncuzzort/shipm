@@ -29,8 +29,12 @@ use std::time::Duration;
 use anyhow::{anyhow, bail, Result};
 use serde_json::{Map, Value};
 
-use crate::model::{InputValue, Unsupported};
+pub use crate::model::Difference;
+use crate::model::{InputValue, Part, Unsupported, END, RETURNED};
+use crate::origin::Origins;
+use crate::rename::OLD_SUFFIX;
 use crate::sandbox::{self, Folder, Job};
+use crate::text::{cut, shorten};
 use crate::tools::Toolchain;
 
 /// `main`, and what the generated text calls: a unit of its own in each
@@ -60,7 +64,8 @@ pub enum End {
     /// The function returned, and every result was reported.
     Returned,
     /// A sanitizer stopped it. The report, without addresses or folder
-    /// names, so the same run always gives the same text.
+    /// names, so the same run always gives the same text. It ends with a
+    /// line of the unit, as `(new.c:12)`, until [`ReplayRun::located`].
     Crashed(String),
     /// It ended itself without returning: a failed assert, written as
     /// `assert(n >= 0)`, a call that ends the program, as `exit(1)`, or one
@@ -124,37 +129,110 @@ impl ReplayRun {
     pub fn never_ended(&self) -> bool {
         matches!(self.end, End::TimedOut(ran) if ran >= HANG_AFTER)
     }
+
+    /// The run with the place of a crash in the project's own files: line 12
+    /// of the unit becomes the source line it came from. `named` writes a
+    /// source file's name as a report shows it.
+    pub fn located(mut self, origins: &Origins, named: &dyn Fn(&str) -> String) -> ReplayRun {
+        if let End::Crashed(report) = &mut self.end {
+            let place = report.strip_suffix(')').and_then(|r| r.rsplit_once(" ("));
+            if let Some((what, line)) = place.and_then(|(what, place)| Some((what, unit_line(place)?))) {
+                *report = match origins.at(line) {
+                    Some((file, line)) => format!("{what} ({}:{line})", named(file)),
+                    // Past the unit's own lines stands what shipm wrote.
+                    None => format!("{what} (code shipm generated)"),
+                };
+            }
+        }
+        self
+    }
 }
 
-/// One result in which the two versions differ.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Difference {
-    /// The model's name for the check: `shipm.return`, `shipm.param.buf`...
-    pub check: String,
-    /// Each version's bytes as hex, or, for `shipm.calls`, its calls in
-    /// order as `ext(05000000), log_it()`.
-    pub old: String,
-    pub new: String,
-}
-
-/// Where two runs that both returned differ, in the harness's order.
+/// Where two runs differ, in the harness's order. When one did not return,
+/// that is how they ended, and what the other returned.
 ///
 /// The names come from the old version's run alone: the new version's
 /// program could report a result under any name. One it leaves out counts as
-/// different.
+/// different. How much it reports is its own choice too, so of a long value
+/// only the part that starts to differ is kept.
 pub fn differences(old: &ReplayRun, new: &ReplayRun) -> Vec<Difference> {
+    if (&old.end, &new.end) != (&End::Returned, &End::Returned) {
+        let (was, is) = (ended(&old.end), ended(&new.end));
+        let mut found = Vec::new();
+        if was != is {
+            found.push(Difference { check: END.into(), old: was, new: is, part: None });
+        }
+        let returned = |run: &ReplayRun| match run.end {
+            End::Returned => run.value("return").unwrap_or_default().to_string(),
+            _ => String::new(),
+        };
+        let (was, is) = (returned(old), returned(new));
+        if was != is {
+            found.push(bytes_differ("return", &was, &is));
+        }
+        return found;
+    }
     let mut found: Vec<Difference> = old
         .values
         .iter()
         .map(|(name, was)| (name, was, new.value(name).unwrap_or_default()))
         .filter(|(_, was, is)| was != is)
-        .map(|(name, was, is)| Difference { check: format!("shipm.{name}"), old: was.clone(), new: is.to_string() })
+        .map(|(name, was, is)| bytes_differ(name, was, is))
         .collect();
     if old.calls != new.calls {
-        let list = |calls: &[Call]| calls.iter().map(Call::to_string).collect::<Vec<_>>().join(", ");
-        found.push(Difference { check: "shipm.calls".into(), old: list(&old.calls), new: list(&new.calls) });
+        found.push(calls_differ(&old.calls, &new.calls));
     }
     found
+}
+
+/// How a run ended, as a [`Difference`] and every outcome say it.
+pub fn ended(end: &End) -> String {
+    match end {
+        End::Returned => RETURNED.into(),
+        End::Crashed(why) | End::Stopped(why) | End::Cut(why) => own_names(why),
+        End::TimedOut(ran) => format!("still running after {} s", ran.as_secs()),
+    }
+}
+
+/// `text` from the old version's program with its functions called what the
+/// project calls them.
+pub fn own_names(text: &str) -> String {
+    text.replace(OLD_SUFFIX, "")
+}
+
+/// The most bytes of a value that a difference keeps.
+const KEPT_BYTES: usize = 256;
+/// The part starts at a multiple of this, so that it starts with a whole
+/// element whatever the number type.
+const ALIGNED: usize = 16;
+
+fn bytes_differ(name: &str, was: &str, is: &str) -> Difference {
+    let check = format!("shipm.{name}");
+    if was.len().max(is.len()) <= 2 * KEPT_BYTES {
+        return Difference { check, old: was.into(), new: is.into(), part: None };
+    }
+    let same = was.bytes().zip(is.bytes()).take_while(|(a, b)| a == b).count() / 2;
+    let offset = same / ALIGNED * ALIGNED;
+    // Hex digits, so every index is a character's.
+    let from = |hex: &str| hex.get(2 * offset..).map_or("", |rest| &rest[..rest.len().min(2 * KEPT_BYTES)]).to_string();
+    let part = Some(Part { offset: offset as u64, size: was.len() as u64 / 2 });
+    Difference { check, old: from(was), new: from(is), part }
+}
+
+/// The most calls a difference lists, and the most characters of one.
+const LISTED_CALLS: usize = 32;
+const CALL_CHARS: usize = 256;
+
+fn calls_differ(was: &[Call], is: &[Call]) -> Difference {
+    let whole = was.len().max(is.len()) <= LISTED_CALLS;
+    let same = was.iter().zip(is).take_while(|(a, b)| a == b).count();
+    let offset = if whole { 0 } else { same };
+    let list = |calls: &[Call]| {
+        let calls = calls.iter().skip(offset).take(LISTED_CALLS);
+        calls.map(|c| cut(&c.to_string(), CALL_CHARS)).collect::<Vec<_>>().join(", ")
+    };
+    let part = (!whole).then_some(Part { offset: offset as u64, size: was.len() as u64 });
+    Difference { check: "shipm.calls".into(), old: list(was), new: list(is), part }
 }
 
 /// Fills every local variable that has no initial value with one fixed
@@ -353,10 +431,10 @@ pub fn run(tc: &Toolchain, bin: &Path, inputs: &[InputValue], timeout: Duration,
         match (status.code(), lines.stopped) {
             (Some(SANITIZER_EXIT), _) => match last_report(&String::from_utf8_lossy(&done.output.stderr)) {
                 Some(Report::MemoryCap) => End::Cut(format!("memory cap of {memory_mb} MB reached")),
-                Some(Report::Error(text)) => End::Crashed(text),
+                Some(Report::Error(text)) => End::Crashed(shorten(&text)),
                 None => cut(),
             },
-            (Some(STOPPED_EXIT), Some(why)) => End::Stopped(why),
+            (Some(STOPPED_EXIT), Some(why)) => End::Stopped(shorten(&why)),
             // The last line and the runtime's own exit: code under check that
             // ends the program early (exit(0)) never gets both.
             (Some(0), None) if lines.done => End::Returned,
@@ -388,7 +466,12 @@ impl Lines {
             let text = |key: &str| m.get(key).and_then(Value::as_str).map(str::to_string);
             if let Some(name) = text("value") {
                 match text("hex").filter(|hex| is_name(&name) && is_hex(hex)) {
-                    Some(hex) => lines.values.push((name, hex)),
+                    Some(mut hex) => {
+                        if name == "return" {
+                            hex.truncate(NUMBER_DIGITS);
+                        }
+                        lines.values.push((name, hex));
+                    }
                     None => lines.problems.push("a result that cannot be read".into()),
                 }
             } else if let Some(name) = text("call") {
@@ -411,6 +494,10 @@ impl Lines {
         lines
     }
 }
+
+/// The hex digits of the longest number a function returns. More is a line
+/// the code under check wrote itself, and the receipt keeps this value whole.
+const NUMBER_DIGITS: usize = 32;
 
 fn call_args(line: &Map<String, Value>) -> Option<Vec<String>> {
     let args = line.get("args")?.as_array()?;
@@ -444,28 +531,82 @@ fn last_report(stderr: &str) -> Option<Report> {
             return Some(Report::MemoryCap);
         }
         if let Some((_, rest)) = line.split_once("ERROR: AddressSanitizer: ") {
-            let kind = rest.split_whitespace().next().unwrap_or("error");
-            let frame = lines[k + 1..].iter().find_map(|l| asan_frame(l));
-            return Some(Report::Error(match frame {
+            let mut words = rest.split_whitespace();
+            // These two start a sentence where the others give a name.
+            let kind = match (words.next().unwrap_or("error"), words.next()) {
+                ("attempting", Some("free")) => "bad-free",
+                ("attempting", Some(kind)) => kind,
+                ("requested", _) => "allocation-size-too-big",
+                (kind, _) => kind,
+            };
+            let stack = lines[k + 1..].iter().skip_while(|l| frame(l).is_none()).map_while(|l| frame(l));
+            return Some(Report::Error(match crashed_in(&stack.collect::<Vec<_>>()) {
                 Some(at) => format!("AddressSanitizer: {kind} in {at}"),
                 None => format!("AddressSanitizer: {kind}"),
             }));
         }
         let (place, message) = line.split_once(": runtime error: ")?;
-        Some(Report::Error(format!("UndefinedBehaviorSanitizer: {} ({})", message.trim(), file_line(place))))
+        let message = without_addresses(message.trim());
+        Some(Report::Error(format!("UndefinedBehaviorSanitizer: {message} ({})", file_line(place))))
     })
 }
 
-/// `    #0 0x5581 in f /tmp/x/new.c:12:13` gives `f (new.c:12)`.
-fn asan_frame(line: &str) -> Option<String> {
-    let rest = line.trim_start().strip_prefix("#0 ")?;
-    let (_, after_in) = rest.split_once(" in ")?;
-    let mut parts = after_in.split_whitespace();
-    let function = parts.next()?;
-    Some(match parts.next() {
-        Some(place) => format!("{function} ({})", file_line(place)),
-        None => function.to_string(),
-    })
+/// One line of a stack: the function, empty when it has no name, and the
+/// file and line when the program knows them.
+struct Frame<'a> {
+    function: &'a str,
+    place: Option<String>,
+}
+
+/// `    #0 0x5581 in f /tmp/x/new.c:12:13` gives `f` and `new.c:12`. Code
+/// without line numbers names its library there, `(/lib/libc.so.6+0x2a1c9)`,
+/// which says nothing about the project.
+fn frame(line: &str) -> Option<Frame<'_>> {
+    let (number, rest) = line.trim_start().strip_prefix('#')?.split_once(' ')?;
+    number.parse::<u32>().ok()?;
+    let (function, place) = match rest.split_once(" in ") {
+        Some((_, named)) => named.split_once(' ').unwrap_or((named, "")),
+        None => ("", ""),
+    };
+    let place = place.trim();
+    Some(Frame { function, place: (!place.is_empty() && !place.starts_with('(')).then(|| file_line(place)) })
+}
+
+/// Where a crash happened, from the innermost frame out: `f (new.c:12)`. A
+/// crash inside a library's code is the project's call to it:
+/// `memcpy, called from f (new.c:12)`.
+fn crashed_in(stack: &[Frame]) -> Option<String> {
+    let at = |f: &Frame| match &f.place {
+        Some(place) => format!("{} ({place})", f.function),
+        None => f.function.to_string(),
+    };
+    let own = stack.iter().position(|f| f.place.as_deref().and_then(unit_line).is_some());
+    match own {
+        Some(k) if k > 0 && !stack[k - 1].function.is_empty() => {
+            Some(format!("{}, called from {}", stack[k - 1].function, at(&stack[k])))
+        }
+        Some(k) => Some(at(&stack[k])),
+        None => stack.first().filter(|f| !f.function.is_empty()).map(at),
+    }
+}
+
+/// The line that `new.c:12` or `old.c:12` names in a version's unit (see
+/// [`build`]).
+fn unit_line(place: &str) -> Option<u32> {
+    [Side::Old, Side::New].iter().find_map(|side| place.strip_prefix(side.name())?.strip_prefix(".c:")?.parse().ok())
+}
+
+/// `text` with each address (`0x7ffd5e8e3b44`) written as `<address>`: the
+/// next run has others.
+fn without_addresses(text: &str) -> String {
+    let mut parts = text.split("0x");
+    let mut out = parts.next().unwrap_or_default().to_string();
+    for part in parts {
+        let digits = part.bytes().take_while(u8::is_ascii_hexdigit).count();
+        out.push_str(if digits > 0 { "<address>" } else { "0x" });
+        out.push_str(&part[digits..]);
+    }
+    out
 }
 
 /// `/tmp/x/new.c:12:13` gives `new.c:12`.

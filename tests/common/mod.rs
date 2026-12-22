@@ -168,3 +168,34 @@ pub fn check_built(dir: &Path, build: &str) -> Output {
 pub fn receipt_of(dir: &Path) -> Option<serde_json::Value> {
     serde_json::from_str(&fs::read_to_string(dir.join("out/receipt.json")).ok()?).ok()
 }
+
+/// `body` without its code spans, read as CommonMark reads them.
+pub fn outside_code(body: &str) -> String {
+    let (mut out, mut rest) = (String::new(), body);
+    while let Some(at) = rest.find(['`', '\\']) {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        if let Some(escaped) = rest.strip_prefix('\\') {
+            let n = escaped.chars().next().map_or(0, char::len_utf8);
+            out.push_str("\\?");
+            rest = &escaped[n..];
+            continue;
+        }
+        let ticks = rest.len() - rest.trim_start_matches('`').len();
+        rest = &rest[ticks..];
+        // The next run of exactly as many backticks closes the span.
+        let mut from = 0;
+        let close = loop {
+            let start = from + rest[from..].find('`').unwrap_or_else(|| panic!("an open code span: {rest}"));
+            let run = rest[start..].len() - rest[start..].trim_start_matches('`').len();
+            if run == ticks {
+                break start;
+            }
+            from = start + run;
+        };
+        assert!(!rest[..close].contains(['\n', '\r']), "a code span over lines: {}", &rest[..close]);
+        out.push('C');
+        rest = &rest[close + ticks..];
+    }
+    out + rest
+}

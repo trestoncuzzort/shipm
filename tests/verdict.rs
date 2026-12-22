@@ -2,7 +2,7 @@ use std::cell::{Cell, RefCell};
 
 use anyhow::{anyhow, Result};
 use shipm::cbmc::{CbmcResult, Property, Status};
-use shipm::model::{InputValue, Outcome};
+use shipm::model::{Difference, InputValue, Outcome};
 use shipm::replay::{Call, End, ReplayRun, Side, HANG_AFTER};
 use shipm::verdict::{decide, deepen, past_the_bounds, unwind_schedule};
 
@@ -103,6 +103,10 @@ fn every_kind() -> Vec<Property> {
     ]
 }
 
+fn differs(check: &str, old: &str, new: &str) -> Difference {
+    Difference { check: check.into(), old: old.into(), new: new.into(), part: None }
+}
+
 const OVERFLOW: &str = "UndefinedBehaviorSanitizer: signed integer overflow (new.c:7)";
 
 #[test]
@@ -134,6 +138,7 @@ fn both_return_and_differ_is_changed_whatever_the_property() {
                 old_return_hex: Some("0f000000".into()),
                 new_return_hex: Some("10000000".into()),
                 old_crashes: false,
+                differences: vec![differs("shipm.return", "0f000000", "10000000")],
             }
         );
     }
@@ -144,7 +149,8 @@ fn old_returns_and_new_crashes_is_new_crash_whatever_the_property() {
     for p in every_kind() {
         let inputs = p.inputs.clone();
         let outcome = decide_pair(&result(vec![p]), returned("00"), crashed(OVERFLOW));
-        assert_eq!(outcome, Outcome::NewCrash { inputs, sanitizer: OVERFLOW.into() });
+        let differences = vec![differs("shipm.end", "returned", OVERFLOW), differs("shipm.return", "00", "")];
+        assert_eq!(outcome, Outcome::NewCrash { inputs, sanitizer: OVERFLOW.into(), differences });
     }
 }
 
@@ -217,7 +223,11 @@ fn a_version_that_differs_from_itself_shows_nothing() {
 #[test]
 fn difference_that_needs_a_stand_in_is_conditional() {
     let failed = check(1, "shipm.return", Status::Failure);
-    let want = Outcome::Conditional { checks: vec!["shipm.return".into()], inputs: failed.inputs.clone() };
+    let want = Outcome::Conditional {
+        checks: vec!["shipm.return".into()],
+        inputs: failed.inputs.clone(),
+        differences: vec![differs("shipm.return", "00", "01")],
+    };
     let cbmc = result(vec![failed]);
     assert_eq!(decide_pair(&cbmc, on_an_answer(returned("00")), on_an_answer(returned("01"))), want);
     // A call only one version makes is an answer the difference may rest on.
@@ -247,7 +257,8 @@ fn crash_in_both_copies_is_both_misbehave() {
     for p in every_kind() {
         let inputs = p.inputs.clone();
         let outcome = decide_pair(&result(vec![p]), crashed("UBSan: old"), crashed(OVERFLOW));
-        assert_eq!(outcome, Outcome::BothMisbehave { inputs, sanitizer: OVERFLOW.into() });
+        let differences = vec![differs("shipm.end", "UBSan: old", OVERFLOW)];
+        assert_eq!(outcome, Outcome::BothMisbehave { inputs, sanitizer: OVERFLOW.into(), differences });
     }
 }
 
@@ -266,6 +277,10 @@ fn crash_only_in_the_old_copy_is_a_change_that_fixes_it() {
                 old_return_hex: None,
                 new_return_hex: Some("10000000".into()),
                 old_crashes: true,
+                differences: vec![
+                    differs("shipm.end", "AddressSanitizer: stack-buffer-overflow in f (old.c:9)", "returned"),
+                    differs("shipm.return", "", "10000000"),
+                ],
             }
         );
     }
@@ -278,7 +293,11 @@ fn an_assert_only_one_version_fails() {
     let cbmc = result(vec![failed]);
     assert_eq!(
         decide_pair(&cbmc, returned("00"), stopped("assert(n > 0)")),
-        Outcome::NewCrash { inputs: inputs.clone(), sanitizer: "assert(n > 0)".into() }
+        Outcome::NewCrash {
+            inputs: inputs.clone(),
+            sanitizer: "assert(n > 0)".into(),
+            differences: vec![differs("shipm.end", "returned", "assert(n > 0)"), differs("shipm.return", "00", "")],
+        }
     );
     assert_eq!(
         decide_pair(&cbmc, stopped("assert(n > 0)"), returned("00")),
@@ -288,6 +307,7 @@ fn an_assert_only_one_version_fails() {
             old_return_hex: None,
             new_return_hex: Some("00".into()),
             old_crashes: true,
+            differences: vec![differs("shipm.end", "assert(n > 0)", "returned"), differs("shipm.return", "", "00")],
         }
     );
     // Both end their run: they end alike.
@@ -295,7 +315,8 @@ fn an_assert_only_one_version_fails() {
     assert!(is_not_reproduced(&both), "{both:?}");
     // An assert is no memory error: a sanitizer's report still counts.
     let worse = decide_pair(&cbmc, stopped("assert(n > 0)"), crashed(OVERFLOW));
-    assert_eq!(worse, Outcome::NewCrash { inputs, sanitizer: OVERFLOW.into() });
+    let differences = vec![differs("shipm.end", "assert(n > 0)", OVERFLOW)];
+    assert_eq!(worse, Outcome::NewCrash { inputs, sanitizer: OVERFLOW.into(), differences });
     let conditional = decide_pair(&cbmc, returned("00"), on_an_answer(stopped("die()")));
     assert!(matches!(conditional, Outcome::Conditional { .. }), "{conditional:?}");
 }
@@ -327,9 +348,13 @@ fn hung() -> ReplayRun {
 fn a_version_that_never_ends_is_a_finding() {
     let cbmc = result(vec![overflow()]);
     let inputs = cbmc.properties[0].inputs.clone();
-    let new_crash = Outcome::NewCrash { inputs: inputs.clone(), sanitizer: HANG.into() };
-    assert_eq!(decide_pair(&cbmc, returned("00"), hung()), new_crash);
-    assert_eq!(decide_pair(&cbmc, stopped("exit(1)"), hung()), new_crash);
+    let new_crash = |old: &str, returned: &[Difference]| {
+        let differences = [&[differs("shipm.end", old, HANG)], returned].concat();
+        Outcome::NewCrash { inputs: inputs.clone(), sanitizer: HANG.into(), differences }
+    };
+    let value = [differs("shipm.return", "00", "")];
+    assert_eq!(decide_pair(&cbmc, returned("00"), hung()), new_crash("returned", &value));
+    assert_eq!(decide_pair(&cbmc, stopped("exit(1)"), hung()), new_crash("exit(1)", &[]));
     for ended in [returned("00"), stopped("exit(1)")] {
         let fixed = decide_pair(&cbmc, hung(), ended);
         let Outcome::Changed { checks, old_crashes: true, .. } = &fixed else { panic!("{fixed:?}") };
@@ -338,7 +363,9 @@ fn a_version_that_never_ends_is_a_finding() {
     // Both may only be slow.
     assert!(is_not_reproduced(&decide_pair(&cbmc, hung(), hung())));
     // Each version's own words, since they are not the same.
-    let Outcome::BothMisbehave { sanitizer, .. } = decide_pair(&cbmc, crashed(OVERFLOW), hung()) else { panic!() };
+    let both = decide_pair(&cbmc, crashed(OVERFLOW), hung());
+    let Outcome::BothMisbehave { sanitizer, differences, .. } = both else { panic!() };
+    assert_eq!(differences, [differs("shipm.end", OVERFLOW, HANG)]);
     assert_eq!(sanitizer, format!("{OVERFLOW} (old version), {HANG} (new version)"));
     let conditional = decide_pair(&cbmc, returned("00"), on_an_answer(hung()));
     assert!(matches!(conditional, Outcome::Conditional { .. }), "{conditional:?}");
@@ -365,8 +392,11 @@ fn an_input_that_passes_a_bound_is_replayed() {
     let cbmc = passed_bound("f");
     let (hang, _) = past(&cbmc, returned("00"), hung());
     assert!(matches!(&hang, Some(Outcome::NewCrash { sanitizer, .. }) if sanitizer == HANG), "{hang:?}");
-    let (differs, _) = past(&cbmc, returned("00"), returned("01"));
-    assert!(matches!(differs, Some(Outcome::Changed { old_crashes: false, .. })), "{differs:?}");
+    let ends = [differs("shipm.end", "returned", HANG), differs("shipm.return", "00", "")];
+    assert_eq!(hang.unwrap().differences(), ends);
+    let (changed, _) = past(&cbmc, returned("00"), returned("01"));
+    assert!(matches!(changed, Some(Outcome::Changed { old_crashes: false, .. })), "{changed:?}");
+    assert_eq!(changed.unwrap().differences(), [differs("shipm.return", "00", "01")]);
     assert_eq!(past(&cbmc, returned("00"), returned("00")).0, None);
     assert_eq!(past(&result(vec![overflow()]), returned("00"), hung()).0, None, "no bound was passed");
 }
@@ -559,6 +589,7 @@ fn changed_outcome() -> Outcome {
         old_return_hex: None,
         new_return_hex: None,
         old_crashes: false,
+        differences: vec![],
     }
 }
 
@@ -679,6 +710,7 @@ fn outcome_serialises_tagged() {
     assert_eq!(json, r#"{"outcome":"same","bounded":true,"reason":null}"#);
     let json = serde_json::to_string(&Outcome::Unknown { reason: "time cap".into() }).unwrap();
     assert_eq!(json, r#"{"outcome":"unknown","reason":"time cap"}"#);
-    let json = serde_json::to_string(&Outcome::NewCrash { inputs: vec![], sanitizer: "x".into() }).unwrap();
+    let json = serde_json::to_string(&Outcome::NewCrash { inputs: vec![], sanitizer: "x".into(), differences: vec![] })
+        .unwrap();
     assert!(json.starts_with(r#"{"outcome":"new_crash""#), "{json}");
 }

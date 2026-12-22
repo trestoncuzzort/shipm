@@ -210,18 +210,25 @@ fn a_shards_packages_are_listed_once_each() {
 // What counts as right.
 
 fn changed(old_crashes: bool) -> Outcome {
-    Outcome::Changed { checks: vec![], inputs: vec![], old_return_hex: None, new_return_hex: None, old_crashes }
+    Outcome::Changed {
+        checks: vec![],
+        inputs: vec![],
+        old_return_hex: None,
+        new_return_hex: None,
+        old_crashes,
+        differences: vec![],
+    }
 }
 
 #[test]
 fn each_expectation_says_which_outcomes_are_right_and_which_are_false_alarms() {
     let outcomes = [
         ("same", Outcome::Same { bounded: false, reason: None }),
-        ("both_misbehave", Outcome::BothMisbehave { inputs: vec![], sanitizer: "x".into() }),
+        ("both_misbehave", Outcome::BothMisbehave { inputs: vec![], sanitizer: "x".into(), differences: vec![] }),
         ("changed", changed(false)),
         ("changed, old crashes", changed(true)),
-        ("new_crash", Outcome::NewCrash { inputs: vec![], sanitizer: "x".into() }),
-        ("conditional", Outcome::Conditional { checks: vec![], inputs: vec![] }),
+        ("new_crash", Outcome::NewCrash { inputs: vec![], sanitizer: "x".into(), differences: vec![] }),
+        ("conditional", Outcome::Conditional { checks: vec![], inputs: vec![], differences: vec![] }),
         ("unknown", Outcome::Unknown { reason: "time cap".into() }),
     ];
     for (expect, right, false_alarms) in [

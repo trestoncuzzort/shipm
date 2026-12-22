@@ -67,6 +67,12 @@ fn which(tool: &str, path: &OsStr) -> Option<PathBuf> {
     })
 }
 
+/// A program's name without its folder, for messages: they reach the
+/// receipt, which holds no path of this machine.
+pub fn program_name(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
 fn cbmc_version(cbmc: &Path) -> Result<String> {
     let out = Command::new(cbmc)
         .arg("--version")
@@ -114,7 +120,7 @@ pub fn run_with_input(cmd: &mut Command, stdin: Stdio, timeout: Duration, output
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .with_context(|| format!("starting {:?}", cmd.get_program()))?;
+        .with_context(|| format!("starting {}", program_name(&cmd.get_program().to_string_lossy())))?;
     let drain = |stream: Option<Box<dyn Read + Send>>| thread::spawn(move || both_ends(stream, output_cap));
     let stdout = drain(child.stdout.take().map(|s| Box::new(s) as Box<dyn Read + Send>));
     let stderr = drain(child.stderr.take().map(|s| Box::new(s) as Box<dyn Read + Send>));

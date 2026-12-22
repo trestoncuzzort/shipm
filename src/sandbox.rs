@@ -21,7 +21,7 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 
 use crate::seccomp;
-use crate::tools::{run_with_timeout, Finished, Toolchain};
+use crate::tools::{program_name, run_with_timeout, Finished, Toolchain};
 
 /// One command to run in the sandbox.
 #[derive(Debug, Clone)]
@@ -272,6 +272,7 @@ pub fn run(tc: &Toolchain, job: &Job) -> Result<Finished> {
         }
     }
     cmd.arg("--").args(job.argv);
-    run_with_timeout(&mut cmd, job.timeout, job.output_bytes)
-        .with_context(|| format!("running {} in the sandbox", job.argv.first().map_or("nothing", String::as_str)))
+    run_with_timeout(&mut cmd, job.timeout, job.output_bytes).with_context(|| {
+        format!("running {} in the sandbox", job.argv.first().map_or("nothing", |program| program_name(program)))
+    })
 }

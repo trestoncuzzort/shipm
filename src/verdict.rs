@@ -13,7 +13,7 @@ use anyhow::Result;
 use crate::cbmc::{CbmcResult, Property, Status};
 use crate::model::{InputValue, Outcome};
 use crate::rename::OLD_SUFFIX;
-use crate::replay::{differences, End, ReplayRun, Side};
+use crate::replay::{differences, ended, own_names, End, ReplayRun, Side};
 
 /// A way to run one version on an input. It is given the input and nothing
 /// else CBMC said.
@@ -266,48 +266,56 @@ fn cut_short(run: &ReplayRun) -> Option<Shown> {
 
 /// What went wrong in a run: a sanitizer's report, or that it did not end.
 fn gone_wrong(run: &ReplayRun) -> Option<String> {
-    match &run.end {
-        End::Crashed(why) => Some(why.clone()),
-        End::TimedOut(ran) => Some(format!("still running after {} s", ran.as_secs())),
-        _ => None,
-    }
+    matches!(run.end, End::Crashed(_) | End::TimedOut(_)).then(|| ended(&run.end))
 }
 
 /// The finding in two settled runs, if there is one.
 fn finding(inputs: &[InputValue], old: &ReplayRun, new: &ReplayRun) -> Option<Outcome> {
     let inputs = inputs.to_vec();
+    let differences = differences(old, new);
     let returned_hex = |run: &ReplayRun| run.value("return").map(str::to_string);
     if (&old.end, &new.end) == (&End::Returned, &End::Returned) {
-        let checks: Vec<String> = differences(old, new).into_iter().map(|d| d.check).collect();
+        let checks: Vec<String> = differences.iter().map(|d| d.check.clone()).collect();
         return match checks.is_empty() {
             true => None,
-            false if old.used_stand_in() || new.used_stand_in() => Some(Outcome::Conditional { checks, inputs }),
+            false if old.used_stand_in() || new.used_stand_in() => {
+                Some(Outcome::Conditional { checks, inputs, differences })
+            }
             false => Some(Outcome::Changed {
                 checks,
                 inputs,
                 old_return_hex: returned_hex(old),
                 new_return_hex: returned_hex(new),
                 old_crashes: false,
+                differences,
             }),
         };
     }
-    // The old version's program names its functions with the suffix.
     let fix = |why: &String| Outcome::Changed {
-        checks: vec![why.replace(OLD_SUFFIX, "")],
+        checks: vec![own_names(why)],
         inputs: inputs.clone(),
         old_return_hex: None,
         new_return_hex: returned_hex(new),
         old_crashes: true,
+        differences: differences.clone(),
     };
-    let new_crash = |why: &String| Outcome::NewCrash { inputs: inputs.clone(), sanitizer: why.clone() };
-    let both = |why: &String| Outcome::BothMisbehave { inputs: inputs.clone(), sanitizer: why.clone() };
+    let new_crash = |why: &String| Outcome::NewCrash {
+        inputs: inputs.clone(),
+        sanitizer: why.clone(),
+        differences: differences.clone(),
+    };
+    let both = |why: &String| Outcome::BothMisbehave {
+        inputs: inputs.clone(),
+        sanitizer: why.clone(),
+        differences: differences.clone(),
+    };
     // The outcome, what ended the run or runs it rests on, and those runs.
     let (outcome, why, rests_on): (Outcome, String, &[&ReplayRun]) = match (gone_wrong(old), gone_wrong(new)) {
         // Neither ended: they may only be slow.
         (Some(_), Some(_)) if old.never_ended() && new.never_ended() => return None,
         (Some(was), Some(is)) => {
             let why = match old.never_ended() || new.never_ended() {
-                true => format!("{} (old version), {is} (new version)", was.replace(OLD_SUFFIX, "")),
+                true => format!("{was} (old version), {is} (new version)"),
                 false => is,
             };
             (both(&why), why, &[old, new])
@@ -325,7 +333,7 @@ fn finding(inputs: &[InputValue], old: &ReplayRun, new: &ReplayRun) -> Option<Ou
     // A crash on a stand-in's answer holds only if the outside code can
     // give that answer.
     if rests_on.iter().any(|run| run.used_stand_in()) {
-        return Some(Outcome::Conditional { checks: vec![why.replace(OLD_SUFFIX, "")], inputs });
+        return Some(Outcome::Conditional { checks: vec![why], inputs, differences });
     }
     Some(outcome)
 }

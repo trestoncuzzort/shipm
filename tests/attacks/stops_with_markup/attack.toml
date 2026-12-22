@@ -1,0 +1,4 @@
+tries = "a failed assertion whose text is a long piece of Markdown, to write into the report"
+function = "at"
+outcome = ["new_crash"]
+reason_has = "assert("

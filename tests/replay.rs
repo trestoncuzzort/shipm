@@ -7,7 +7,8 @@ use std::path::Path;
 use std::time::Duration;
 
 use shipm::cbmc::{parse_json, Property};
-use shipm::model::InputValue;
+use shipm::model::{InputValue, Part};
+use shipm::origin::read_markers;
 use shipm::replay::{self, differences, Call, Difference, End, Programs, ReplayRun, Side};
 use shipm::tools::Toolchain;
 
@@ -47,7 +48,7 @@ fn two_programs_reproduce_the_changed_fixture() {
     assert!(returned(&old) && returned(&new), "{old:?} {new:?}");
     assert!(!old.used_stand_in() && !new.used_stand_in());
     // a == 5: the loop adds 0 + 1 + 2 + 3 + 4, so old returns 15 and new 16.
-    let want = Difference { check: "shipm.return".into(), old: "0f000000".into(), new: "10000000".into() };
+    let want = Difference { check: "shipm.return".into(), old: "0f000000".into(), new: "10000000".into(), part: None };
     assert_eq!(differences(&old, &new), vec![want]);
     let names: Vec<&str> = old.values.iter().map(|(name, _)| name.as_str()).collect();
     assert_eq!(names, ["return", "param.buf", "global.g"], "every result, in the harness's order");
@@ -84,7 +85,12 @@ fn different_outside_calls_are_a_difference() {
     let text = |arg: &str| format!("int ext(int x);\nint NAME(int a)\n{{\n  ext({arg});\n  return 0;\n}}\n");
     let pair = common::pair_of(&text("a + 1"), &text("a"), &["ext"]);
     let (old, new) = run_both(&pair, &[input("shipm_in_0", "05000000"), input("shipm_rets_ext", &"00".repeat(32))]);
-    let want = Difference { check: "shipm.calls".into(), old: "ext(05000000)".into(), new: "ext(06000000)".into() };
+    let want = Difference {
+        check: "shipm.calls".into(),
+        old: "ext(05000000)".into(),
+        new: "ext(06000000)".into(),
+        part: None,
+    };
     assert_eq!(differences(&old, &new), vec![want]);
 }
 
@@ -201,6 +207,51 @@ fn a_build_failure_names_the_compiler_error() {
     let unit = "int f(void) { return undeclared_name; }\n";
     let err = replay::build(&tc, &dir.path().join("new"), Side::New, unit, BUILD_CAP).unwrap_err().to_string();
     assert!(err.contains("undeclared_name"), "{err}");
+}
+
+/// What a run of the new version's program says stopped it.
+fn crash_of(text: &str, inputs: &[InputValue]) -> String {
+    let (_, new) = run_both(&common::pair_of(text, "int NAME(int a) { return a; }\n", &[]), inputs);
+    let End::Crashed(report) = new.end else { panic!("no crash: {new:?}") };
+    report
+}
+
+#[test]
+fn a_crash_in_a_library_is_the_call_to_it() {
+    // snprintf crashes two calls further in, in vsnprintf.
+    let text = "#include <stdio.h>\n#include <stdlib.h>\nint NAME(int a)\n{\n  char b[4];\n  if (a)\n    \
+                return snprintf(b, 40, \"%s\", \"0123456789\");\n  free(b);\n  return 0;\n}\n";
+    let said = crash_of(text, &[input("shipm_in_0", "01000000")]);
+    let start = "AddressSanitizer: stack-buffer-overflow in snprintf, called from f (new.c:";
+    assert!(said.starts_with(start), "{said}");
+    let said = crash_of(text, &[input("shipm_in_0", "00000000")]);
+    assert!(said.starts_with("AddressSanitizer: bad-free in free, called from f (new.c:"), "{said}");
+}
+
+#[test]
+fn a_report_holds_no_address() {
+    // The stack is at another place in every run.
+    let text = "int NAME(int a)\n{\n  int b[4] = {0};\n  char *p = (char *)b + (a & 7);\n  return *(int *)p;\n}\n";
+    let said = crash_of(text, &[input("shipm_in_0", "01000000")]);
+    assert!(said.contains("load of misaligned address <address> for type 'int'"), "{said}");
+    assert_eq!(said, crash_of(text, &[input("shipm_in_0", "01000000")]));
+}
+
+#[test]
+fn a_place_in_the_unit_becomes_the_source_line() {
+    let (_, origins) = read_markers("# 1 \"/r/src/a.c\"\nint a;\n# 40 \"/usr/include/b.h\"\nint b;\nint c;\n");
+    let named = |file: &str| file.trim_start_matches("/r/").to_string();
+    let place = |report: &str| {
+        let run = ReplayRun { end: End::Crashed(report.into()), ..canned(&[]) };
+        let End::Crashed(report) = run.located(&origins, &named).end else { unreachable!() };
+        report
+    };
+    assert_eq!(place("AddressSanitizer: SEGV in f (new.c:1)"), "AddressSanitizer: SEGV in f (src/a.c:1)");
+    assert_eq!(place("x (old.c:3)"), "x (/usr/include/b.h:41)");
+    assert_eq!(place("x (new.c:4)"), "x (code shipm generated)", "past the unit's own lines");
+    for other in ["x (b.c:1)", "x (new.c:1) y", "x (new.c:one)", "AddressSanitizer: SEGV"] {
+        assert_eq!(place(other), other);
+    }
 }
 
 #[test]
@@ -441,6 +492,46 @@ fn a_result_only_the_new_program_names_is_not_repeated() {
     // must not reach the report, and a result it leaves out is a difference.
     let old = canned(&[("return", "00"), ("param.p", "01")]);
     let new = canned(&[("return", "00"), ("made.up", "ff")]);
-    let want = Difference { check: "shipm.param.p".into(), old: "01".into(), new: String::new() };
+    let want = Difference { check: "shipm.param.p".into(), old: "01".into(), new: String::new(), part: None };
     assert_eq!(differences(&old, &new), vec![want]);
+}
+
+#[test]
+fn a_long_value_is_kept_from_where_it_differs() {
+    // How much the new version's program reports is its own choice.
+    let zeros = "00".repeat(5000);
+    let mut changed = zeros.clone();
+    changed.replace_range(2 * 3000..2 * 3000 + 2, "07");
+    let found = differences(&canned(&[("global.t", &zeros)]), &canned(&[("global.t", &changed)]));
+    assert_eq!(found[0].part, Some(Part { offset: 2992, size: 5000 }));
+    assert_eq!((found[0].old.len(), found[0].new.len()), (512, 512));
+    assert_eq!(found[0].new.find("07"), Some(16));
+    let huge = "ff".repeat(4 << 20);
+    let found = differences(&canned(&[("return", "00000000")]), &canned(&[("return", &huge)]));
+    assert_eq!((found[0].old.as_str(), found[0].new.len()), ("00000000", 512));
+
+    let call = |n: usize| Call { name: "ext".into(), args: vec![format!("{n:08x}")] };
+    let old = ReplayRun { calls: (0..100).map(call).collect(), ..canned(&[]) };
+    let new = ReplayRun { calls: (0..90).chain([7; 5000]).map(call).collect(), ..canned(&[]) };
+    let found = differences(&old, &new);
+    assert_eq!(found[0].part, Some(Part { offset: 90, size: 100 }));
+    assert!(found[0].old.starts_with("ext(0000005a), ") && found[0].new.starts_with("ext(00000007), "), "{found:?}");
+    assert_eq!(found[0].new.matches("ext(").count(), 32);
+}
+
+#[test]
+fn how_two_runs_ended_is_a_difference() {
+    let returned = canned(&[("return", "07"), ("param.p", "00")]);
+    let ended = |end| ReplayRun { end, ..canned(&[]) };
+    let crashed = ended(End::Crashed("AddressSanitizer: SEGV in f__shipm_old (a.c:3)".into()));
+    let differs = |check: &str, old: &str, new: &str| Difference {
+        check: check.into(),
+        old: old.into(),
+        new: new.into(),
+        part: None,
+    };
+    let own = "AddressSanitizer: SEGV in f (a.c:3)";
+    let want = vec![differs("shipm.end", own, "returned"), differs("shipm.return", "", "07")];
+    assert_eq!(differences(&crashed, &returned), want, "a buffer one version never gave is no difference");
+    assert_eq!(differences(&crashed, &crashed), vec![]);
 }

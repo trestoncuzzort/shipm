@@ -1,0 +1,256 @@
+//! Why something was not settled, with shipm's own words told apart from
+//! what a tool or a pull request wrote.
+//!
+//! A receipt holds a reason as one string, and one that comes from outside
+//! can hold any. So shipm's words are the ones listed here, and no others.
+
+use super::inert::own_words;
+
+/// The sentences shipm gives as a reason. `{}` stands for text that is not
+/// shipm's, `{n}` for a number, `{rev}` for `base` or `head`, `{version}` for
+/// `old` or `new`, `{names}` for C names joined with "or", `{value}` for one of
+/// [`VALUES`], `{cut}` for one of [`CUT_SHORT`] and `{reason}` for a reason of
+/// this list. The first that fits is taken, so a longer one stands before its
+/// own beginning.
+///
+/// A reason that is missing here is shown as a quotation from end to end:
+/// safe, but it does not read as shipm's.
+pub const SENTENCES: &[&str] = &[
+    "time cap",
+    "run cap",
+    "no build information",
+    "no token change",
+    "no difference up to unwind {n}",
+    "shipm failed on it (a bug in shipm)",
+    // A type or a declaration.
+    "unsupported type: parameter {}: {}",
+    "unsupported type: global {}: {}",
+    "unsupported type: return type {}",
+    "unsupported type: {}",
+    "unsupported: outside function {} has no prototype",
+    "unsupported: outside function {} returns {}",
+    "unsupported: {}",
+    "signature changed: a type it uses is defined differently in each version",
+    "signature changed: {} became {}",
+    "global {} has a different type in each version",
+    "structure {} holds pointers, which shipm fills with arbitrary bytes, so a crash or a hang is not a finding",
+    "outside function {} is declared differently in each version, so its calls cannot be compared",
+    // How a run ends, and what the bounds keep from being compared.
+    "nothing was compared: no input gets through both versions (a path that ends in exit or abort is not compared)",
+    "nothing was compared: no input gets through both versions within the bounds (loops unwound up to {n} times)",
+    "nothing was compared: no input gets through both versions within the bounds (loops unwound up to {n} times, {n} \
+     answers per outside function)",
+    "nothing was compared: no input gets through both versions within the bounds ({n} answers per outside function)",
+    "{} is used under another name or in a table of functions",
+    "the file defines {}, which errno is read through",
+    "a cleanup attribute, which the model checker ignores, runs code at the end of a scope",
+    "each version can end the program, by calls that are not the same, and which of them an input reaches is not \
+     compared",
+    "the new version passes a bound of the check, and its replay was cut short: {cut}",
+    "the new version passes a bound of the check, and its replay failed: {}",
+    // Code that the compiler and the model checker read differently.
+    "the linked program does not hold the harness",
+    "the code redirects a call the harness makes to {}, so the comparison cannot be trusted",
+    "{} contains an assumption in the {version} version, which hides paths from the model checker",
+    "the code defines a function that links as {}, a name shipm did not give it, so calls meant for other code could \
+     reach it",
+    "{} contains inline assembly in the {version} version, which the model checker leaves out",
+    "{} is defined in this file in the {version} version only, and the {version} version uses one from outside it",
+    "{} is declared const or pure in the {version} version and may change something, so the compiler may leave out \
+     calls to it that the model checker makes",
+    "{} is declared const or pure in the {version} version only, so the compiler may leave out calls to it that the \
+     model checker makes",
+    "{} is declared weak and not defined in this file, and the model checker cannot see that it may be missing",
+    "{} is an alias of something else in this file, and shipm does not follow what that uses",
+    "#pragma redefine_extname gives {} another name when the program is linked, which the model checker does not read",
+    "a .symver line in assembly picks the version of {} the program links to, which the model checker does not read",
+    "the two versions link {} by different names (an assembler label)",
+    "the code uses the name {}, and names with shipm_ in them belong to the check",
+    "the file holds assembly outside its functions, which the model checker leaves out",
+    "assembly in the code defines a symbol or changes the section, which acts even where it never runs, and the model \
+     checker leaves it out",
+    "a macro in the code prints a #{} line, which the compiler and the model checker read differently",
+    "a #ident line in the code holds an escape, which can write assembly",
+    "the code holds the text CPROVER, written out or in escapes: with the model checker's own names it can hide paths \
+     and turn checks off",
+    "the preprocessed code holds a backslash outside a string, which the compiler and the model checker read \
+     differently",
+    "the code sets a structure's byte order (scalar_storage_order), which the model checker does not read",
+    "the code picks a function when the program starts (ifunc), which the model checker does not do",
+    "the code lays a structure out as another compiler does (ms_struct), which the model checker does not read",
+    "the text of the attribute {} in the code can write assembly",
+    "the code puts something in the section {}, which runs before main, and the model checker does not run it",
+    "the code sets the compiler option {}, which can change what it computes, and the model checker does not read it",
+    "main may end without a return statement, which returns 0 from main only, and the check runs it under another \
+     name: end it with return 0;",
+    "a constructor in the code, which runs before main, ends the program or loops past the unwind bound, so the model \
+     checker never reaches the function",
+    // The build's flags and its compiler.
+    "no difference found, but {reason}",
+    "the build compiles with {}, which is not the gcc shipm reads the code as: macros, type sizes and the sign of char \
+     can differ",
+    "the compile database compiles the file in {n} ways and only the first was compared; in another (with {}), {reason}",
+    "the compile database compiles the file in {n} ways and only the first was compared; in another (without {}), \
+     {reason}",
+    "the compile database compiles the file in {n} ways and only the first was compared; in another, {reason}",
+    "its code is not the code that was compared",
+    "the run cap came before it was read",
+    "the build uses {}, which changes what the code means or does, and a check works without it",
+    "the build uses {}, which stands for the machine the build runs on, so what it compiles is not fixed",
+    "the build uses {}, which shipm does not know, so what the build compiles may not be what a check sees",
+    "the build's flags {} do not work here: {}",
+    "with the build's flags {}: {reason}",
+    "which code is compiled depends on {value} (through {}), which is not the same in a check as in a real build",
+    "which code is compiled depends on {value}, which is not the same in a check as in a real build",
+    "the behaviour depends on {value} (through {}), which is not the same in a check as in a real build",
+    "the behaviour depends on {value}, which is not the same in a check as in a real build",
+    "printing the macro definitions changes the code",
+    "the parser stopped",
+    "preprocessing stopped",
+    "preprocessing {} as the build does stopped",
+    // The preprocessor.
+    "not found in the {rev} revision after preprocessing",
+    "preprocessing {} failed: {}\n(of a header the build names by its file, the folder is not there to read unless -I \
+     names it)",
+    "preprocessing {} failed: {}",
+    "preprocessing {} took longer than {n} s",
+    "preprocessing {} gave more than {n} MB",
+    "preprocessing {}: {}",
+    "with other values for __LINE__, __DATE__, __TIME__, __TIMESTAMP__ and __FILE__: {reason}",
+    "the second preprocessing of {} stopped",
+    "{} gets {} in one call and something else in another, and a check cannot tell the two apart: {} has another \
+     value in a real build",
+    // CBMC and the replay.
+    "goto-cc failed: {}",
+    "goto-instrument failed: {}",
+    "cbmc exited with {}: {}",
+    "cbmc reported no results: {}",
+    "cbmc reported no results",
+    "cbmc left {} undecided",
+    "replay failed: building the replay failed: {}",
+    "replay failed: building the replay took longer than {}",
+    "replay failed: {}",
+    "running {} in the sandbox: {}",
+    "making a work folder: {}",
+    "{} printed more than {n} MB",
+    // After "not reproduced: ".
+    "the function takes no input",
+    "{n} more",
+    // A whole file.
+    "git writes it to disk with other text than it stores ({}), so a function changed there may not be listed",
+    "git writes it to disk with other text than it stores ({})",
+    "its attributes could not be read: {}, so a function changed there may not be listed",
+    "its attributes could not be read: {}",
+    "a changed attributes file; it changes what git writes to disk for no C file or header here",
+    "a changed attributes file; it changes what git writes to disk for {} and {n} more, which was not checked",
+    "a changed attributes file; it changes what git writes to disk for {}, which was not checked",
+    "a changed attributes file; its attributes could not be read: {}",
+    "a changed build file; both versions were read with the flags and generated headers the check was given, and what \
+     this change does to those was not checked",
+    "a symbolic link in the {rev} revision, not a file of C code",
+    "a submodule in the {rev} revision, not a file of C code",
+    "a Git LFS pointer in the {rev} revision, not C code",
+    "its name is not UTF-8",
+    "larger than {n} MB",
+    "reading the {rev} revision: {}",
+    "reading it as C took longer than {n} s",
+    "line {n} of the {rev} revision does not read as C, so a function changed there is not listed",
+    "lines {n} to {n} of the {rev} revision do not read as C, so a function changed there is not listed",
+];
+
+/// What the code depends on that is not the same in a build.
+const VALUES: &[&str] = &[
+    "the text of a ctype.h macro",
+    "a macro that the build's flags together changes",
+    "a macro that the build's {} changes",
+    "how a * b + c is rounded (the build's flags together can do it in one step)",
+    "how a * b + c is rounded (the build's {} can do it in one step)",
+    "the word {} (a name, not a keyword, in the build's ISO C)",
+    "{names} (the build's flags together)",
+    "{names} (the build's {})",
+];
+
+/// What cut a replay short. A program can report a problem in these words
+/// itself: it then says no more than that its own run was cut short.
+const CUT_SHORT: &[&str] = &[
+    "memory cap of {n} MB reached",
+    "stopped before the end ({})",
+    "the function was not called within {}",
+    "a result that cannot be read",
+    "a call that cannot be read",
+    "the function's time cap",
+];
+
+/// What follows a reason when smaller bounds had found nothing.
+const NOTHING_UP_TO: &str = "; no difference up to unwind ";
+
+/// `reason` in Markdown, where `code` quotes what is not shipm's.
+pub fn reason(text: &str, code: &dyn Fn(&str) -> String) -> String {
+    if let Some((before, unwind)) = text.rsplit_once(NOTHING_UP_TO).filter(|(_, n)| is_number(n)) {
+        // After a tool's text these words can be the tool's.
+        if let Some(said) = one_of(SENTENCES, before, code).filter(|said| !said.ends_quoted) {
+            return format!("{}{NOTHING_UP_TO}{unwind}", said.markdown);
+        }
+    }
+    or_quoted(SENTENCES, text, code).markdown
+}
+
+/// A text read as one of shipm's sentences.
+struct Said {
+    markdown: String,
+    /// It ends in text that is not shipm's.
+    ends_quoted: bool,
+}
+
+/// The first of `sentences` that `text` is.
+fn one_of(sentences: &[&str], text: &str, code: &dyn Fn(&str) -> String) -> Option<Said> {
+    sentences.iter().find_map(|s| fill(s, text, code))
+}
+
+fn or_quoted(sentences: &[&str], text: &str, code: &dyn Fn(&str) -> String) -> Said {
+    one_of(sentences, text, code).unwrap_or_else(|| Said { markdown: code(text), ends_quoted: true })
+}
+
+/// `text` as `sentence` with its places filled, on one line, if it is that.
+fn fill(sentence: &str, text: &str, code: &dyn Fn(&str) -> String) -> Option<Said> {
+    let Some((words, rest)) = sentence.split_once('{') else {
+        return (sentence == text)
+            .then(|| Said { markdown: own_words(&sentence.replace('\n', " ")), ends_quoted: false });
+    };
+    let (kind, after) = rest.split_once('}')?;
+    let text = text.strip_prefix(words)?;
+    // The words up to the next place end what stands in this one.
+    let next = after.split_once('{').map_or(after, |(words, _)| words);
+    let end = match next {
+        "" => text.len(),
+        _ if next.len() == after.len() => text.strip_suffix(next)?.len(),
+        _ => text.find(next)?,
+    };
+    let (held, left) = text.split_at(end);
+    let own = |is_one: bool| is_one.then(|| Said { markdown: held.to_string(), ends_quoted: false });
+    let quoted = |markdown: String| Some(Said { markdown, ends_quoted: true });
+    let held = match kind {
+        _ if held.is_empty() => None,
+        "n" => own(is_number(held)),
+        "rev" => own(["base", "head"].contains(&held)),
+        "version" => own(["old", "new"].contains(&held)),
+        "names" => quoted(held.split(" or ").map(code).collect::<Vec<_>>().join(" or ")),
+        "value" => Some(or_quoted(VALUES, held, code)),
+        "cut" => Some(or_quoted(CUT_SHORT, held, code)),
+        "reason" => Some(or_quoted(SENTENCES, held, code)),
+        _ => quoted(code(held)),
+    }?;
+    let rest = match after {
+        "" => Said { markdown: String::new(), ends_quoted: held.ends_quoted },
+        _ => fill(after, left, code)?,
+    };
+    Some(Said {
+        markdown: format!("{}{}{}", own_words(words), held.markdown, rest.markdown),
+        ends_quoted: rest.ends_quoted,
+    })
+}
+
+/// Digits, and too few of them for a commit's short hash.
+pub fn is_number(text: &str) -> bool {
+    (1..7).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_digit())
+}

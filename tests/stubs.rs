@@ -5,6 +5,7 @@ use shipm::ctypes::Typedefs;
 use shipm::endings::ENDINGS;
 use shipm::harness::Bounds;
 use shipm::model::Unsupported;
+use shipm::receipt::TEXT;
 use shipm::stubs::{outside_functions, StandIns};
 
 fn stand_ins(outside: &[&str], unit: &str) -> Result<StandIns, Unsupported> {
@@ -41,6 +42,17 @@ fn stub_shares_return_array() {
     let same_text = "shipm_args_ext_1[shipm_calls_ext[1]] == shipm_t1 && \
                      shipm_args_ext_1_size[shipm_calls_ext[1]] == shipm_s1";
     assert!(out.contains(same_text), "{out}");
+}
+
+/// The report reads a call's arguments by these.
+#[test]
+fn text_is_told_apart_however_its_type_is_written() {
+    let unit = "typedef char gchar;\ntypedef unsigned int u32;\n\
+                u32 say(const gchar *a, u32 level, char const *b, const char c[], void *to);\n";
+    let types = Typedefs::from_unit(unit).unwrap();
+    let read = &stand_ins(&["say"], unit).unwrap().number_types(&types)["say"];
+    assert_eq!(read.answer, "unsigned int");
+    assert_eq!(read.arguments, [TEXT, "unsigned int", TEXT, TEXT]);
 }
 
 #[test]

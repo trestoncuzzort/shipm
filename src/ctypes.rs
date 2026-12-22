@@ -196,6 +196,18 @@ impl Typedefs {
         (added == 0 && matches!(base, Base::Int | Base::Float) && under != words).then(|| under.join(" "))
     }
 
+    /// The built-in number type that a value's bytes, or the elements behind
+    /// a pointer or in an array, are read as, when the type text does not
+    /// say so itself: [`Typedefs::base_type`] for a number, and for `u8 *`,
+    /// `u8 []` or `bytes` (`typedef unsigned char *bytes`) `unsigned char`.
+    pub fn number_type(&self, type_text: &str) -> Option<String> {
+        let (Kind::Ptr { elem } | Kind::Cursor { elem }) = self.classify(type_text) else {
+            return self.base_type(element_text(type_text));
+        };
+        let number = self.base_type(&elem).unwrap_or(elem);
+        (number_text(type_text) != Some(number.clone())).then_some(number)
+    }
+
     /// Whether type text says `const char *`, `char` by a typedef name
     /// (`const gchar *`) included. A typedef that hides the pointer or the
     /// `const` does not count.
@@ -225,69 +237,122 @@ impl Typedefs {
     }
 }
 
-/// How a file-scope variable is handled, from a declaration of it standing
-/// alone (as `rename::Unit::file_scope_variables` gives it).
-pub fn global_kind(decl: &str, types: &Typedefs) -> GlobalKind {
-    let unreadable = || GlobalKind::Unsupported(format!("unreadable declaration {decl}"));
-    let Ok(tree) = parse(decl) else { return unreadable() };
+/// The number type that type text names by itself, for a number or for the
+/// elements behind a pointer or in an array (as [`global_type`] writes one):
+/// `const int`, `int *` and `int []` give `int`.
+pub fn number_text(type_text: &str) -> Option<String> {
+    match classify(element_text(type_text)) {
+        Kind::Int { c_type } | Kind::Float { c_type } => Some(c_type),
+        Kind::Ptr { elem } | Kind::Cursor { elem } => Some(elem),
+        Kind::Void | Kind::Record { .. } | Kind::Unsupported(_) => None,
+    }
+}
+
+/// `int []` without its brackets.
+fn element_text(type_text: &str) -> &str {
+    type_text.trim_end_matches("[]").trim_end()
+}
+
+/// The size in bytes of a built-in number type on the machines shipm runs
+/// on, where `long` has 8. `None` for a type whose size its name does not
+/// give (an enum, a project's own name).
+pub fn size_of(c_type: &str) -> Option<usize> {
+    let words: Vec<String> = c_type.split_whitespace().map(String::from).collect();
+    let has = |word: &str| words.iter().any(|w| w == word);
+    match base_kind(&words) {
+        _ if words.is_empty() => None,
+        Base::Float if has("float") => Some(4),
+        Base::Float => Some(8),
+        Base::Int if has("enum") => None,
+        Base::Int if has("char") || has("bool") || has("_Bool") => Some(1),
+        Base::Int if has("short") => Some(2),
+        Base::Int if has("__int128") || has("__int128_t") || has("__uint128_t") => Some(16),
+        Base::Int if has("long") || has("size_t") || has("ssize_t") => Some(8),
+        Base::Int
+            if words
+                .iter()
+                .all(|w| matches!(w.as_str(), "int" | "signed" | "unsigned" | "__signed" | "__signed__")) =>
+        {
+            Some(4)
+        }
+        _ => None,
+    }
+}
+
+/// A declaration of one file-scope variable, standing alone, taken apart.
+struct Variable {
+    /// The type its elements are made of, as written, without qualifiers.
+    type_text: String,
+    constant: bool,
+    /// The declarators wrapped around the name, from the outside in, and
+    /// whether each is constant itself.
+    wrapped: Vec<(&'static str, bool)>,
+}
+
+/// `None` for a declaration that cannot be read.
+fn variable(decl: &str) -> Option<Variable> {
+    let tree = parse(decl).ok()?;
     let src = decl.as_bytes();
     let root = tree.root_node();
     let mut cursor = root.walk();
-    let Some(d) = root.named_children(&mut cursor).find(|n| n.kind() == "declaration") else {
-        return unreadable();
-    };
-    let (Some(type_node), Some(mut node)) = (d.child_by_field_name("type"), d.child_by_field_name("declarator")) else {
-        return unreadable();
-    };
+    let d = root.named_children(&mut cursor).find(|n| n.kind() == "declaration")?;
+    let type_node = d.child_by_field_name("type")?;
+    let mut node = d.child_by_field_name("declarator")?;
     if node.kind() == "init_declarator" {
-        match node.child_by_field_name("declarator") {
-            Some(inner) => node = inner,
-            None => return unreadable(),
-        }
+        node = node.child_by_field_name("declarator")?;
     }
-
-    // The declarators wrapped around the name, from the outside in.
-    let mut chain: Vec<(&str, bool)> = Vec::new();
-    loop {
-        let next = match node.kind() {
-            "identifier" => break,
-            "pointer_declarator" => {
-                chain.push(("pointer", has_const(node, src)));
-                node.child_by_field_name("declarator")
-            }
-            "array_declarator" => {
-                chain.push(("array", false));
-                node.child_by_field_name("declarator")
-            }
-            "function_declarator" => {
-                chain.push(("function", false));
-                node.child_by_field_name("declarator")
-            }
-            "parenthesized_declarator" | "attributed_declarator" => first_declarator(node),
-            _ => None,
+    let mut wrapped = Vec::new();
+    while node.kind() != "identifier" {
+        let what = match node.kind() {
+            "pointer_declarator" => Some(("pointer", has_const(node, src))),
+            "array_declarator" => Some(("array", false)),
+            "function_declarator" => Some(("function", false)),
+            "parenthesized_declarator" | "attributed_declarator" => None,
+            _ => return None,
         };
-        match next {
-            Some(n) => node = n,
-            None => return unreadable(),
-        }
+        node = match what {
+            Some(_) => node.child_by_field_name("declarator")?,
+            None => first_declarator(node)?,
+        };
+        wrapped.extend(what);
     }
+    Some(Variable {
+        type_text: node_text(type_node, src).split_whitespace().collect::<Vec<_>>().join(" "),
+        constant: has_const(d, src),
+        wrapped,
+    })
+}
 
+/// How a file-scope variable is handled, from a declaration of it standing
+/// alone (as `rename::Unit::file_scope_variables` gives it).
+pub fn global_kind(decl: &str, types: &Typedefs) -> GlobalKind {
+    let Some(v) = variable(decl) else {
+        return GlobalKind::Unsupported(format!("unreadable declaration {decl}"));
+    };
     // The object itself is what the innermost wrapper other than an array
     // makes it: an array of X is constant when X is.
-    match chain.iter().rev().find(|(kind, _)| *kind != "array") {
+    match v.wrapped.iter().rev().find(|(kind, _)| *kind != "array") {
         Some(("pointer", true)) => return GlobalKind::Constant,
         Some(_) => return GlobalKind::Unsupported("pointer".into()),
         None => {}
     }
-    if has_const(d, src) {
+    if v.constant {
         return GlobalKind::Constant;
     }
-    let type_text = node_text(type_node, src);
-    match types.classify(type_text) {
+    match types.classify(&v.type_text) {
         Kind::Int { .. } | Kind::Float { .. } => GlobalKind::Tracked,
         Kind::Ptr { .. } => GlobalKind::Unsupported("pointer".into()),
-        _ => GlobalKind::Unsupported(type_text.split_whitespace().collect::<Vec<_>>().join(" ")),
+        _ => GlobalKind::Unsupported(v.type_text),
     }
+}
+
+/// The type of a tracked file-scope variable, from its declaration: `int`,
+/// or `u8 []` for an array, with one `[]` for each dimension.
+pub fn global_type(decl: &str) -> String {
+    variable(decl).map_or(String::new(), |v| {
+        let arrays = v.wrapped.iter().filter(|(kind, _)| *kind == "array").count();
+        format!("{}{}{}", v.type_text, if arrays > 0 { " " } else { "" }, "[]".repeat(arrays))
+    })
 }
 
 /// Whether an integer type is unsigned, from its name alone (`unsigned
@@ -389,6 +454,11 @@ fn collect_typedefs(tree: &Tree, src: &[u8], map: &mut HashMap<String, Option<(V
         let mut c = item.walk();
         for d in item.children_by_field_name("declarator", &mut c) {
             if let Some((name, stars)) = typedef_declarator(d, src) {
+                // The parser reads the kernel's `typedef __signed__ char
+                // __s8;` as one that names `char`. No typedef can.
+                if INT_WORDS.contains(&name.as_str()) {
+                    continue;
+                }
                 let value = match (&base, stars) {
                     (Some(words), Some(stars)) => Some((words.clone(), stars)),
                     _ => None,

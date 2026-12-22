@@ -1,343 +1,889 @@
 //! The Markdown report: what a reviewer reads first. One line with the
 //! counts, then the findings that need a look, then the rest, with the
 //! bounds always beside any "same".
+//!
+//! A report has a length it never passes, whatever a pull request holds: one
+//! that would is cut at whole entries, the least serious first, and says how
+//! many of each kind it left out.
+//!
+//! Everything in it that a tool or the pull request wrote, C names included,
+//! stands in a code span, and only shipm's own words stand outside: a text
+//! goes through [`Writer::code`], which cuts it to [`TEXT_CHARS`] characters,
+//! and a reason through [`Writer::reason`], which knows shipm's sentences.
 
+mod inert;
+mod reason;
+mod value;
+
+use std::cell::Cell;
 use std::fmt::Write as _;
 
 use crate::buildfiles::is_build_file;
-use crate::ctypes::{classify, is_unsigned, Kind};
-use crate::endings::ENDINGS;
-use crate::model::{InputValue, Outcome};
-use crate::receipt::{FunctionReceipt, Receipt};
+use crate::endings::{Ending, ENDINGS};
+use crate::model::{Difference, InputValue, Outcome, Part, END, RETURNED};
+use crate::receipt::{FunctionReceipt, FunctionRef, Parameter, Receipt, LIMITS, TEXT};
+use inert::{code, number, own_words};
+pub use reason::SENTENCES;
+pub use value::decode;
+use value::{global, stop, string, text, Shape};
 
 /// Outcome words in the order the report lists them, most serious first.
 pub const ORDER: &[&str] = &["new_crash", "changed", "both_misbehave", "conditional", "unknown", "same"];
 
-pub fn markdown(r: &Receipt) -> String {
-    let mut s = String::new();
-    let range = format!("`{}..{}`", short(&r.base), short(&r.head));
-    let mut counts: Vec<String> = ORDER
-        .iter()
-        .filter_map(|word| {
-            let n = r.functions.iter().filter(|f| outcome_word(&f.outcome) == *word).count();
-            (n > 0).then(|| format!("{n} {word}"))
-        })
-        .collect();
-    if !r.added.is_empty() {
-        counts.push(format!("{} added", r.added.len()));
-    }
-    if !r.removed.is_empty() {
-        counts.push(format!("{} removed", r.removed.len()));
-    }
-    let summary = if counts.is_empty() { "no function in a `.c` file changed".to_string() } else { counts.join(", ") };
-    let mut unchecked = Vec::new();
-    let builds = r.unchecked_files.iter().filter(|f| is_build_file(&f.path)).count();
-    match r.unchecked_files.len() - builds {
-        0 => {}
-        1 => unchecked.push("1 file not fully checked".to_string()),
-        n => unchecked.push(format!("{n} files not fully checked")),
-    }
-    match builds {
-        0 => {}
-        1 => unchecked.push("1 changed build file not checked".to_string()),
-        n => unchecked.push(format!("{n} changed build files not checked")),
-    }
-    match r.unchecked_headers.len() {
-        0 => {}
-        1 => unchecked.push("1 changed header not checked".to_string()),
-        n => unchecked.push(format!("{n} changed headers not checked")),
-    }
-    let _ = match unchecked.is_empty() {
-        true => writeln!(s, "**shipm** {range}: {summary}."),
-        false => writeln!(s, "**shipm** {range}: {summary}; {}.", unchecked.join(", ")),
-    };
+/// The most characters a report holds. GitHub takes 65,536 in a comment.
+pub const MOST_CHARS: usize = 60_000;
 
-    section(&mut s, r, "New crashes", "new_crash");
-    section(&mut s, r, "Changed", "changed");
-    section(&mut s, r, "Both versions misbehave", "both_misbehave");
-    section(&mut s, r, "Changed if the outside code can answer as the stand-ins did", "conditional");
-    section(&mut s, r, "Unknown", "unknown");
-    section(&mut s, r, "Same within the bounds", "same");
-    if !r.unchecked_files.is_empty() {
-        s.push_str("\n### Not fully checked\n\n");
-        for f in &r.unchecked_files {
-            let _ = writeln!(s, "- {}: {}.", code(&f.path), plain(&f.reason));
+/// The most characters of one text from a tool or a pull request.
+const TEXT_CHARS: usize = 300;
+/// The most checks and arguments an entry names, and differences and global
+/// variables it gives the values of. The collapsed part lists the others.
+const NAMED: usize = 8;
+const VALUES: usize = 3;
+/// The most characters the inputs and results of one finding take.
+const DETAIL_CHARS: usize = 8_000;
+/// The most elements of a buffer or an array that are shown.
+const ELEMENTS: usize = 32;
+/// The most functions that share a line.
+const TOGETHER: usize = 16;
+
+/// Where a report is read.
+pub struct Place<'a> {
+    /// The most it may hold, as `size` measures it.
+    pub most: usize,
+    pub size: fn(&str) -> usize,
+    /// Stands under the first line.
+    pub note: String,
+    /// Says how to see an entry that was left out.
+    pub entry_hint: &'a str,
+    /// Says where everything is that was left out or cut.
+    pub rest_hint: &'a str,
+}
+
+/// The report `shipm check` writes beside the receipt.
+pub fn markdown(r: &Receipt) -> String {
+    let rest_hint = "`receipt.json` holds all of it.";
+    let size = |text: &str| text.chars().count();
+    markdown_for(r, &Place { most: MOST_CHARS, size, note: String::new(), entry_hint: "", rest_hint })
+}
+
+/// The report for `place`: whole, or with as many of its entries, the most
+/// serious first, as fit there.
+pub fn markdown_for(r: &Receipt, place: &Place) -> String {
+    let report = Report::new(r);
+    let fits = |kept: usize| Some(report.text(kept, place)).filter(|text| (place.size)(text) <= place.most);
+    let all = report.entries.len();
+    if let Some(whole) = fits(all) {
+        return whole;
+    }
+    let (mut best, mut low, mut high) = (report.text(0, place), 0, all);
+    while high - low > 1 {
+        let middle = low + (high - low) / 2;
+        match fits(middle) {
+            Some(text) => (best, low) = (text, middle),
+            None => high = middle,
         }
     }
-    if !r.added.is_empty() || !r.removed.is_empty() || !r.unchecked_headers.is_empty() {
-        s.push_str("\n### Not compared\n\n");
-        for f in &r.added {
-            let _ = writeln!(s, "- {} in {}: added", code(&f.name), code(&f.path));
+    best
+}
+
+/// The heading of each section, in order.
+const SECTIONS: &[&str] = &[
+    "New crashes",
+    "Changed",
+    "Both versions misbehave",
+    "Changed if the outside code can answer as the stand-ins did",
+    "Unknown",
+    "Same within the bounds",
+    "Not fully checked",
+    "Not compared",
+];
+
+/// One item of the report: a finding, a file, or functions with nothing to
+/// tell apart.
+struct Entry {
+    /// Its place in [`SECTIONS`].
+    section: usize,
+    line: String,
+    /// What stands in the collapsed part.
+    details: String,
+    /// What it is counted as when it is left out, and how many it holds.
+    word: &'static str,
+    count: usize,
+    /// A text in it was cut.
+    cut: bool,
+}
+
+/// A receipt's report in pieces, of which any number of entries can be kept.
+struct Report {
+    first: String,
+    entries: Vec<Entry>,
+    bounds: String,
+    end: String,
+}
+
+impl Report {
+    fn new(r: &Receipt) -> Report {
+        let w = Writer { r, cut: Cell::new(false) };
+        let end = w.end();
+        Report { first: w.first_line(), entries: w.entries(), bounds: w.bounds(), end }
+    }
+
+    /// The report with its first `kept` entries.
+    fn text(&self, kept: usize, place: &Place) -> String {
+        let (shown, left) = self.entries.split_at(kept);
+        let mut notes: Vec<String> = Vec::new();
+        notes.extend((!place.note.is_empty()).then(|| place.note.clone()));
+        let cut = shown.iter().any(|e| e.cut);
+        if !left.is_empty() {
+            let counts: Vec<String> = left
+                .chunk_by(|a, b| a.word == b.word)
+                .map(|same| format!("{} {}", same.iter().map(|e| e.count).sum::<usize>(), same[0].word))
+                .collect();
+            notes.push(format!("Left out below, to keep this short: {}.", counts.join(", ")));
+            notes.extend((!place.entry_hint.is_empty()).then(|| place.entry_hint.to_string()));
         }
-        for f in &r.removed {
-            let _ = writeln!(s, "- {} in {}: removed", code(&f.name), code(&f.path));
+        if cut {
+            notes.push("Long texts and lists are cut.".into());
+        }
+        if (cut || !left.is_empty()) && !place.rest_hint.is_empty() {
+            notes.push(place.rest_hint.into());
+        }
+
+        let mut s = self.first.clone();
+        if !notes.is_empty() {
+            let _ = writeln!(s, "\n{}", notes.join(" "));
+        }
+        for (section, title) in SECTIONS.iter().enumerate() {
+            let mut lines = shown.iter().filter(|e| e.section == section).peekable();
+            if lines.peek().is_some() {
+                let _ = writeln!(s, "\n### {title}\n");
+                lines.for_each(|e| {
+                    let _ = writeln!(s, "- {}", e.line);
+                });
+            }
+        }
+        s.push_str(&self.bounds);
+        if shown.iter().any(|e| !e.details.is_empty()) {
+            s.push_str("\n<details><summary>Inputs and results</summary>\n\n");
+            shown.iter().for_each(|e| s.push_str(&e.details));
+            s.push_str("</details>\n");
+        }
+        s + &self.end
+    }
+}
+
+/// Writes the pieces of a report. Receipts are read back from files, so
+/// nothing in one is taken to be well formed.
+struct Writer<'a> {
+    r: &'a Receipt,
+    /// A text was cut since this was last read.
+    cut: Cell<bool>,
+}
+
+impl Writer<'_> {
+    fn first_line(&self) -> String {
+        let r = self.r;
+        let mut counts: Vec<String> = ORDER
+            .iter()
+            .filter_map(|word| {
+                let n = r.functions.iter().filter(|f| outcome_word(&f.outcome) == *word).count();
+                (n > 0).then(|| format!("{n} {word}"))
+            })
+            .collect();
+        for (n, word) in [(r.added.len(), "added"), (r.removed.len(), "removed")] {
+            if n > 0 {
+                counts.push(format!("{n} {word}"));
+            }
+        }
+        let summary =
+            if counts.is_empty() { "no function in a `.c` file changed".to_string() } else { counts.join(", ") };
+        let mut unchecked = Vec::new();
+        let builds = r.unchecked_files.iter().filter(|f| is_build_file(&f.path)).count();
+        match r.unchecked_files.len() - builds {
+            0 => {}
+            1 => unchecked.push("1 file not fully checked".to_string()),
+            n => unchecked.push(format!("{n} files not fully checked")),
+        }
+        match builds {
+            0 => {}
+            1 => unchecked.push("1 changed build file not checked".to_string()),
+            n => unchecked.push(format!("{n} changed build files not checked")),
+        }
+        match r.unchecked_headers.len() {
+            0 => {}
+            1 => unchecked.push("1 changed header not checked".to_string()),
+            n => unchecked.push(format!("{n} changed headers not checked")),
+        }
+        let unchecked = if unchecked.is_empty() { String::new() } else { format!("; {}", unchecked.join(", ")) };
+        let range = self.code(&format!("{}..{}", short(&r.base), short(&r.head)));
+        format!("**shipm** {range}: {summary}{unchecked}.\n")
+    }
+
+    fn bounds(&self) -> String {
+        let b = &self.r.bounds;
+        format!(
+            "\nBounds: loops unwound up to {} times, {} elements behind each pointer parameter, {} answers per outside \
+             function per version. \"Same\" holds within these bounds; \"bounded\" marks a function where one was \
+             reached, so paths past it were not explored.\n",
+            number(b.unwind.into()),
+            number(b.buf_len.into()),
+            number(b.max_calls.into())
+        )
+    }
+
+    fn end(&self) -> String {
+        let mut s = String::from("\n<details><summary>What \"same\" does not cover</summary>\n\n");
+        for limit in &self.r.limits {
+            let is_own = LIMITS.contains(&limit.as_str());
+            let _ = writeln!(s, "- {}", if is_own { own_words(limit) } else { self.code(limit) });
+        }
+        let t = &self.r.tools;
+        let (shipm, cbmc, cc) = (self.code(&t.shipm), self.code(&t.cbmc), self.code(&t.cc));
+        let _ = writeln!(s, "\nshipm {shipm}, CBMC {cbmc}, {cc}.\n</details>");
+        s
+    }
+
+    /// Every entry, the most serious first.
+    fn entries(&self) -> Vec<Entry> {
+        let r = self.r;
+        let mut entries: Vec<Entry> = Vec::new();
+        self.cut.set(false);
+        for (section, word) in ORDER.iter().copied().enumerate() {
+            // What the last entry says of its functions, and in which file.
+            let mut last: Option<(&str, String, Vec<String>)> = None;
+            for f in r.functions.iter().filter(|f| outcome_word(&f.outcome) == word) {
+                let says = self.says(f);
+                let name = self.code(&f.name);
+                let is_finding = !matches!(f.outcome, Outcome::Same { .. } | Outcome::Unknown { .. });
+                match (&mut last, entries.last_mut()) {
+                    (Some((path, said, names)), Some(entry))
+                        if !is_finding && *path == f.path && *said == says && names.len() < TOGETHER =>
+                    {
+                        names.push(name);
+                        entry.line = format!("{} in {}{says}", names.join(", "), self.code(path));
+                        entry.count += 1;
+                        entry.cut |= self.cut.take();
+                    }
+                    _ => {
+                        let line = format!("{name} in {}{says}", self.code(&f.path));
+                        let details = self.details(f);
+                        entries.push(Entry { section, line, details, word, count: 1, cut: self.cut.take() });
+                        last = Some((&f.path, says, vec![name]));
+                    }
+                }
+            }
+        }
+        let mut other = |section: usize, word: &'static str, line: String| {
+            entries.push(Entry { section, line, details: String::new(), word, count: 1, cut: self.cut.take() });
+        };
+        let (unchecked, not_compared) = (ORDER.len(), ORDER.len() + 1);
+        for f in &r.unchecked_files {
+            let line = format!("{}: {}.", self.code(&f.path), self.reason(&f.reason));
+            other(unchecked, "of the files not fully checked", line);
         }
         for path in &r.unchecked_headers {
-            let _ =
-                writeln!(s, "- {}: a changed header, not checked (shipm compares functions in `.c` files)", code(path));
+            let line =
+                format!("{}: a changed header, not checked (shipm compares functions in `.c` files)", self.code(path));
+            other(not_compared, "of the changed headers", line);
         }
+        let named = |f: &FunctionRef, what: &str| format!("{} in {}: {what}", self.code(&f.name), self.code(&f.path));
+        for f in &r.added {
+            other(not_compared, "added", named(f, "added"));
+        }
+        for f in &r.removed {
+            other(not_compared, "removed", named(f, "removed"));
+        }
+        entries
     }
 
-    let b = &r.bounds;
-    let _ = write!(
-        s,
-        "\nBounds: loops unwound up to {} times, {} elements behind each pointer parameter, {} answers per outside \
-         function per version. \"Same\" holds within these bounds; \"bounded\" marks a function where one was reached, \
-         so paths past it were not explored.\n",
-        b.unwind, b.buf_len, b.max_calls
-    );
-
-    let with_inputs: Vec<&FunctionReceipt> = r.functions.iter().filter(|f| !inputs(&f.outcome).is_empty()).collect();
-    if !with_inputs.is_empty() {
-        s.push_str("\n<details><summary>Inputs</summary>\n\n");
-        for f in with_inputs {
-            let _ = writeln!(s, "{} in {}:\n", code(&f.name), code(&f.path));
-            // The order the copies ran in is the harness's, not the function's.
-            for input in inputs(&f.outcome).iter().filter(|i| i.name != "shipm_new_first") {
-                let _ = writeln!(s, "- {} = {}", label(f, &input.name), value_of(f, input));
+    /// What the report says of a function, after its name and its file.
+    fn says(&self, f: &FunctionReceipt) -> String {
+        let o = &f.outcome;
+        let on = match self.arguments(f, o.inputs()) {
+            args if args.is_empty() => String::new(),
+            args => format!(" for {args}"),
+        };
+        let said = match o {
+            Outcome::NewCrash { sanitizer, .. } => {
+                format!(": the new version {}{on}; {}.", self.fails(sanitizer), self.other_version(f, true))
             }
-            s.push('\n');
-        }
-        s.push_str("</details>\n");
-    }
-    s.push_str("\n<details><summary>What \"same\" does not cover</summary>\n\n");
-    for limit in &r.limits {
-        let _ = writeln!(s, "- {limit}");
-    }
-    let t = &r.tools;
-    let _ = writeln!(s, "\nshipm {}, CBMC {}, {}.\n</details>", plain(&t.shipm), plain(&t.cbmc), plain(&t.cc));
-    s
-}
-
-fn section(s: &mut String, r: &Receipt, title: &str, word: &str) {
-    let fs: Vec<&FunctionReceipt> = r.functions.iter().filter(|f| outcome_word(&f.outcome) == word).collect();
-    if fs.is_empty() {
-        return;
-    }
-    let _ = writeln!(s, "\n### {title}\n");
-    for f in fs {
-        let _ = writeln!(s, "- {}", entry(f));
-    }
-}
-
-/// `text` on one line: its lines joined with " / ", so text from a tool
-/// never starts a list item or a heading of its own. A carriage return alone
-/// ends a line in Markdown too, and git allows one in a file name: two of
-/// them would end the paragraph, and with it any code span around the name.
-/// Characters that hide or reorder text are shown as U+FFFD.
-fn one_line(text: &str) -> String {
-    let lines: Vec<&str> = text.split(['\n', '\r']).map(str::trim).filter(|l| !l.is_empty()).collect();
-    let shown = |c: char| match c {
-        '\t' => ' ',
-        '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}' => '\u{fffd}',
-        c if c.is_control() => '\u{fffd}',
-        c => c,
-    };
-    lines.join(" / ").chars().map(shown).collect()
-}
-
-/// Text from a tool (a compiler's error, CBMC's words), safe in running
-/// Markdown: on one line, every character that could start markup escaped,
-/// and each word GitHub would turn into a mention, a link or a formula in a
-/// code span, where it stays text.
-fn plain(text: &str) -> String {
-    let mut out = String::new();
-    for word in one_line(text).split_inclusive(' ') {
-        let (word, space) = word.strip_suffix(' ').map_or((word, ""), |w| (w, " "));
-        if is_live(word) {
-            out.push_str(&code(word));
-        } else {
-            for c in word.chars() {
-                if matches!(c, '\\' | '`' | '*' | '_' | '[' | ']' | '<' | '>' | '|' | '~' | '&') {
-                    out.push('\\');
+            Outcome::Changed { checks, old_crashes: true, new_return_hex, .. } => {
+                let after = match new_return_hex {
+                    Some(hex) => format!("the new version returns {}", self.returned(f, hex)),
+                    None => self.other_version(f, false),
+                };
+                let why = checks.first().map_or("", String::as_str);
+                format!(": a fix. The old version {}{on}; {after}.", self.fails(why))
+            }
+            Outcome::Changed { checks, differences, .. } => {
+                format!(": {}{on}{}.", self.differ(checks), self.both_values(f, differences))
+            }
+            Outcome::Conditional { checks, differences, .. } => match checks.as_slice() {
+                // A crash has the sanitizer's words where a difference has
+                // the names of checks.
+                [stopped] if !stopped.starts_with("shipm.") => {
+                    let fails = self.fails(stopped);
+                    match ended(differences) {
+                        Some((RETURNED, _)) => format!(
+                            ": the new version {fails}{on} with the stand-ins' answers; {}.",
+                            self.other_version(f, true)
+                        ),
+                        Some((_, RETURNED)) => format!(
+                            ": a fix. The old version {fails}{on} with the stand-ins' answers; {}.",
+                            self.other_version(f, false)
+                        ),
+                        _ => match self.one_hangs(f) {
+                            Some(both) => format!(": {both}{on} with the stand-ins' answers."),
+                            None => {
+                                format!(": both versions stop{on} with the stand-ins' answers; the new one {fails}.")
+                            }
+                        },
+                    }
                 }
-                out.push(c);
-            }
-        }
-        out.push_str(space);
-    }
-    out
-}
-
-/// Whether GitHub gives `word` a meaning no backslash takes away: `@name`,
-/// an address, `#12` and `GH-12`, a commit's hash, `$math$`.
-fn is_live(word: &str) -> bool {
-    let lower = word.to_ascii_lowercase();
-    let digit_after = |mark: &str| {
-        lower.match_indices(mark).any(|(at, _)| lower[at + mark.len()..].starts_with(|c: char| c.is_ascii_digit()))
-    };
-    word.contains(['@', '$'])
-        || lower.contains("://")
-        || lower.contains("www.")
-        || digit_after("#")
-        || digit_after("gh-")
-        || lower
-            .split(|c: char| !c.is_ascii_alphanumeric())
-            .any(|run| run.len() >= 7 && run.bytes().all(|b| b.is_ascii_hexdigit()))
-}
-
-/// A C name in running text: as it is when it is only letters, digits and
-/// underscores, else in a code span (C allows `$` and `\u00e9` in names, and
-/// a receipt read back from a file may hold anything).
-fn word(name: &str) -> String {
-    if name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
-        name.to_string()
-    } else {
-        code(name)
-    }
-}
-
-/// `text` as a code span on one line, fenced with more backticks than any
-/// run inside it, so nothing in it is read as Markdown. An empty one holds a
-/// space: two backticks alone would open a span that later text could close.
-fn code(text: &str) -> String {
-    let text = one_line(text);
-    if text.is_empty() {
-        return "` `".to_string();
-    }
-    let mut longest = 0;
-    let mut run = 0;
-    for c in text.chars() {
-        run = if c == '`' { run + 1 } else { 0 };
-        longest = longest.max(run);
-    }
-    let fence = "`".repeat(longest + 1);
-    let pad = if text.starts_with('`') || text.ends_with('`') { " " } else { "" };
-    format!("{fence}{pad}{text}{pad}{fence}")
-}
-
-/// What a version did instead of returning: "fails `check`", "stops in
-/// `die()`" for a call that ends the program (`exit(1)`, or a function
-/// declared not to return), or "is still running after 10 s".
-fn fails(checks: &[String]) -> String {
-    let is_exit = |call: &str| ENDINGS.iter().any(|e| e.status && call.starts_with(&format!("{}(", e.name)));
-    match checks {
-        [hang] if hang.starts_with("still running after ") => format!("is {}", plain(hang)),
-        [call] if is_exit(call) => format!("stops in {}", code(call)),
-        [call] if call.ends_with("()") && !call.contains(' ') => format!("stops in {}", code(call)),
-        _ => format!("fails {}", checks.iter().map(|c| code(c)).collect::<Vec<_>>().join(", ")),
-    }
-}
-
-/// One line about one function.
-fn entry(f: &FunctionReceipt) -> String {
-    let who = format!("{} in {}", code(&f.name), code(&f.path));
-    let on = |inputs: &[InputValue]| {
-        let args = arguments(f, inputs);
-        if args.is_empty() {
-            String::new()
-        } else {
-            format!(" for {args}")
-        }
-    };
-    match &f.outcome {
-        Outcome::NewCrash { inputs, sanitizer } => {
-            format!(
-                "{who}: the new version {}{}; the old version does not.",
-                fails(std::slice::from_ref(sanitizer)),
-                on(inputs)
-            )
-        }
-        Outcome::Changed { checks, inputs, old_crashes: true, new_return_hex, .. } => {
-            let after = match new_return_hex {
-                Some(hex) => format!("the new version returns {}", ret(f, hex)),
-                None => "the new version does not".to_string(),
-            };
-            format!("{who}: a fix. The old version {}{}; {after}.", fails(checks), on(inputs))
-        }
-        Outcome::Changed { checks, inputs, old_return_hex, new_return_hex, .. } => {
-            let mut line = format!("{who}: {}{}", differ(checks), on(inputs));
-            if let (Some(old), Some(new)) = (old_return_hex, new_return_hex) {
-                if old != new {
-                    let _ = write!(line, ": the old version returns {}, the new one {}", ret(f, old), ret(f, new));
-                }
-            }
-            line.push('.');
-            line
-        }
-        // A conditional crash carries the sanitizer's report where checks
-        // carry names that start with "shipm.".
-        Outcome::Conditional { checks, inputs } => match checks.as_slice() {
-            [sanitizer] if !sanitizer.starts_with("shipm.") => {
-                format!("{who}: crashes{} with the stand-ins' answers: {}.", on(inputs), code(sanitizer))
-            }
-            _ => format!("{who}: {}{} with the stand-ins' answers.", differ(checks), on(inputs)),
-        },
-        // The harness may have passed an input no real caller does (an
-        // index it leaves free): say the change keeps it, not that both are
-        // wrong.
-        Outcome::BothMisbehave { inputs, sanitizer } => format!(
-            "{who}: both versions fail {}{}; not a difference, and it matters only if a caller can pass this input.",
-            code(sanitizer),
-            on(inputs)
-        ),
-        Outcome::Unknown { reason } => format!("{who}: {}.", plain(reason)),
-        Outcome::Same { bounded, reason } => {
-            let mut notes = Vec::new();
-            if *bounded {
-                notes.push("bounded".to_string());
-            }
-            if let Some(why) = reason {
-                notes.push(plain(why));
-            }
-            let who = if notes.is_empty() { who } else { format!("{who} ({})", notes.join(", ")) };
-            match f.unreached_lines.as_deref() {
-                Some([]) => who,
-                Some(lines) => format!(
-                    "{who}: the bounds never reach code on {}, so what it does was not compared.",
-                    line_list(lines)
+                _ => format!(
+                    ": {}{on} with the stand-ins' answers{}.",
+                    self.differ(checks),
+                    self.both_values(f, differences)
                 ),
-                None => format!("{who}: whether the bounds reach the changed lines is not known."),
+            },
+            // The harness may have passed an input no real caller does (an
+            // index it leaves free): say the change keeps it, not that both
+            // are wrong.
+            Outcome::BothMisbehave { sanitizer, .. } => format!(
+                ": {}{on}; not a difference, and it matters only if a caller can pass this input.",
+                self.one_hangs(f).unwrap_or_else(|| format!("both versions fail {}", self.code(sanitizer)))
+            ),
+            Outcome::Unknown { reason } => format!(": {}.", self.unknown(f, reason)),
+            Outcome::Same { bounded, reason } => {
+                let mut notes = Vec::new();
+                notes.extend(bounded.then(|| "bounded".to_string()));
+                notes.extend(reason.as_ref().map(|why| self.reason(why)));
+                let notes = if notes.is_empty() { String::new() } else { format!(" ({})", notes.join(", ")) };
+                match f.unreached_lines.as_deref() {
+                    Some([]) => notes,
+                    Some(lines) => format!(
+                        "{notes}: the bounds never reach code on {}, so what it does was not compared.",
+                        self.line_list(lines)
+                    ),
+                    None => format!("{notes}: whether the bounds reach the changed lines is not known."),
+                }
+            }
+        };
+        said + &self.chosen_globals(f, o.inputs())
+    }
+
+    /// "line 5", "lines 5, 7 to 9 and 12".
+    fn line_list(&self, lines: &[u32]) -> String {
+        let mut runs: Vec<(u32, u32)> = Vec::new();
+        for &line in lines {
+            match runs.last_mut() {
+                Some((_, last)) if last.checked_add(1) == Some(line) => *last = line,
+                _ => runs.push((line, line)),
             }
         }
+        let number = |line: &u32| number((*line).into());
+        let mut words: Vec<String> = runs
+            .iter()
+            .take(ELEMENTS)
+            .map(|(first, last)| match first == last {
+                true => number(first),
+                false => format!("{} to {}", number(first), number(last)),
+            })
+            .collect();
+        if runs.len() > ELEMENTS {
+            self.cut.set(true);
+            words.push(format!("{} more", runs.len() - ELEMENTS));
+        }
+        format!("{} {}", if lines.len() == 1 { "line" } else { "lines" }, and(&words))
+    }
+
+    /// What the version that a crash is not about did on the same input: the
+    /// old one, or the new one.
+    fn other_version(&self, f: &FunctionReceipt, old: bool) -> String {
+        let pick = |d: &'_ Difference| if old { d.old.clone() } else { d.new.clone() };
+        let who = if old { "the old version" } else { "the new version" };
+        let differences = f.outcome.differences();
+        let end = differences.iter().find(|d| d.check == END).map(pick);
+        let value = differences.iter().find(|d| d.check == "shipm.return").map(pick);
+        match (end.as_deref(), value) {
+            (Some(RETURNED), Some(hex)) if !hex.is_empty() => format!("{who} returns {}", self.returned(f, &hex)),
+            (Some(RETURNED) | None, _) => format!("{who} does not"),
+            (Some(stopped), _) => format!("{who} {}", self.fails(stopped)),
+        }
+    }
+
+    /// The values the model checker chose for file-scope variables. It takes
+    /// any that fit the type, and a reviewer has to know that a finding may
+    /// start where the program never is.
+    fn chosen_globals(&self, f: &FunctionReceipt, inputs: &[InputValue]) -> String {
+        let chosen: Vec<(&str, &InputValue)> =
+            inputs.iter().filter_map(|i| Some((i.name.strip_prefix("shipm_init_")?, i))).collect();
+        if chosen.is_empty() {
+            return String::new();
+        }
+        let mut named: Vec<String> = chosen
+            .iter()
+            .take(VALUES)
+            .map(|(name, i)| {
+                self.code(&format!("{name} = {}", self.value(&self.shape_of_input(f, &i.name), &i.bytes_hex)))
+            })
+            .collect();
+        if chosen.len() > VALUES {
+            named.push(format!("{} more", chosen.len() - VALUES));
+        }
+        let them = if chosen.len() == 1 { "a value" } else { "values" };
+        format!(" It starts from {}, {them} shipm chose and the program may never have.", and(&named))
+    }
+
+    /// Every input, and each result that differs whose values the entry does
+    /// not give in full.
+    fn details(&self, f: &FunctionReceipt) -> String {
+        let mut items: Vec<String> = Vec::new();
+        // The order the copies ran in is the harness's, not the function's.
+        for input in f.outcome.inputs().iter().filter(|i| i.name != "shipm_new_first") {
+            items.push(self.input(f, input));
+        }
+        for (k, d) in f.outcome.differences().iter().enumerate() {
+            let is_told = match ended(f.outcome.differences()) {
+                // Of two versions that both stopped, the entry quotes one.
+                Some((old, new)) => old == RETURNED || new == RETURNED,
+                None if d.check.starts_with("shipm.cursor.") => k < VALUES,
+                None => k < VALUES && d.check != "shipm.calls" && !self.shape_of_result(f, &d.check).many,
+            };
+            if !is_told {
+                items.push(self.whole_values(f, d));
+            }
+        }
+        if items.is_empty() {
+            return String::new();
+        }
+        let mut s = format!("{} in {}:\n\n", self.code(&f.name), self.code(&f.path));
+        for (k, item) in items.iter().enumerate() {
+            if s.len() + item.len() > DETAIL_CHARS {
+                self.cut.set(true);
+                let _ = writeln!(s, "- {} more", items.len() - k);
+                break;
+            }
+            let _ = writeln!(s, "- {item}");
+        }
+        s.push('\n');
+        s
+    }
+
+    /// A result with all that the receipt holds of both values.
+    fn whole_values(&self, f: &FunctionReceipt, d: &Difference) -> String {
+        let after = if is_memory(&d.check) { " after the call" } else { "" };
+        let what = format!("{}{after}", self.result_name(&d.check));
+        let shape = self.shape_of_result(f, &d.check);
+        let value = |text: &str| match d.check.as_str() {
+            _ if text.is_empty() => "nothing".to_string(),
+            END if text == RETURNED || is_hang(text) => text.to_string(),
+            END => self.code(text),
+            "shipm.calls" => self.code_list(&calls(text).iter().map(|c| self.call(f, c)).collect::<Vec<_>>()),
+            check if check.starts_with("shipm.cursor.") => self.code(&stop(&shape, text)),
+            _ => self.code(&self.value(&shape, text)),
+        };
+        let from = match &d.part {
+            Some(Part { offset, size }) if d.check == "shipm.calls" => {
+                format!(", after {} of {} calls", number(*offset), number(*size))
+            }
+            Some(Part { offset, size }) => format!(", from byte {} of {}", number(*offset), number(*size)),
+            None => String::new(),
+        };
+        format!("{what}{from}: {} in the old version, {} in the new one", value(&d.old), value(&d.new))
+    }
+
+    /// `items` in code spans, as many as [`ELEMENTS`].
+    fn code_list(&self, items: &[String]) -> String {
+        let mut shown: Vec<String> = items.iter().take(ELEMENTS).map(|c| self.code(c)).collect();
+        if items.len() > ELEMENTS {
+            self.cut.set(true);
+            shown.push(format!("{} more", items.len() - ELEMENTS));
+        }
+        shown.join(", ")
+    }
+
+    /// `: ` and both values of the first few results that differ: a number
+    /// itself, and of a buffer the first element that differs.
+    fn both_values(&self, f: &FunctionReceipt, differences: &[Difference]) -> String {
+        let mut said: Vec<String> = differences.iter().take(VALUES).map(|d| self.two_values(f, d)).collect();
+        if differences.len() > VALUES {
+            said.push(format!("{} more", differences.len() - VALUES));
+        }
+        if said.is_empty() {
+            return String::new();
+        }
+        format!(": {}", said.join("; "))
+    }
+
+    fn two_values(&self, f: &FunctionReceipt, d: &Difference) -> String {
+        if d.check == "shipm.calls" {
+            return self.first_call(f, d);
+        }
+        let shape = self.shape_of_result(f, &d.check);
+        // A program that ends well without a result it should have reported
+        // is the pull request's doing.
+        let or_nothing = |hex: &str, text: &dyn Fn(&str) -> String| match hex {
+            "" => "nothing".to_string(),
+            _ => self.code(&text(hex)),
+        };
+        let two = |what: String, text: &dyn Fn(&str) -> String| {
+            let (old, new) = (or_nothing(&d.old, text), or_nothing(&d.new, text));
+            format!("{what} {old} in the old version, {new} in the new one")
+        };
+        let value = |hex: &str| self.value(&shape, hex);
+        let name = d.check.splitn(3, '.').nth(2).unwrap_or_default();
+        if d.check == "shipm.return" {
+            let (old, new) = (or_nothing(&d.old, &value), or_nothing(&d.new, &value));
+            return format!("the old version returns {old}, the new one {new}");
+        }
+        if d.check.starts_with("shipm.cursor.") {
+            return two(format!("{} stops at", self.code(name)), &|hex| stop(&shape, hex));
+        }
+        match self.first_element(&shape, d) {
+            Some((k, old, new)) => {
+                let what = match shape.rows {
+                    true => format!("element {} of {}", number(k), self.code(name)),
+                    false => self.code(&format!("{name}[{k}]")),
+                };
+                format!("{what} is {} in the old version, {} in the new one", self.code(&old), self.code(&new))
+            }
+            None => two(format!("{} ends as", self.code(name)), &value),
+        }
+    }
+
+    /// The first element in which two arrays differ: its number and both
+    /// values. `None` when the value is no array or cannot be told into
+    /// elements.
+    fn first_element(&self, shape: &Shape, d: &Difference) -> Option<(u64, String, String)> {
+        let (old, new) = (hex::decode(&d.old).ok()?, hex::decode(&d.new).ok()?);
+        let (offset, size) = d.part.map_or((0, old.len() as u64), |p| (p.offset, p.size));
+        let width = shape.width(size).filter(|_| shape.many)?;
+        if old.len() != new.len() || old.len() % width != 0 {
+            return None;
+        }
+        let k = old.chunks(width).zip(new.chunks(width)).position(|(a, b)| a != b)?;
+        let element = |bytes: &[u8]| shape.element(&bytes[k * width..(k + 1) * width]);
+        Some(((offset / width as u64).saturating_add(k as u64), element(&old), element(&new)))
+    }
+
+    /// The first call in which two versions differ.
+    fn first_call(&self, f: &FunctionReceipt, d: &Difference) -> String {
+        let (old, new) = (calls(&d.old), calls(&d.new));
+        let k = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
+        let at = d.part.map_or(0, |p| p.offset).saturating_add(k as u64 + 1);
+        let call = |calls: &[&str]| calls.get(k).map_or("missing".into(), |c| self.code(&self.call(f, c)));
+        format!("call {} is {} in the old version, {} in the new one", number(at), call(&old), call(&new))
+    }
+
+    /// `ext(05000000)`, as a receipt has it, with its arguments read as what
+    /// they are: `ext(5)`.
+    fn call(&self, f: &FunctionReceipt, call: &str) -> String {
+        let read = || {
+            let (name, args) = call.strip_suffix(')')?.split_once('(')?;
+            let types = &f.stand_in_types.get(name)?.arguments;
+            // Text that could not be read has no digits, and is an argument.
+            let is_none = args.is_empty() && *types != [TEXT];
+            let args: Vec<&str> = if is_none { Vec::new() } else { args.split(", ").collect() };
+            let args = args.iter().enumerate().map(|(k, hex)| match types.get(k) {
+                Some(t) if t == TEXT => text(hex),
+                Some(t) => self.value(&Shape::of(t, ""), hex),
+                None => format!("0x{hex}"),
+            });
+            Some(format!("{name}({})", args.collect::<Vec<_>>().join(", ")))
+        };
+        read().unwrap_or_else(|| call.to_string())
+    }
+
+    /// What a version did instead of returning: "fails `check`", "stops in
+    /// `die()`" for a call that ends the program (`exit(1)`, or a function
+    /// declared not to return), or "is still running after 10 s".
+    fn fails(&self, why: &str) -> String {
+        if is_hang(why) {
+            return format!("is {why}");
+        }
+        let is_exit = |e: &Ending| {
+            let status = why.strip_prefix(e.name).and_then(|s| s.strip_prefix('(')?.strip_suffix(')'));
+            e.status && status.is_some_and(|s| s.parse::<i32>().is_ok())
+        };
+        let is_call = why.ends_with("()") && !why.contains(' ');
+        let stops = is_call || ENDINGS.iter().any(is_exit);
+        format!("{} {}", if stops { "stops in" } else { "fails" }, self.code(why))
+    }
+
+    /// What each version did, when both went wrong and one of them never
+    /// ended: one word for both would be wrong for one.
+    fn one_hangs(&self, f: &FunctionReceipt) -> Option<String> {
+        let (old, new) = ended(f.outcome.differences()).filter(|(old, new)| is_hang(old) || is_hang(new))?;
+        (old != RETURNED && new != RETURNED)
+            .then(|| format!("the old version {} and the new one {}", self.fails(old), self.fails(new)))
+    }
+
+    /// "the return value differs", "the buffer behind buf and the global
+    /// count differ".
+    fn differ(&self, checks: &[String]) -> String {
+        let mut words: Vec<String> = checks.iter().take(NAMED).map(|c| self.result_name(c)).collect();
+        if checks.len() > NAMED {
+            self.cut.set(true);
+            words.push(format!("{} more", checks.len() - NAMED));
+        }
+        match words.len() {
+            0 => "the result differs".to_string(),
+            1 if checks[0] != "shipm.calls" => format!("{} differs", words[0]),
+            _ => format!("{} differ", and(&words)),
+        }
+    }
+
+    /// The result a check is about, in words.
+    fn result_name(&self, check: &str) -> String {
+        if check == "shipm.return" {
+            "the return value".to_string()
+        } else if check == "shipm.calls" {
+            "the calls to outside code".to_string()
+        } else if check == END {
+            "how the run ends".to_string()
+        } else if let Some(p) = check.strip_prefix("shipm.param.") {
+            format!("the buffer behind {}", self.code(p))
+        } else if let Some(p) = check.strip_prefix("shipm.cursor.") {
+            format!("where {} stops", self.code(p))
+        } else if let Some(g) = check.strip_prefix("shipm.global.") {
+            format!("the global {}", self.code(g))
+        } else {
+            self.code(check)
+        }
+    }
+
+    /// The scalar arguments of a counterexample, as a call would write them:
+    /// `i = 8, n = -1`.
+    fn arguments(&self, f: &FunctionReceipt, inputs: &[InputValue]) -> String {
+        let all: Vec<&InputValue> = inputs.iter().filter(|i| is_argument(&i.name)).collect();
+        let mut args: Vec<String> = all.iter().take(NAMED).map(|i| self.assignment(f, i)).collect();
+        if all.len() > NAMED {
+            args.push(format!("{} more", all.len() - NAMED));
+        }
+        args.join(", ")
+    }
+
+    /// `i = 8` in one code span.
+    fn assignment(&self, f: &FunctionReceipt, input: &InputValue) -> String {
+        self.code(&format!("{} = {}", own_name(f, &input.name), self.input_text(f, input)))
+    }
+
+    /// What a harness input stands for, in the function's own words.
+    fn label(&self, f: &FunctionReceipt, name: &str) -> String {
+        let own = own_name(f, name);
+        if name.starts_with("shipm_buf_") && own != name {
+            format!("the buffer behind {}", self.code(&own))
+        } else if name.starts_with("shipm_init_") {
+            format!("{} at the start", self.code(&own))
+        } else if name.starts_with("shipm_rets_") {
+            format!("answers of {}", self.code(&format!("{own}()")))
+        } else {
+            self.code(&own)
+        }
+    }
+
+    /// An input and its value: `i = 8`, or in words what it is when it is no
+    /// argument of the call.
+    fn input(&self, f: &FunctionReceipt, input: &InputValue) -> String {
+        if is_argument(&input.name) {
+            return self.assignment(f, input);
+        }
+        format!("{} = {}", self.label(f, &input.name), self.code(&self.input_text(f, input)))
+    }
+
+    fn input_text(&self, f: &FunctionReceipt, input: &InputValue) -> String {
+        if input.name.starts_with("shipm_end_") {
+            return match decode(&input.bytes_hex, "unsigned int").as_str() {
+                "0" => "buffer start".to_string(),
+                elements => format!("buffer start + {elements}"),
+            };
+        }
+        self.value(&self.shape_of_input(f, &input.name), &input.bytes_hex)
+    }
+
+    fn returned(&self, f: &FunctionReceipt, hex: &str) -> String {
+        self.code(&self.value(&Shape::of(&f.return_type, &f.return_base_type), hex))
+    }
+
+    /// The reason of an `unknown`. One that names the input that did not
+    /// replay has the harness's names and bytes in it, as the receipt does;
+    /// here they read as the arguments they are.
+    fn unknown(&self, f: &FunctionReceipt, reason: &str) -> String {
+        const NOT_REPRODUCED: &str = "not reproduced: ";
+        let Some(rest) = reason.strip_prefix(NOT_REPRODUCED) else { return self.reason(reason) };
+        let (inputs, after) = rest.split_once("; ").map_or((rest, None), |(inputs, after)| (inputs, Some(after)));
+        let mut words = Vec::new();
+        for part in inputs.split(", ").take(ELEMENTS) {
+            let (name, bytes_hex) = match part.split_once(" = ") {
+                Some(("shipm_new_first", _)) => continue,
+                Some((name, hex)) if name.starts_with("shipm_") => (name, hex),
+                _ => {
+                    words.push(self.reason(part));
+                    continue;
+                }
+            };
+            // A long value has only its start here.
+            words.push(match bytes_hex.strip_suffix("...") {
+                Some(start) => format!("{} starts with {}", self.label(f, name), self.code(&format!("0x{start}"))),
+                None => self.input(f, &InputValue { name: name.into(), bytes_hex: bytes_hex.into() }),
+            });
+        }
+        let after = after.map_or(String::new(), |after| format!("; {}", self.reason(after)));
+        format!("{NOT_REPRODUCED}{}{after}", words.join(", "))
+    }
+
+    fn shape_of_input(&self, f: &FunctionReceipt, name: &str) -> Shape {
+        let parameter = |k: &str| k.parse::<usize>().ok().and_then(|k| f.parameters.get(k));
+        let shape = if let Some(k) = name.strip_prefix("shipm_in_") {
+            parameter(k).map(|p| Shape::of(&p.c_type, &p.base_type))
+        } else if let Some(k) = name.strip_prefix("shipm_buf_") {
+            parameter(k).map(|p| self.buffer(p))
+        } else if let Some(g) = name.strip_prefix("shipm_init_") {
+            f.globals.iter().find(|p| p.name == g).map(global)
+        } else if let Some(callee) = name.strip_prefix("shipm_rets_") {
+            let types = f.stand_in_types.get(callee);
+            types.map(|t| Shape { many: true, count: Some(self.r.bounds.max_calls), ..Shape::of(&t.answer, "") })
+        } else {
+            None
+        };
+        shape.unwrap_or_default()
+    }
+
+    fn shape_of_result(&self, f: &FunctionReceipt, check: &str) -> Shape {
+        // As the harness names a parameter that has no name.
+        let labelled = |label: &str| {
+            let found = f.parameters.iter().enumerate().find(|(k, p)| {
+                if p.name.is_empty() {
+                    label.strip_prefix('p') == Some(k.to_string().as_str())
+                } else {
+                    p.name == label
+                }
+            });
+            found.map(|(_, p)| self.buffer(p))
+        };
+        let shape = if check == "shipm.return" {
+            Some(Shape::of(&f.return_type, &f.return_base_type))
+        } else if let Some(g) = check.strip_prefix("shipm.global.") {
+            f.globals.iter().find(|p| p.name == g).map(global)
+        } else {
+            check.strip_prefix("shipm.param.").or(check.strip_prefix("shipm.cursor.")).and_then(labelled)
+        };
+        shape.unwrap_or_default()
+    }
+
+    /// The buffer behind a pointer parameter.
+    fn buffer(&self, p: &Parameter) -> Shape {
+        Shape { many: true, count: Some(self.r.bounds.buf_len), ..Shape::of(&p.c_type, &p.base_type) }
+    }
+
+    /// A value from its bytes, read as `shape` says; the bytes themselves
+    /// when that does not say how.
+    fn value(&self, shape: &Shape, hex: &str) -> String {
+        if !shape.many {
+            return match shape.number.is_empty() {
+                true => self.bytes(hex),
+                false => decode(hex, &shape.number),
+            };
+        }
+        let Ok(bytes) = hex::decode(hex) else { return format!("0x{hex}") };
+        let Some(width) = shape.width(bytes.len() as u64).filter(|w| bytes.len() % w == 0) else {
+            return self.bytes(hex);
+        };
+        let all = bytes.len() / width;
+        let shown = &bytes[..width * all.min(ELEMENTS)];
+        let more = if all > ELEMENTS { format!(", ... ({all} in all)") } else { String::new() };
+        self.cut.set(self.cut.get() || all > ELEMENTS);
+        if shape.number == "char" {
+            return format!("{}{more}", string(shown));
+        }
+        let elements: Vec<String> = shown.chunks(width).map(|e| shape.element(e)).collect();
+        format!("{{{}{more}}}", elements.join(", "))
+    }
+
+    /// Bytes that nothing says how to read.
+    fn bytes(&self, hex: &str) -> String {
+        const DIGITS: usize = 4 * ELEMENTS;
+        match hex.char_indices().nth(DIGITS) {
+            Some((end, _)) => {
+                self.cut.set(true);
+                format!("0x{}... ({} bytes in all)", &hex[..end], hex.len() / 2)
+            }
+            None => format!("0x{hex}"),
+        }
+    }
+
+    /// `text` as it is when it is short, else its start.
+    fn short_text(&self, text: &str) -> String {
+        match text.char_indices().nth(TEXT_CHARS) {
+            Some((end, _)) => {
+                self.cut.set(true);
+                format!("{}…", &text[..end])
+            }
+            None => text.to_string(),
+        }
+    }
+
+    /// A reason, with all but shipm's own words quoted.
+    fn reason(&self, text: &str) -> String {
+        reason::reason(text, &|quoted| self.code(quoted))
+    }
+
+    /// See [`code`].
+    fn code(&self, text: &str) -> String {
+        code(&self.short_text(text))
     }
 }
 
-/// "line 5", "lines 5, 7 to 9 and 12".
-fn line_list(lines: &[u32]) -> String {
-    let mut runs: Vec<(u32, u32)> = Vec::new();
-    for &line in lines {
-        match runs.last_mut() {
-            Some((_, last)) if last.checked_add(1) == Some(line) => *last = line,
-            _ => runs.push((line, line)),
-        }
-    }
-    let words: Vec<String> = runs
-        .iter()
-        .map(|(first, last)| if first == last { first.to_string() } else { format!("{first} to {last}") })
-        .collect();
-    let list = match words.as_slice() {
-        [rest @ .., last] if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
-        _ => words.concat(),
-    };
-    format!("{} {list}", if lines.len() == 1 { "line" } else { "lines" })
+/// How two runs ended, when that differs.
+fn ended(differences: &[Difference]) -> Option<(&str, &str)> {
+    differences.iter().find(|d| d.check == END).map(|d| (d.old.as_str(), d.new.as_str()))
 }
 
-/// "the return value differs", "the buffer behind buf and the global count differ".
-fn differ(checks: &[String]) -> String {
-    let words: Vec<String> = checks
-        .iter()
-        .map(|c| {
-            if c == "shipm.return" {
-                "the return value".to_string()
-            } else if c == "shipm.calls" {
-                "the calls to outside code".to_string()
-            } else if let Some(p) = c.strip_prefix("shipm.param.") {
-                format!("the buffer behind {}", word(p))
-            } else if let Some(p) = c.strip_prefix("shipm.cursor.") {
-                format!("where {} stops", word(p))
-            } else if let Some(g) = c.strip_prefix("shipm.global.") {
-                format!("the global {}", word(g))
-            } else {
-                code(c)
-            }
-        })
-        .collect();
-    match words.as_slice() {
-        [] => "the result differs".to_string(),
-        [one] => format!("{one} differs"),
-        [rest @ .., last] => format!("{} and {last} differ", rest.join(", ")),
+/// Whether `end` says that a version never ended, in [`crate::replay::ended`]'s
+/// words. A receipt from outside can hold any, so the number is read.
+fn is_hang(end: &str) -> bool {
+    let seconds = end.strip_prefix("still running after ").and_then(|rest| rest.strip_suffix(" s"));
+    seconds.is_some_and(reason::is_number)
+}
+
+/// Whether a harness input is an argument of the call itself.
+fn is_argument(name: &str) -> bool {
+    name.starts_with("shipm_in_") || name.starts_with("shipm_end_")
+}
+
+/// Whether a check is about memory that also has a value before the call.
+fn is_memory(check: &str) -> bool {
+    check.starts_with("shipm.param.") || check.starts_with("shipm.global.")
+}
+
+/// The calls in a receipt's list of them: `ext(05000000), log_it()`.
+fn calls(list: &str) -> Vec<&str> {
+    list.split_inclusive("), ").map(|call| call.trim_end_matches(", ")).collect()
+}
+
+/// `text` in a list: `a`, `a and b`, `a, b and c`.
+fn and(words: &[String]) -> String {
+    match words {
+        [] => String::new(),
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
     }
+}
+
+/// The parameter, global variable or function that a harness input is about,
+/// by the name the project gave it.
+fn own_name(f: &FunctionReceipt, name: &str) -> String {
+    let numbered = ["shipm_in_", "shipm_buf_", "shipm_end_"].iter().find_map(|p| name.strip_prefix(p));
+    if let Some(k) = numbered.and_then(|k| k.parse::<usize>().ok()) {
+        return match f.parameters.get(k) {
+            Some(p) if p.name.is_empty() => format!("parameter {k}"),
+            Some(p) => p.name.clone(),
+            None => name.to_string(),
+        };
+    }
+    let named = ["shipm_init_", "shipm_rets_"].iter().find_map(|p| name.strip_prefix(p));
+    named.unwrap_or(name).to_string()
 }
 
 pub fn outcome_word(o: &Outcome) -> &'static str {
@@ -351,101 +897,6 @@ pub fn outcome_word(o: &Outcome) -> &'static str {
     }
 }
 
-fn inputs(o: &Outcome) -> &[InputValue] {
-    match o {
-        Outcome::Changed { inputs, .. }
-        | Outcome::Conditional { inputs, .. }
-        | Outcome::NewCrash { inputs, .. }
-        | Outcome::BothMisbehave { inputs, .. } => inputs,
-        Outcome::Same { .. } | Outcome::Unknown { .. } => &[],
-    }
-}
-
-/// The scalar arguments of a counterexample, as a call would write them:
-/// `i = 8, n = -1`.
-fn arguments(f: &FunctionReceipt, inputs: &[InputValue]) -> String {
-    inputs
-        .iter()
-        .filter(|i| i.name.starts_with("shipm_in_") || i.name.starts_with("shipm_end_"))
-        .map(|i| code(&format!("{} = {}", label(f, &i.name), value_of(f, i).trim_matches('`'))))
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
-/// What a harness input stands for, in the function's own words.
-fn label(f: &FunctionReceipt, name: &str) -> String {
-    let param = |k: &str| {
-        k.parse::<usize>().ok().and_then(|k| {
-            f.parameters.get(k).map(|p| if p.name.is_empty() { format!("parameter {k}") } else { word(&p.name) })
-        })
-    };
-    if let Some(k) = name.strip_prefix("shipm_in_") {
-        param(k).unwrap_or_else(|| word(name))
-    } else if let Some(k) = name.strip_prefix("shipm_buf_") {
-        param(k).map(|p| format!("the buffer behind {p}")).unwrap_or_else(|| word(name))
-    } else if let Some(k) = name.strip_prefix("shipm_end_") {
-        param(k).unwrap_or_else(|| word(name))
-    } else if let Some(g) = name.strip_prefix("shipm_init_") {
-        format!("{} at the start", word(g))
-    } else if let Some(callee) = name.strip_prefix("shipm_rets_") {
-        format!("answers of {}()", word(callee))
-    } else {
-        word(name)
-    }
-}
-
-fn value_of(f: &FunctionReceipt, input: &InputValue) -> String {
-    if input.name.starts_with("shipm_end_") {
-        return code(&format!("buffer start + {}", decode(&input.bytes_hex, "unsigned int")));
-    }
-    let c_type = input
-        .name
-        .strip_prefix("shipm_in_")
-        .and_then(|k| k.parse::<usize>().ok())
-        .and_then(|k| f.parameters.get(k))
-        .map(|p| read_as(&p.c_type, &p.base_type));
-    match c_type {
-        Some(t) => code(&decode(&input.bytes_hex, t)),
-        None => format!("bytes {}", code(&input.bytes_hex)),
-    }
-}
-
-fn ret(f: &FunctionReceipt, hex: &str) -> String {
-    code(&decode(hex, read_as(&f.return_type, &f.return_base_type)))
-}
-
-/// The type a value's bytes are read as: what a typedef name stands for,
-/// when the receipt says.
-fn read_as<'a>(c_type: &'a str, base_type: &'a str) -> &'a str {
-    if base_type.is_empty() {
-        c_type
-    } else {
-        base_type
-    }
-}
-
-/// A value from its bytes (little-endian, as the harness stored it), read
-/// as `c_type`; the bytes themselves when the type is not a plain number.
-pub fn decode(hex: &str, c_type: &str) -> String {
-    let Ok(bytes) = hex::decode(hex) else { return format!("0x{hex}") };
-    match classify(c_type) {
-        Kind::Int { c_type } if matches!(bytes.len(), 1 | 2 | 4 | 8) => {
-            let mut buf = [0u8; 8];
-            buf[..bytes.len()].copy_from_slice(&bytes);
-            let raw = u64::from_le_bytes(buf);
-            if is_unsigned(&c_type) {
-                raw.to_string()
-            } else {
-                let shift = 64 - 8 * bytes.len() as u32;
-                (((raw << shift) as i64) >> shift).to_string()
-            }
-        }
-        Kind::Float { .. } if bytes.len() == 4 => f32::from_le_bytes(bytes[..4].try_into().unwrap()).to_string(),
-        Kind::Float { .. } if bytes.len() == 8 => f64::from_le_bytes(bytes[..8].try_into().unwrap()).to_string(),
-        _ => format!("0x{hex}"),
-    }
-}
-
 fn short(sha: &str) -> &str {
-    &sha[..sha.len().min(12)]
+    sha.char_indices().nth(12).map_or(sha, |(end, _)| &sha[..end])
 }

@@ -1,0 +1,4 @@
+tries = "a #line that puts its crash in another file, whose name is a path and Markdown"
+function = "at"
+outcome = ["new_crash"]
+reason_has = "AddressSanitizer"

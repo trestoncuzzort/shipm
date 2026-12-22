@@ -2,6 +2,8 @@
 //! second run reproduces byte for byte. It holds no time, no absolute path,
 //! no user or host name; keys are sorted.
 
+use std::collections::BTreeMap;
+
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
@@ -9,7 +11,7 @@ use crate::harness::Bounds;
 use crate::model::Outcome;
 use crate::tools::PINNED_CBMC;
 
-pub const SCHEMA: &str = "shipm.receipt/1";
+pub const SCHEMA: &str = "shipm.receipt/2";
 
 /// The largest receipt read from outside: `shipm comment` gets it from a run
 /// that had a stranger's code on the same machine.
@@ -30,7 +32,7 @@ pub const LIMITS: &[&str] = &[
     "An integer parameter named like a length (n, or a name ending in len, length, size, count, cap, capacity, bytes or sz) is at most buf_len when the function has a buffer, and at least 0 when its type is signed: a negative length is not tried, so a change in how one is handled is not seen.",
     "A structure or union passed by value holds arbitrary bytes; a pointer inside it points nowhere real, so when there is one a crash or a hang is unknown, not a finding. Structures behind pointers and returned structures are not supported.",
     "A function whose return or parameter types change (qualifiers aside), or that uses a type or a global variable defined differently in each version, is unknown: the old copy cannot be called the way the new one is.",
-    "Global variables are compared as bytes; a global in only one version keeps its initial value and is not compared.",
+    "Global variables start from any value their type holds, the same in both versions, so a finding can start from one the program never gives them; the report says which. Afterwards they are compared as bytes. A global in only one version keeps its initial value and is not compared.",
     "errno is compared like a global variable when either version's file uses it: it starts from one value, any value, in both, and stand-ins leave it as it is. When neither file uses it, it is not compared.",
     "Global variables defined in no version and not comparable (pointers, structures) are shared by both copies.",
     "Static local variables start from their initial values.",
@@ -43,7 +45,7 @@ pub const LIMITS: &[&str] = &[
     "A function that reaches a variable with a cleanup attribute is unknown when no difference is found: the model checker does not run the cleanup.",
     "A changed line of the new version is named when code on it runs for no input that then gets to the comparison: a bound, or an end in exit or abort, is in the way. Part of a condition that shares its line with code that does run is not named, and neither is a line the change removes.",
     "There is no fuzzing fallback: a model checker time-out is unknown.",
-    "Replay results come from a file the harness writes and from the sanitizers' report on a run they stopped; what the code under check prints is not read as a result, though code written to forge one can.",
+    "Replay results are read from the standard output each version's program was started with; what the code under check prints goes nowhere. Code written to find that output and forge results can misstate what its own version does, never what the other one does: the two are separate programs, run apart.",
 ];
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -107,16 +109,34 @@ impl FunctionRef {
     }
 }
 
+/// A parameter, or a global variable (whose type is written `int` or, for an
+/// array, `int []`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Parameter {
     pub name: String,
     pub c_type: String,
     /// The built-in number type `c_type` stands for when it is a typedef
-    /// name (`u32` gives `unsigned int`), read from the preprocessed unit;
+    /// name (`u32` gives `unsigned int`), or that the elements behind it
+    /// have (`u8 *` gives `unsigned char`), read from the preprocessed unit;
     /// empty when `c_type` names one itself or is no number. The report reads
     /// a value's bytes by it.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub base_type: String,
+}
+
+/// What [`StandInTypes::arguments`] has for text: the argument's bytes are its
+/// characters, with the zero byte when that was reached, and there are none
+/// when nothing could be read.
+pub const TEXT: &str = "const char *";
+
+/// The built-in number types of what an outside function's stand-in gives
+/// and is given.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StandInTypes {
+    /// Empty when it returns nothing.
+    pub answer: String,
+    /// The arguments that are compared, in order; [`TEXT`] for text.
+    pub arguments: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -129,11 +149,16 @@ pub struct FunctionReceipt {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub return_base_type: String,
     pub parameters: Vec<Parameter>,
+    /// The file-scope variables that are inputs and results of the function,
+    /// sorted by name.
+    pub globals: Vec<Parameter>,
     pub outcome: Outcome,
     /// SHA-256 of the generated harness and stand-ins, when one was made.
     pub harness_sha256: Option<String>,
     /// Outside functions replaced by stand-ins.
     pub stand_ins: Vec<String>,
+    /// How to read the stand-ins' answers and arguments, by function.
+    pub stand_in_types: BTreeMap<String, StandInTypes>,
     /// Outside C library functions left to CBMC's own models.
     pub library_models: Vec<String>,
     /// For a function that is the same: the changed lines of the head

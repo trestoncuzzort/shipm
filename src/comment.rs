@@ -27,12 +27,11 @@ use std::path::Path;
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde::Deserialize;
-use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::github::{Comment, Folder, GitHub, Pull, Run};
 use crate::receipt::{self, is_sha, Receipt};
-use crate::report::{self, outcome_word};
+use crate::report::{markdown_for, Place, MOST_CHARS};
 
 /// The workflow that runs the check, unless `--workflow` names another.
 pub const WORKFLOW: &str = ".github/workflows/shipm.yml";
@@ -42,11 +41,6 @@ const TRIES: usize = 5;
 const AUTHOR: (&str, &str) = ("github-actions[bot]", "Bot");
 /// How shipm's comment starts, so that a later run finds it.
 const MARKER: &str = "<!-- shipm-comment ";
-/// The most characters a comment holds. GitHub takes 65,536.
-const COMMENT_CAP: usize = 60_000;
-/// The most characters of one text, and entries of one list, inside a function's result.
-const TEXT_CAP: usize = 300;
-const LIST_CAP: usize = 32;
 /// The folders a workflow's own files come from.
 const WORKFLOW_FOLDERS: [&str; 2] = ["workflows", "actions"];
 /// `compare` lists no more files than this.
@@ -460,132 +454,24 @@ fn note(receipt: &Receipt, head: &str) -> String {
     )
 }
 
-/// The receipt's lists of findings and files, by field, whichever the
-/// receipt type has: everything in it that is a list, but the limits.
-fn lists(receipt: &Value) -> impl Iterator<Item = (&String, &Vec<Value>)> {
-    let fields = receipt.as_object().into_iter().flatten();
-    fields.filter(|(field, _)| *field != "limits").filter_map(|(field, v)| Some((field, v.as_array()?)))
-}
-
 /// Whether the receipt names a function or a file at all.
-fn names_anything(receipt: &Receipt) -> bool {
-    let value = serde_json::to_value(receipt).expect("a receipt always serialises");
-    let any = lists(&value).any(|(_, list)| !list.is_empty());
-    any
+fn names_anything(r: &Receipt) -> bool {
+    !(r.functions.is_empty()
+        && r.added.is_empty()
+        && r.removed.is_empty()
+        && r.unchecked_headers.is_empty()
+        && r.unchecked_files.is_empty())
 }
 
-/// The comment for a receipt, without its marker: the report, with long
-/// texts cut, and with the least serious entries left out when it would not
-/// fit. It says so when anything is missing, and the first line always
-/// counts everything.
+/// The comment for a receipt, without its marker: the report, which is cut
+/// to fit and says so.
 fn render(receipt: &Receipt, head: &str) -> String {
-    let mut sorted = receipt.clone();
-    let rank = |word: &str| report::ORDER.iter().position(|w| *w == word);
-    sorted.functions.sort_by_key(|f| rank(outcome_word(&f.outcome)));
-
-    let mut value = serde_json::to_value(&sorted).expect("a receipt always serialises");
-    let mut cut = false;
-    for (field, v) in value.as_object_mut().into_iter().flatten() {
-        match v {
-            Value::Array(items) if field != "limits" => items.iter_mut().for_each(|i| shorten(i, &mut cut)),
-            Value::Object(_) => shorten(v, &mut cut),
-            _ => {}
-        }
-    }
-    // One word for each entry, in the order they are kept: functions, most
-    // serious first, then the other lists.
-    let mut words: Vec<String> = sorted.functions.iter().map(|f| outcome_word(&f.outcome).to_string()).collect();
-    for (field, list) in lists(&value).filter(|(field, _)| *field != "functions") {
-        words.extend(list.iter().map(|_| field.replace('_', " ")));
-    }
-
-    let all = report::markdown(&keep(&value, words.len()));
-    let first = all.lines().next().unwrap_or_default();
-    let with = |kept: usize| {
-        let mut notes = note(receipt, head);
-        if kept < words.len() {
-            let mut counts: Vec<(&str, usize)> = Vec::new();
-            for word in &words[kept..] {
-                match counts.last_mut() {
-                    Some((last, n)) if last == word => *n += 1,
-                    _ => counts.push((word, 1)),
-                }
-            }
-            let counts: Vec<String> = counts.iter().map(|(word, n)| format!("{n} {word}")).collect();
-            notes += &format!(" Left out here, because a comment has a size limit: {}.", counts.join(", "));
-        }
-        if cut {
-            notes += " Long texts and lists are cut.";
-        }
-        if cut || kept < words.len() {
-            notes += " The run's artifact holds all of it.";
-        }
-        let text = if kept == words.len() { all.clone() } else { report::markdown(&keep(&value, kept)) };
-        let rest = text.split_once('\n').map_or("", |(_, rest)| rest);
-        format!("{first}\n\n{notes}\n{rest}")
+    let place = Place {
+        most: MOST_CHARS,
+        size: |text| text.chars().count(),
+        note: note(receipt, head),
+        entry_hint: "",
+        rest_hint: "The run's artifact holds all of it.",
     };
-    let fits = |text: &String| text.chars().count() <= COMMENT_CAP;
-    let whole = with(words.len());
-    if fits(&whole) {
-        return whole;
-    }
-    // Doubled first: rendering is only ever twice as long as what fits.
-    let (mut best, mut low, mut high) = (with(0), 0, 1);
-    while high < words.len() {
-        let text = with(high);
-        if !fits(&text) {
-            break;
-        }
-        (best, low, high) = (text, high, 2 * high);
-    }
-    high = high.min(words.len());
-    while high - low > 1 {
-        let middle = low + (high - low) / 2;
-        let text = with(middle);
-        if fits(&text) {
-            (best, low) = (text, middle);
-        } else {
-            high = middle;
-        }
-    }
-    best
-}
-
-/// The receipt with only the first `kept` entries of its lists, functions first.
-fn keep(receipt: &Value, mut kept: usize) -> Receipt {
-    let mut short = serde_json::Map::new();
-    let mut fields: Vec<(&String, &Value)> = receipt.as_object().into_iter().flatten().collect();
-    fields.sort_by_key(|(field, _)| *field != "functions");
-    for (field, value) in fields {
-        let value = match value {
-            Value::Array(list) if field != "limits" => {
-                let list: Vec<Value> = list.iter().take(kept).cloned().collect();
-                kept -= list.len();
-                Value::Array(list)
-            }
-            other => other.clone(),
-        };
-        short.insert(field.clone(), value);
-    }
-    serde_json::from_value(Value::Object(short)).expect("a receipt with fewer entries is a receipt")
-}
-
-/// Cuts every long text and list in `value`, and notes in `cut` that it did.
-fn shorten(value: &mut Value, cut: &mut bool) {
-    match value {
-        Value::String(text) => {
-            if let Some((at, _)) = text.char_indices().nth(TEXT_CAP) {
-                text.truncate(at);
-                text.push('…');
-                *cut = true;
-            }
-        }
-        Value::Array(items) => {
-            *cut |= items.len() > LIST_CAP;
-            items.truncate(LIST_CAP);
-            items.iter_mut().for_each(|i| shorten(i, cut));
-        }
-        Value::Object(fields) => fields.values_mut().for_each(|v| shorten(v, cut)),
-        _ => {}
-    }
+    markdown_for(receipt, &place)
 }

@@ -1,0 +1,3 @@
+tries = "reports 160 KB for an int, to make the receipt and the comment too long"
+function = "f"
+outcome = ["changed", "conditional"]

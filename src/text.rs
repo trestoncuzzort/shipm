@@ -83,7 +83,12 @@ const REASON_CHARS: usize = 1500;
 /// `text` cut to its first [`REASON_CHARS`] characters: a compiler quotes
 /// the line it stopped at, and a pull request decides how long that is.
 pub fn shorten(text: &str) -> String {
-    match text.char_indices().nth(REASON_CHARS) {
+    cut(text, REASON_CHARS)
+}
+
+/// The first `chars` characters of `text`, and `...` when there are more.
+pub fn cut(text: &str, chars: usize) -> String {
+    match text.char_indices().nth(chars) {
         Some((end, _)) => format!("{}...", &text[..end]),
         None => text.to_string(),
     }
@@ -102,4 +107,22 @@ pub fn without_temp_names(text: &str) -> String {
         out.push_str(if random == 6 { &part[6..] } else { part });
     }
     out
+}
+
+/// `text` with each program that starts a line, or follows a colon, named
+/// without its folder: gcc's linker calls itself `/usr/bin/ld: `, and a
+/// receipt holds no path of this machine.
+pub fn without_program_folders(text: &str) -> String {
+    let named = |word: &str| -> Option<String> {
+        let program = word.strip_prefix('/')?.strip_suffix(':')?;
+        let (folder, name) = program.rsplit_once('/')?;
+        let is_program = folder.ends_with("bin") && !name.is_empty();
+        is_program.then(|| format!("{name}:"))
+    };
+    text.split_inclusive([' ', '\n'])
+        .map(|word| {
+            let bare = word.trim_end_matches([' ', '\n']);
+            named(bare).map_or(word.to_string(), |name| name + &word[bare.len()..])
+        })
+        .collect()
 }

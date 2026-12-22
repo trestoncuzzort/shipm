@@ -14,7 +14,7 @@ use serde_json::Value;
 use crate::harness::Bounds;
 use crate::rename::OLD_SUFFIX;
 use crate::sandbox::{self, Folder, Job};
-use crate::tools::{Finished, Toolchain};
+use crate::tools::{program_name, Finished, Toolchain};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Status {
@@ -240,7 +240,7 @@ fn run_tool(tc: &Toolchain, workdir: &Path, argv: &[String], timeout: Duration) 
         },
     )?;
     if done.truncated && !done.timed_out {
-        bail!("{} printed more than {} MB", argv[0], OUTPUT_CAP >> 20);
+        bail!("{} printed more than {} MB", program_name(&argv[0]), OUTPUT_CAP >> 20);
     }
     Ok(done)
 }
