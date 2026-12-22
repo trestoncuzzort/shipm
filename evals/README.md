@@ -16,10 +16,10 @@ The first kind alone would only measure how much shipm finds: a tool that answer
 
 From [eval run 49236636989](https://github.com/trestoncuzzort/shipm/actions/runs/49236636989) at commit [`51d7500`](https://github.com/trestoncuzzort/shipm/commit/51d750030c8821a602e7430cd8e6bab1666a1f5f), 8 cases in 1 job, with a time cap of 600 seconds per function. Each case was checked once. "Same" holds within the bounds: loops unwound up to 17 times, 8 elements behind each pointer parameter, 8 answers per outside function. Tools: shipm 0.1.0, CBMC 6.11.0, `gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0`.
 
-| Set | Right answer | Cases | Not run | Right | False alarms | Missed: `unknown` | Missed: no difference reported | Missed: other |
-|---|---|---|---|---|---|---|---|---|
-| `fixes-dev` | a difference | 3 | 0 | 2 | - | 1 | 0 | 0 |
-| `refactors` | no difference | 5 | 0 | 3 | 0 | 2 | - | 0 |
+| Set | Right answer | Cases | Not run | Right | Old crash shown | False alarms | Missed: `unknown` | Missed: no difference reported | Missed: other |
+|---|---|---|---|---|---|---|---|---|---|
+| `fixes-dev` | a difference | 3 | 0 | 2 | - | - | 1 | 0 | 0 |
+| `refactors` | no difference | 5 | 0 | 3 | - | 0 | 2 | - | 0 |
 
 Reasons for `unknown`, over all sets: `time cap` 2, `unsupported type` 1.
 
@@ -43,16 +43,16 @@ This is `Expect::matches` and `Expect::false_alarm` in [`src/eval/case.rs`](../s
 
 | The case | Right | False alarm | Missed |
 |---|---|---|---|
-| A commit with `expect = "changed"` | `changed`, where the old version does not crash | - | every other answer |
-| A commit with `expect = "changed_old_crashes"` | `changed`, where the old version crashes | - | every other answer |
+| A fix (`expect = "changed"` or `"changed_old_crashes"`) | `changed`, whether or not the old version crashes | - | every other answer |
 | A pair labelled different (`expect = "changed"`) | `changed`, whether or not the old version crashes, or `new_crash` | - | every other answer |
 | A commit or a pair with `expect = "same"` | `same`, or `both_misbehave` | `changed`, `new_crash` or `conditional` | `unknown`, or no answer |
 
+- Some fixes have inputs of both kinds: some crash the old version, others only get a different result. shipm shows one input, and which kind is the solver's choice, so either one finds the fix. Whether the crash was shown is a count of its own, **Old crash shown**: of the cases labelled `changed_old_crashes` that were found, how many have an input that crashes the old version.
 - A pair's label says that some input tells the versions apart, not whether one of them crashes there, so either finding is right. `conditional` is not: it holds only if outside code can answer as a stand-in did.
 - `both_misbehave` says that both versions fail a sanitizer check on the same input. It reports no difference, so it is right where there is none, and a miss where there is one.
 - `unknown` is never right and never a false alarm.
 - The misses are counted in three parts. **No difference reported** is the serious one: shipm answered `same` or `both_misbehave` where there is a difference. **Other** is a finding of the wrong kind, a function shipm did not compare (`missing`), or a check that ended with an error (`error`).
-- **Not run** means that the case's own clone or build failed (a missing package, a network error, no compilation database), so shipm was never asked. Such a case counts neither as found nor as missed. The run's files hold its `build.log`.
+- **Not run** means that the case's own clone or build failed (a missing package, a network error, no compilation database), so shipm was never asked. Such a case counts neither as found nor as missed. The results show the last lines its build printed, and the run's files hold the whole `build.log`.
 
 "Right" is about the kind of answer. It does not say that the input shipm found is the one the fix was written for; the finding beside each case in [results.md](results.md) shows the input.
 

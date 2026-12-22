@@ -225,8 +225,10 @@ fn each_expectation_says_which_outcomes_are_right_and_which_are_false_alarms() {
         ("unknown", Outcome::Unknown { reason: "time cap".into() }),
     ];
     for (expect, right, false_alarms) in [
-        (Expect::Changed, vec!["changed"], vec![]),
-        (Expect::ChangedOldCrashes, vec!["changed, old crashes"], vec![]),
+        // A fix can have inputs that crash the old version and inputs that
+        // only get another result; either one shows it.
+        (Expect::Changed, vec!["changed", "changed, old crashes"], vec![]),
+        (Expect::ChangedOldCrashes, vec!["changed", "changed, old crashes"], vec![]),
         (Expect::Differs, vec!["changed", "changed, old crashes", "new_crash"], vec![]),
         (
             Expect::Same,
@@ -256,6 +258,7 @@ fn result(id: &str, expect: Expect, outcome: &str, verdict: Verdict) -> CaseResu
         bounded: false,
         reason: None,
         finding: None,
+        old_crashed: None,
         verdict,
         repeated: None,
         second_answer: None,
@@ -286,7 +289,7 @@ fn the_overview_counts_each_kind_of_answer_apart() {
     let mut miss = result("pairs/a", Differs, "unknown", Verdict::Miss);
     miss.reason = Some("unsupported type: parameter p: struct s *\nmore".into());
     let mut broken = result("fixes/b", Changed, "not_run", Verdict::NotRun);
-    broken.reason = Some("`meson setup build` failed: no | such `tool`".into());
+    broken.reason = Some("`meson setup build` failed; its output ends:\nchecking\nno | such `tool`".into());
     let mut alarm = result("pairs/d", Same, "changed", Verdict::FalseAlarm);
     alarm.finding = Some("the return value differs for `x = 1 | 2`.".into());
     let mut bounded = result("pairs/e", Same, "same", Verdict::Match);
@@ -310,16 +313,16 @@ fn the_overview_counts_each_kind_of_answer_apart() {
          Of 2 changes that keep what a function does, shipm judged 1 the same and raised 1 false alarm."
     );
     for line in [
-        "| `fixes` | a difference | 2 | 1 | 1 | - | 0 | 0 | 0 |",
-        "| `fixes-dev` | a difference | 1 | 0 | 1 | - | 0 | 0 | 0 |",
-        "| `pairs` | a difference | 3 | 0 | 0 | - | 1 | 1 | 1 |",
-        "| `pairs` | no difference | 2 | 0 | 1 | 1 | 0 | - | 0 |",
-        "| **all but `-dev`** | a difference | 5 | 1 | 1 | - | 1 | 1 | 1 |",
-        "| **all but `-dev`** | no difference | 2 | 0 | 1 | 1 | 0 | - | 0 |",
+        "| `fixes` | a difference | 2 | 1 | 1 | - | - | 0 | 0 | 0 |",
+        "| `fixes-dev` | a difference | 1 | 0 | 1 | - | - | 0 | 0 | 0 |",
+        "| `pairs` | a difference | 3 | 0 | 0 | - | - | 1 | 1 | 1 |",
+        "| `pairs` | no difference | 2 | 0 | 1 | - | 1 | 0 | - | 0 |",
+        "| **all but `-dev`** | a difference | 5 | 1 | 1 | - | - | 1 | 1 | 1 |",
+        "| **all but `-dev`** | no difference | 2 | 0 | 1 | - | 1 | 0 | - | 0 |",
         "Reasons for `unknown`, over all sets: `unsupported type` 1.",
         "- [pairs/d](https://github.com/o/d/pull/1), `f`: changed: the return value differs for `x = 1 \\| 2`.",
         "- [pairs/b](https://github.com/o/b/pull/1), `f`: same",
-        "- [fixes/b](https://github.com/o/b/pull/1), `f`: not run: `'meson setup build' failed: no \\| such 'tool'`",
+        "- [fixes/b](https://github.com/o/b/pull/1), `f`: not run: `'meson setup build' failed; its output ends:` `checking / no \\| such 'tool'`",
     ] {
         assert!(text.lines().any(|l| l == line), "{line}\n\n{text}");
     }
@@ -331,6 +334,34 @@ fn the_overview_counts_each_kind_of_answer_apart() {
     ] {
         assert!(every.lines().any(|l| l == line), "{line}\n\n{every}");
     }
+}
+
+#[test]
+fn a_crash_fix_found_without_its_crash_is_found_and_counted_apart() {
+    let fix = |id: &str, expect, old_crashed| CaseResult {
+        old_crashed: Some(old_crashed),
+        ..result(id, expect, "changed", Verdict::Match)
+    };
+    let eval = evaluation(vec![
+        fix("fixes/a", Expect::ChangedOldCrashes, true),
+        fix("fixes/b", Expect::ChangedOldCrashes, false),
+        // Not labelled as removing a crash, so not in the count.
+        fix("fixes/c", Expect::Changed, true),
+        result("fixes/d", Expect::ChangedOldCrashes, "unknown", Verdict::Miss),
+    ]);
+    let text = overview(&eval);
+    let row = "| `fixes` | a difference | 4 | 0 | 3 | 1 of 2 | - | 1 | 0 | 0 |";
+    assert!(text.lines().any(|l| l == row), "{text}");
+
+    let json = eval.to_json().unwrap();
+    let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(value["crash_fixes"], serde_json::json!({"found": 2, "old_crash_shown": 1}));
+    let dir = folder(&[
+        ("results.json", &json),
+        ("edited.json", &json.replace("\"old_crash_shown\": 1", "\"old_crash_shown\": 2")),
+    ]);
+    assert_eq!(Evaluation::load(&dir.path().join("results.json")).unwrap(), eval);
+    assert!(Evaluation::load(&dir.path().join("edited.json")).is_err());
 }
 
 #[test]
@@ -488,7 +519,13 @@ mod program {
         for (name, build) in [
             ("found", WRITE_DATABASE),
             ("no-database", "true"),
-            ("no-tool", "echo configuring; echo 'fatal: no meson here' >&2; exit 3"),
+            // As configure does it: errors that are none come first, and the
+            // cause comes last, on either stream.
+            (
+                "no-tool",
+                "echo 'checking for error.h... not found' >&2; seq -f 'checking %g' 20; \
+                 echo 'error: no meson' >&2; echo 'Install it.'; echo; exit 3",
+            ),
         ] {
             fs::write(cases.join("fixes").join(format!("{name}.toml")), project(&projects, build)).unwrap();
         }
@@ -522,7 +559,10 @@ mod program {
         assert!(finding.contains("`x = 101`"), "the finding shows the input: {finding}");
         assert_eq!(by_name("pairs/sum-reordered").outcome, "same");
         assert_eq!(by_name("fixes/found").verdict, Verdict::Match);
-        for (id, why) in [("fixes/no-tool", "fatal: no meson here"), ("fixes/no-database", "wrote no cc.json")] {
+        for (id, why) in [
+            ("fixes/no-tool", "\nchecking 20\nerror: no meson\nInstall it."),
+            ("fixes/no-database", "wrote no cc.json"),
+        ] {
             let r = by_name(id);
             assert_eq!((r.outcome.as_str(), r.verdict, r.repeated), ("not_run", Verdict::NotRun, None), "{id}");
             assert!(r.reason.as_deref().unwrap().contains(why), "{id}: {:?}", r.reason);

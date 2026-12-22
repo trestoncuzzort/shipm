@@ -6,10 +6,10 @@
 
 From [eval run 49236636989](https://github.com/trestoncuzzort/shipm/actions/runs/49236636989) at commit [`51d7500`](https://github.com/trestoncuzzort/shipm/commit/51d750030c8821a602e7430cd8e6bab1666a1f5f), 8 cases in 1 job, with a time cap of 600 seconds per function. Each case was checked once. "Same" holds within the bounds: loops unwound up to 17 times, 8 elements behind each pointer parameter, 8 answers per outside function. Tools: shipm 0.1.0, CBMC 6.11.0, `gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0`.
 
-| Set | Right answer | Cases | Not run | Right | False alarms | Missed: `unknown` | Missed: no difference reported | Missed: other |
-|---|---|---|---|---|---|---|---|---|
-| `fixes-dev` | a difference | 3 | 0 | 2 | - | 1 | 0 | 0 |
-| `refactors` | no difference | 5 | 0 | 3 | 0 | 2 | - | 0 |
+| Set | Right answer | Cases | Not run | Right | Old crash shown | False alarms | Missed: `unknown` | Missed: no difference reported | Missed: other |
+|---|---|---|---|---|---|---|---|---|---|
+| `fixes-dev` | a difference | 3 | 0 | 2 | - | - | 1 | 0 | 0 |
+| `refactors` | no difference | 5 | 0 | 3 | - | 0 | 2 | - | 0 |
 
 Reasons for `unknown`, over all sets: `time cap` 2, `unsupported type` 1.
 

@@ -17,11 +17,11 @@ use crate::model::Outcome;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Expect {
-    /// A fix: some input gets a different result, and the old version does
-    /// not crash on it.
+    /// A fix: some input gets a different result.
     Changed,
-    /// A fix: some input crashes the old version (or makes it undefined)
-    /// and not the new one.
+    /// A fix that removes a crash: some input crashes the old version (or
+    /// makes it undefined) and not the new one. Others may only get a
+    /// different result.
     ChangedOldCrashes,
     /// A pair labelled different (`expect = "changed"` in a pair case): some
     /// input tells the versions apart. The label does not say whether one of
@@ -34,8 +34,10 @@ pub enum Expect {
 impl Expect {
     /// Whether shipm's outcome is the one the case is known to have.
     ///
-    /// - A fix: `changed`, with the old version crashing or not as the case
-    ///   says.
+    /// - A fix: `changed`, whether or not the old version crashes on the
+    ///   input shipm shows. A fix can have inputs of both kinds, and which
+    ///   one is shown is the solver's choice. Whether a removed crash was
+    ///   shown is counted apart (`CaseResult::old_crashed`).
     /// - A pair labelled different: `changed` or `new_crash`, both replayed
     ///   differences. Not `conditional`, which holds only if outside code can
     ///   answer as a stand-in did.
@@ -44,8 +46,7 @@ impl Expect {
     pub fn matches(self, outcome: &Outcome) -> bool {
         matches!(
             (self, outcome),
-            (Expect::Changed, Outcome::Changed { old_crashes: false, .. })
-                | (Expect::ChangedOldCrashes, Outcome::Changed { old_crashes: true, .. })
+            (Expect::Changed | Expect::ChangedOldCrashes, Outcome::Changed { .. })
                 | (Expect::Differs, Outcome::Changed { .. } | Outcome::NewCrash { .. })
                 | (Expect::Same, Outcome::Same { .. } | Outcome::BothMisbehave { .. })
         )

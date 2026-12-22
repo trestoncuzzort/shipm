@@ -53,6 +53,10 @@ pub struct CaseResult {
     pub reason: Option<String>,
     /// The report's sentence on the input shipm found, as Markdown.
     pub finding: Option<String>,
+    /// For `changed`: whether the old version crashes on the input shipm
+    /// shows.
+    #[serde(default)]
+    pub old_crashed: Option<bool>,
     pub verdict: Verdict,
     /// Whether a second check of the same commits gave the same receipt,
     /// byte for byte. None when there was no second check.
@@ -68,6 +72,27 @@ pub struct CaseResult {
 impl CaseResult {
     pub fn id(&self) -> String {
         format!("{}/{}", self.set, self.case)
+    }
+}
+
+/// The found fixes whose case says that they remove a crash, and how many of
+/// them shipm showed with an input that crashes the old version.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CrashFixes {
+    pub found: usize,
+    pub old_crash_shown: usize,
+}
+
+impl CrashFixes {
+    fn of<'a>(results: impl IntoIterator<Item = &'a CaseResult>) -> CrashFixes {
+        let mut n = CrashFixes::default();
+        for r in results {
+            if r.expect == Expect::ChangedOldCrashes && r.verdict == Verdict::Match {
+                n.found += 1;
+                n.old_crash_shown += usize::from(r.old_crashed == Some(true));
+            }
+        }
+        n
     }
 }
 
@@ -96,10 +121,19 @@ pub struct Evaluation {
     pub results: Vec<CaseResult>,
 }
 
+/// Where the results file states [`CrashFixes`] over all its results.
+const CRASH_FIXES: &str = "crash_fixes";
+
 impl Evaluation {
     pub fn load(path: &Path) -> Result<Evaluation> {
         let text = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-        let eval: Evaluation = serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+        let parsing = || format!("parsing {}", path.display());
+        let value: serde_json::Value = serde_json::from_str(&text).with_context(parsing)?;
+        let stated = value.get(CRASH_FIXES).cloned();
+        let eval: Evaluation = serde_json::from_value(value).with_context(parsing)?;
+        if stated != Some(serde_json::to_value(CrashFixes::of(&eval.results))?) {
+            bail!("{}: {CRASH_FIXES} is not what its results add up to", path.display());
+        }
         if eval.schema != SCHEMA {
             bail!("{}: the schema is {}, not {SCHEMA}", path.display(), eval.schema);
         }
@@ -119,7 +153,9 @@ impl Evaluation {
 
     pub fn to_json(&self) -> Result<String> {
         // Through a Value, so that keys are sorted, as in a receipt.
-        Ok(format!("{}\n", serde_json::to_string_pretty(&serde_json::to_value(self)?)?))
+        let mut value = serde_json::to_value(self)?;
+        value[CRASH_FIXES] = serde_json::to_value(CrashFixes::of(&self.results))?;
+        Ok(format!("{}\n", serde_json::to_string_pretty(&value)?))
     }
 
     /// Whether both are parts of one run: everything but the tools, which
@@ -228,11 +264,23 @@ fn count(n: usize, what: &str) -> String {
 /// with nothing in it that ends the span or the cell.
 fn code(text: &str) -> String {
     let line = text.lines().find(|l| !l.trim().is_empty()).unwrap_or_default().trim();
-    let mut short: String = line.chars().take(200).filter(|c| !c.is_control()).collect();
-    if short.len() < line.len() {
-        short.push_str("...");
-    }
-    format!("`{}`", short.replace('`', "'").replace('\\', "/").replace('|', "\\|"))
+    let more = if line.chars().count() > 200 { "..." } else { "" };
+    span(&format!("{}{more}", line.chars().take(200).collect::<String>()))
+}
+
+/// The end of a build's output as a code span in a table, its lines joined
+/// with " / ".
+fn code_end(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let line = lines.join(" / ");
+    let left_out = line.chars().count().saturating_sub(400);
+    let more = if left_out > 0 { "..." } else { "" };
+    span(&format!("{more}{}", line.chars().skip(left_out).collect::<String>()))
+}
+
+fn span(line: &str) -> String {
+    let line: String = line.chars().filter(|c| !c.is_control()).collect();
+    format!("`{}`", line.replace('`', "'").replace('\\', "/").replace('|', "\\|"))
 }
 
 /// A set shipm was developed on, by its name. Its results are shown, and
@@ -318,10 +366,15 @@ pub fn overview(eval: &Evaluation) -> String {
     let mut s = format!("**{}**\n\n{}\n\n", headline(eval), provenance(eval));
 
     s.push_str(
-        "| Set | Right answer | Cases | Not run | Right | False alarms | Missed: `unknown` | Missed: no difference reported | Missed: other |\n\
-         |---|---|---|---|---|---|---|---|---|\n",
+        "| Set | Right answer | Cases | Not run | Right | Old crash shown | False alarms | Missed: `unknown` | Missed: no difference reported | Missed: other |\n\
+         |---|---|---|---|---|---|---|---|---|---|\n",
     );
-    let mut row = |name: &str, same: bool, t: Tally| {
+    let mut row = |name: &str, same: bool, results: Vec<&CaseResult>| {
+        let crash = match CrashFixes::of(results.iter().copied()) {
+            CrashFixes { found: 0, .. } => "-".to_string(),
+            CrashFixes { found, old_crash_shown } => format!("{old_crash_shown} of {found}"),
+        };
+        let t = Tally::of(results);
         if t.cases > 0 {
             let (answer, alarms, wrong_same) = if same {
                 ("no difference", t.false_alarms.to_string(), "-".to_string())
@@ -330,7 +383,7 @@ pub fn overview(eval: &Evaluation) -> String {
             };
             let _ = writeln!(
                 s,
-                "| {name} | {answer} | {} | {} | {} | {alarms} | {} | {wrong_same} | {} |",
+                "| {name} | {answer} | {} | {} | {} | {crash} | {alarms} | {} | {wrong_same} | {} |",
                 t.cases, t.not_run, t.matched, t.unknown, t.other
             );
         }
@@ -340,7 +393,7 @@ pub fn overview(eval: &Evaluation) -> String {
     for set in &sets {
         for same in [false, true] {
             let of_set = eval.results.iter().filter(|r| r.set == *set && (r.expect == Expect::Same) == same);
-            row(&format!("`{set}`"), same, Tally::of(of_set));
+            row(&format!("`{set}`"), same, of_set.collect());
         }
     }
     let held_out: Vec<&&str> = sets.iter().filter(|s| !is_development(s)).collect();
@@ -348,7 +401,7 @@ pub fn overview(eval: &Evaluation) -> String {
         let label = if held_out.len() == sets.len() { "**all**" } else { "**all but `-dev`**" };
         for same in [false, true] {
             let of_all = eval.results.iter().filter(|r| !is_development(&r.set) && (r.expect == Expect::Same) == same);
-            row(label, same, Tally::of(of_all));
+            row(label, same, of_all.collect());
         }
     }
 
@@ -433,6 +486,11 @@ fn answer(r: &CaseResult) -> String {
     // still hold a bar.
     match (&r.finding, &r.reason) {
         (Some(finding), _) => format!("{word}: {}", finding.replace('|', "\\|")),
+        // A failed build: the command, then the end of what it printed.
+        (None, Some(reason)) if r.verdict == Verdict::NotRun && reason.trim().contains('\n') => {
+            let (command, output) = reason.split_once('\n').unwrap_or((reason, ""));
+            format!("{word}: {} {}", code(command), code_end(output))
+        }
         (None, Some(reason)) => format!("{word}: {}", code(reason)),
         (None, None) => word.to_string(),
     }

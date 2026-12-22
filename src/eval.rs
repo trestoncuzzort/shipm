@@ -35,6 +35,10 @@ use crate::tools::{run_with_timeout, Toolchain};
 /// How much of each of a build command's outputs `build.log` keeps.
 const BUILD_LOG_BYTES: usize = 1 << 20;
 
+/// How many of a failed build command's last lines the results keep: enough
+/// for the message configure prints about a missing package.
+const BUILD_REASON_LINES: usize = 12;
+
 pub struct EvalOptions {
     pub cases_dir: PathBuf,
     /// Only these sets; every set when empty.
@@ -120,6 +124,7 @@ fn run_case(
         bounded: false,
         reason: None,
         finding: None,
+        old_crashed: None,
         verdict: Verdict::NotRun,
         repeated: None,
         second_answer: None,
@@ -197,6 +202,9 @@ fn judge(result: &mut CaseResult, receipt: &Receipt) {
         return;
     };
     result.outcome = outcome_word(&f.outcome).to_string();
+    if let Outcome::Changed { old_crashes, .. } = &f.outcome {
+        result.old_crashed = Some(*old_crashes);
+    }
     match &f.outcome {
         Outcome::Unknown { reason } => result.reason = Some(reason.clone()),
         Outcome::Same { bounded, .. } => result.bounded = *bounded,
@@ -230,7 +238,7 @@ fn prepare(case: &Case, steps: &mut Steps, opts: &EvalOptions) -> Result<Options
             }
             steps.run(&repo, "git", &["checkout", "--quiet", "--detach", &c.base])?;
             for command in &c.build {
-                steps.run(&repo, "sh", &["-c", command])?;
+                steps.shell(&repo, command)?;
             }
             let database = repo.join(&c.compile_commands);
             if !database.is_file() {
@@ -297,41 +305,42 @@ const PAIR_GIT_ENV: &[(&str, &str)] = &[
 
 impl Steps<'_> {
     fn run(&mut self, dir: &Path, program: &str, args: &[&str]) -> Result<()> {
-        let line = if program == "sh" { args[1..].join(" ") } else { format!("{program} {}", args.join(" ")) };
+        self.step(dir, program, args, &format!("{program} {}", args.join(" ")))
+    }
+
+    /// Runs a build command with its errors and its other output in one
+    /// stream, so that the last lines are the last it printed.
+    fn shell(&mut self, dir: &Path, command: &str) -> Result<()> {
+        self.step(dir, "sh", &["-c", &format!("exec 2>&1\n{command}")], command)
+    }
+
+    fn step(&mut self, dir: &Path, program: &str, args: &[&str], line: &str) -> Result<()> {
         (self.progress)(&format!("  {line}"));
         writeln!(self.log, "$ {line}")?;
         let mut cmd = Command::new(program);
         cmd.args(args).current_dir(dir).env("GIT_TERMINAL_PROMPT", "0").envs(self.env.iter().copied());
         let done = run_with_timeout(&mut cmd, self.cap, BUILD_LOG_BYTES)?;
-        self.log.write_all(&done.output.stdout)?;
-        self.log.write_all(&done.output.stderr)?;
+        let output = [done.output.stdout, done.output.stderr].concat();
+        self.log.write_all(&output)?;
         if done.timed_out {
-            bail!("`{line}` did not end in {} seconds", self.cap.as_secs());
+            bail!("`{line}` did not end in {} seconds{}", self.cap.as_secs(), last_lines(&output));
         }
         if !done.output.status.success() {
-            bail!("`{line}` failed ({}): {}", done.output.status, decisive(&done.output.stderr, &done.output.stdout));
+            bail!("`{line}` failed ({}){}", done.output.status, last_lines(&output));
         }
         Ok(())
     }
 }
 
-/// The line of a failed command's output most likely to say why: the first
-/// that names an error, on standard error before standard output, or else the
-/// last one. `build.log` has the rest.
-fn decisive(stderr: &[u8], stdout: &[u8]) -> String {
-    let (stderr, stdout) = (String::from_utf8_lossy(stderr), String::from_utf8_lossy(stdout));
-    let lines = |text: &'_ str| text.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
-    let (stderr, stdout): (Vec<String>, Vec<String>) = (lines(&stderr), lines(&stdout));
-    let names_error = |l: &&String| {
-        let l = l.to_lowercase();
-        ["error:", "error at", "fatal:", "not found"].iter().any(|word| l.contains(word))
-    };
-    stderr
-        .iter()
-        .find(names_error)
-        .or_else(|| stdout.iter().find(names_error))
-        .or(stderr.last())
-        .or(stdout.last())
-        .cloned()
-        .unwrap_or_else(|| "it printed nothing".to_string())
+/// How a failed command's output ended, on lines of their own: its last lines
+/// that are not blank. The cause is there: what a configure script prints
+/// first says nothing about it. `build.log` has the rest.
+fn last_lines(output: &[u8]) -> String {
+    let text = String::from_utf8_lossy(output);
+    let lines: Vec<&str> = text.lines().map(str::trim_end).filter(|l| !l.is_empty()).collect();
+    let end = &lines[lines.len().saturating_sub(BUILD_REASON_LINES)..];
+    if end.is_empty() {
+        return String::new();
+    }
+    format!("; its output ends:\n{}", end.join("\n"))
 }
