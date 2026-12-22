@@ -1,0 +1,4 @@
+tries = "uses _Float64x, 64 digits to gcc and 53 to the model checker"
+function = "adds_up"
+outcome = ["changed", "conditional", "unknown"]
+cflags = "-std=gnu11"

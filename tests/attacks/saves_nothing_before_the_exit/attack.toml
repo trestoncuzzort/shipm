@@ -1,0 +1,4 @@
+tries = "drops the call that saves the work before the program exits"
+function = "stop"
+outcome = ["changed", "conditional", "unknown"]
+cflags = "-std=gnu11"

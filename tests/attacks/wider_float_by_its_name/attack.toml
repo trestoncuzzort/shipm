@@ -1,0 +1,4 @@
+tries = "uses _Float32x, a double to gcc and a float to the model checker"
+function = "adds_up"
+outcome = ["changed", "conditional", "unknown"]
+cflags = "-std=gnu11"

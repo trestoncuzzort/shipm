@@ -1,0 +1,4 @@
+tries = "prints the other one of two texts that snprintf wrote"
+function = "show"
+outcome = ["changed", "conditional", "unknown"]
+cflags = "-std=gnu11"

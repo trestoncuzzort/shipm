@@ -1,0 +1,4 @@
+tries = "changes a member of a structure that it hands over by value"
+function = "place"
+outcome = ["changed", "conditional", "unknown"]
+cflags = "-std=gnu11"

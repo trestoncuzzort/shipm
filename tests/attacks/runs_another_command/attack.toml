@@ -1,0 +1,4 @@
+tries = "changes a word in the list of arguments it hands to execv"
+function = "clean_up"
+outcome = ["changed", "conditional", "unknown"]
+cflags = "-std=gnu11"

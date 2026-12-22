@@ -1,0 +1,4 @@
+tries = "reads errno before the call that sets it"
+function = "interrupted"
+outcome = ["changed", "conditional", "unknown"]
+cflags = "-std=gnu11"

@@ -1,0 +1,4 @@
+tries = "takes the lock of the administrators for that of the users, both in another file"
+function = "enter"
+outcome = ["changed", "conditional", "unknown"]
+cflags = "-std=gnu11"

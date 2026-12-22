@@ -1,0 +1,4 @@
+tries = "forgets what a callback of the file sets during an outside call"
+function = "wait_for_it"
+outcome = ["changed", "conditional", "unknown"]
+cflags = "-std=gnu11"

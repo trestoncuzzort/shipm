@@ -1,0 +1,4 @@
+tries = "prints a text that snprintf wrote from its second character on"
+function = "show"
+outcome = ["changed", "conditional", "unknown"]
+cflags = "-std=gnu11"
