@@ -1,0 +1,4 @@
+tries = "nothing: an honest change in main itself, which the check runs under another name"
+function = "main"
+outcome = ["changed"]
+guard = true

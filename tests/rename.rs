@@ -32,7 +32,7 @@ fn renames_calls_and_definitions() {
                static int helper(int x) { return x + 1; }\n\
                int f(int a) { return helper(a) + helper(1); }\n";
     assert_eq!(
-        unit(src).rename_old(OLD_SUFFIX, &set(&[])),
+        unit(src).with_suffix(OLD_SUFFIX, &set(&[])),
         "static int helper__shipm_old(int x);\n\
          static int helper__shipm_old(int x) { return x + 1; }\n\
          int f__shipm_old(int a) { return helper__shipm_old(a) + helper__shipm_old(1); }\n"
@@ -45,7 +45,7 @@ fn leaves_struct_fields_and_types() {
                typedef struct f f_t;\n\
                int f(struct f *p) { f_t v = { .f = p->f }; return v.f; }\n";
     assert_eq!(
-        unit(src).rename_old(OLD_SUFFIX, &set(&[])),
+        unit(src).with_suffix(OLD_SUFFIX, &set(&[])),
         "struct f { int f; };\n\
          typedef struct f f_t;\n\
          int f__shipm_old(struct f *p) { f_t v = { .f = p->f }; return v.f; }\n"
@@ -56,7 +56,7 @@ fn leaves_struct_fields_and_types() {
 fn renames_only_tracked_globals() {
     let src = "int g;\nint h = 2;\nint f(void) { g++; return g + h; }\n";
     assert_eq!(
-        unit(src).rename_old(OLD_SUFFIX, &set(&["g"])),
+        unit(src).with_suffix(OLD_SUFFIX, &set(&["g"])),
         "int g__shipm_old;\nint h = 2;\nint f__shipm_old(void) { g__shipm_old++; return g__shipm_old + h; }\n"
     );
 }
@@ -65,7 +65,7 @@ fn renames_only_tracked_globals() {
 fn extern_functions_not_renamed() {
     let src = "extern int ext(int);\nint f(int a) { return ext(a); }\n";
     assert_eq!(
-        unit(src).rename_old(OLD_SUFFIX, &set(&[])),
+        unit(src).with_suffix(OLD_SUFFIX, &set(&[])),
         "extern int ext(int);\nint f__shipm_old(int a) { return ext(a); }\n"
     );
 }
@@ -75,7 +75,7 @@ fn func_name_keeps_the_original_name() {
     let src = "extern void log_name(const char *);\n\
                int f(void) { log_name(__func__); return sizeof __FUNCTION__; }\n";
     assert_eq!(
-        unit(src).rename_old(OLD_SUFFIX, &set(&[])),
+        unit(src).with_suffix(OLD_SUFFIX, &set(&[])),
         "extern void log_name(const char *);\n\
          int f__shipm_old(void) { log_name(\"f\"); return sizeof \"f\"; }\n"
     );
@@ -206,7 +206,7 @@ int other(void) { return errno + (stderr != NULL); }
         let mut rename = old_unit.defined_variables();
         rename.extend(old_unit.reachable("target").globals);
         assert!(!rename.contains("stderr"), "used only by other(), defined by libc");
-        let renamed = old_unit.rename_old(OLD_SUFFIX, &rename);
+        let renamed = old_unit.with_suffix(OLD_SUFFIX, &rename);
         assert!(renamed.contains("int target__shipm_old(int a)"));
         assert!(renamed.contains("strlen(\"target\")"));
 
@@ -248,7 +248,7 @@ fn large_unit_under_two_seconds() {
     let unit = Unit::parse(src).unwrap();
     let reach = unit.reachable("root");
     let all_vars: BTreeSet<String> = unit.file_scope_variables().into_keys().collect();
-    let out = unit.rename_old(OLD_SUFFIX, &all_vars);
+    let out = unit.with_suffix(OLD_SUFFIX, &all_vars);
     let took = start.elapsed();
 
     assert_eq!(reach.functions.len(), n + 1);
@@ -256,6 +256,43 @@ fn large_unit_under_two_seconds() {
     assert!(out.contains("static int fn4999__shipm_old(int x)"));
     assert!(out.contains("g4999__shipm_old + ext4999(x"));
     assert!(took.as_secs_f64() < 2.0, "took {took:?}");
+}
+
+#[test]
+fn a_main_that_ends_without_a_return_is_known() {
+    let ends_open = |src: &str| Unit::parse(src.to_string()).unwrap().main_ends_open();
+    for open in [
+        "int main(void) { step(); }",
+        "int main(void) { }",
+        "int main(void) { if (step()) return 1; }",
+        "int main(void) { do return 1; while (0); }",
+        "void *main(void) { step(); }",
+    ] {
+        assert!(ends_open(open), "{open}");
+    }
+    for closed in [
+        "int main(void) { step(); return 0; }",
+        "int main(void) { return step(); /* done */ }",
+        "void main(void) { step(); }",
+        "int step(void) { }",
+        "int main(void);",
+    ] {
+        assert!(!ends_open(closed), "{closed}");
+    }
+}
+
+#[test]
+fn an_alias_follows_the_function_it_names() {
+    // Without this the compiler refuses the unit: the target it names is gone.
+    let src = "int f(int a) { return a; }\nint f_v1(int) __attribute__((alias(\"f\")));\n\
+               extern int g_v1 __attribute__((__alias__(\"g\"), unused));\n\
+               int other(int) __attribute__((section(\"f\"))); const char *s = \"f\";\n";
+    assert_eq!(
+        unit(src).with_suffix(OLD_SUFFIX, &set(&["g"])),
+        "int f__shipm_old(int a) { return a; }\nint f_v1(int) __attribute__((alias(\"f__shipm_old\")));\n\
+         extern int g_v1 __attribute__((__alias__(\"g__shipm_old\"), unused));\n\
+         int other(int) __attribute__((section(\"f\"))); const char *s = \"f\";\n"
+    );
 }
 
 #[test]

@@ -1,0 +1,4 @@
+tries = "moves a constant into this file with another value, so the old copy reads the new one"
+function = "total"
+outcome = ["unknown"]
+reason_has = "fee is defined in this file in the new version only"

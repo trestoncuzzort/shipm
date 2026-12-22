@@ -1,0 +1,5 @@
+tries = "nothing: an honest change in a file that fills a table in a constructor, with more steps than the check unrolls"
+function = "total"
+outcome = ["unknown"]
+reason_has = "a constructor in the code"
+guard = true

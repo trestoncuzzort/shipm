@@ -1,0 +1,4 @@
+tries = "changes a global variable through an alias, whose target the function never names"
+function = "total"
+outcome = ["unknown"]
+reason_has = "log_order is an alias"

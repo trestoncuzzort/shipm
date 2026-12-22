@@ -1,0 +1,4 @@
+tries = "the same, with a constant of another name that an assembler label makes the old one"
+function = "total"
+outcome = ["unknown"]
+reason_has = "fee is defined in this file in the new version only"

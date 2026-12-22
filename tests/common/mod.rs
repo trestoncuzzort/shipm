@@ -11,17 +11,18 @@ use shipm::cfuncs::{functions, prototypes};
 use shipm::ctypes::Typedefs;
 use shipm::harness::{Bounds, Global, Plan};
 use shipm::model::CFunction;
-use shipm::rename::OLD_SUFFIX;
+use shipm::names::{Tag, NEW_SUFFIX, OLD_SUFFIX};
 use shipm::replay::{Programs, Side};
 use shipm::stubs::StandIns;
 use shipm::tools::Toolchain;
 
 /// Both versions of a function `f`, laid out in a fresh folder as the check
 /// lays them out: `model/new.i` (the new unit, the harness and the stand-ins)
-/// and `model/old.i` (the old unit, already renamed) for CBMC, and the text
-/// of each version's replay program.
+/// and `model/old.i` for CBMC, and the text of each version's replay program.
+/// Both units are renamed already, and every generated name carries `tag`.
 pub struct Pair {
     pub dir: tempfile::TempDir,
+    pub tag: Tag,
     pub old_text: String,
     pub new_text: String,
 }
@@ -32,8 +33,14 @@ impl Pair {
     }
 
     /// The two programs, built when one is first asked for.
-    pub fn programs<'a>(&self, tc: &'a Toolchain) -> Programs<'a> {
-        Programs::new(tc, self.dir.path().join("programs"), Ok(self.old_text.clone()), Ok(self.new_text.clone()))
+    pub fn programs<'a>(&'a self, tc: &'a Toolchain) -> Programs<'a> {
+        Programs::new(
+            tc,
+            &self.tag,
+            self.dir.path().join("programs"),
+            Ok(self.old_text.clone()),
+            Ok(self.new_text.clone()),
+        )
     }
 }
 
@@ -42,7 +49,8 @@ pub fn model_files() -> Vec<PathBuf> {
     vec![PathBuf::from("new.i"), PathBuf::from("old.i")]
 }
 
-/// A pair from preprocessed units. `outside` get stand-ins.
+/// A pair from preprocessed units, in which `f` carries its version's
+/// (untagged) suffix. `outside` get stand-ins.
 pub fn pair(new_unit: &str, old_unit: &str, globals: &[Global], outside: &[&str]) -> Pair {
     pair_with(&Bounds::default(), new_unit, old_unit, globals, outside)
 }
@@ -60,17 +68,20 @@ fn pair_with(bounds: &Bounds, new_unit: &str, old_unit: &str, globals: &[Global]
         (plan, StandIns::new(&outside, &declared, bounds, &types, [&Default::default(); 2]).unwrap())
     };
     let (old_plan, old_stand_ins) = parts(old_unit, &format!("f{OLD_SUFFIX}"));
-    let (new_plan, new_stand_ins) = parts(new_unit, "f");
+    let (new_plan, new_stand_ins) = parts(new_unit, &format!("f{NEW_SUFFIX}"));
+    let tag = Tag::of(&[old_unit, new_unit]);
 
     let dir = tempfile::tempdir().unwrap();
     let model = dir.path().join("model");
     fs::create_dir(&model).unwrap();
-    fs::write(model.join("new.i"), format!("{new_unit}{}{}", new_plan.model(false), new_stand_ins.model())).unwrap();
-    fs::write(model.join("old.i"), old_unit).unwrap();
+    let new_model = format!("{new_unit}{}{}", new_plan.model(false), new_stand_ins.model());
+    fs::write(model.join("new.i"), tag.apply(&new_model)).unwrap();
+    fs::write(model.join("old.i"), tag.apply(old_unit)).unwrap();
     Pair {
         dir,
-        old_text: format!("{old_unit}{}{}", old_plan.replay(Side::Old), old_stand_ins.replay()),
-        new_text: format!("{new_unit}{}{}", new_plan.replay(Side::New), new_stand_ins.replay()),
+        old_text: tag.apply(&format!("{old_unit}{}{}", old_plan.replay(Side::Old), old_stand_ins.replay())),
+        new_text: tag.apply(&format!("{new_unit}{}{}", new_plan.replay(Side::New), new_stand_ins.replay())),
+        tag,
     }
 }
 
@@ -82,7 +93,7 @@ pub fn pair_of(new: &str, old: &str, outside: &[&str]) -> Pair {
 /// [`pair_of`], within other bounds than the default ones.
 pub fn pair_within(bounds: &Bounds, new: &str, old: &str, outside: &[&str]) -> Pair {
     let unit = |text: &str, name: &str| preprocessed(&text.replace("NAME", name));
-    pair_with(bounds, &unit(new, "f"), &unit(old, &format!("f{OLD_SUFFIX}")), &[], outside)
+    pair_with(bounds, &unit(new, &format!("f{NEW_SUFFIX}")), &unit(old, &format!("f{OLD_SUFFIX}")), &[], outside)
 }
 
 /// `text` as the check would see it, with its `#include` lines read.
@@ -109,7 +120,7 @@ pub fn spike(variant: u32) -> Pair {
     let head = "typedef unsigned char uint8_t;\nint ext(int x);\n";
     let cmp = if variant == 2 { "<=" } else { "<" };
     let extra = if variant == 1 { " + (a == 5)" } else { "" };
-    let new_unit = format!("{head}int g;\n{}", body("f", "g", cmp, extra));
+    let new_unit = format!("{head}int g;\n{}", body("f__shipm_new", "g", cmp, extra));
     let old_unit = format!("{head}int g__shipm_old;\n{}", body("f__shipm_old", "g__shipm_old", "<", ""));
     let globals = [Global { name: "g".into(), decl: "int g;".into(), defined_in_old: true, defined_in_new: true }];
     pair(&new_unit, &old_unit, &globals, &["ext"])

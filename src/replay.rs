@@ -31,6 +31,7 @@ use serde_json::{Map, Value};
 
 pub use crate::model::Difference;
 use crate::model::{InputValue, Part, Unsupported, END, RETURNED};
+use crate::names::Tag;
 use crate::origin::Origins;
 use crate::rename::OLD_SUFFIX;
 use crate::sandbox::{self, Folder, Job};
@@ -244,12 +245,13 @@ const FILL_LOCALS: &str = "-ftrivial-auto-var-init=pattern";
 
 /// Compiles `unit_text` (one version's preprocessed unit with its replay
 /// text) into a program in `dir`, a folder for this program alone, which is
-/// made here. Sanitizer reports name the unit `old.c` or `new.c`.
-pub fn build(tc: &Toolchain, dir: &Path, side: Side, unit_text: &str, timeout: Duration) -> Result<PathBuf> {
+/// made here. Sanitizer reports name the unit `old.c` or `new.c`. The
+/// generated names in `unit_text` carry `tag`.
+pub fn build(tc: &Toolchain, dir: &Path, side: Side, unit_text: &str, tag: &Tag, timeout: Duration) -> Result<PathBuf> {
     fs::create_dir_all(dir)?;
     let unit = format!("{}.c", side.name());
     fs::write(dir.join(&unit), unit_text)?;
-    fs::write(dir.join("replay_runtime.c"), RUNTIME_C)?;
+    fs::write(dir.join("replay_runtime.c"), tag.apply(RUNTIME_C))?;
     let mut argv = vec![tc.cc.to_string_lossy().into_owned(), FILL_LOCALS.into()];
     argv.extend(
         [
@@ -257,6 +259,10 @@ pub fn build(tc: &Toolchain, dir: &Path, side: Side, unit_text: &str, timeout: D
             // a copy the compiler expanded in place.
             "-g",
             "-O0",
+            // An error is quoted without the line it is about and without a
+            // column: a tagged name in front would move it.
+            "-fno-diagnostics-show-caret",
+            "-fno-show-column",
             "-fno-omit-frame-pointer",
             "-fno-builtin",
             "-fsanitize=address,undefined",
@@ -293,7 +299,7 @@ pub fn build(tc: &Toolchain, dir: &Path, side: Side, unit_text: &str, timeout: D
     }
     if !done.output.status.success() {
         let said = String::from_utf8_lossy(&done.output.stderr);
-        bail!("building the replay failed: {}", without_temporary_names(said.trim()));
+        bail!("building the replay failed: {}", tag.readable(&without_temporary_names(said.trim())));
     }
     Ok(dir.join("replay"))
 }
@@ -327,6 +333,7 @@ fn without_temporary_names(text: &str) -> String {
 /// of its own under `dir`, built together the first time one is asked for.
 pub struct Programs<'a> {
     tc: &'a Toolchain,
+    tag: &'a Tag,
     dir: PathBuf,
     texts: [Result<String, Unsupported>; 2],
     built: OnceLock<Result<[PathBuf; 2], String>>,
@@ -334,14 +341,15 @@ pub struct Programs<'a> {
 
 impl<'a> Programs<'a> {
     /// `old` and `new` are each version's unit with its replay text and
-    /// stand-ins, or why there is none.
+    /// stand-ins, their generated names tagged, or why there is none.
     pub fn new(
         tc: &'a Toolchain,
+        tag: &'a Tag,
         dir: PathBuf,
         old: Result<String, Unsupported>,
         new: Result<String, Unsupported>,
     ) -> Programs<'a> {
-        Programs { tc, dir, texts: [old, new], built: OnceLock::new() }
+        Programs { tc, tag, dir, texts: [old, new], built: OnceLock::new() }
     }
 
     /// The program that runs `side`. A build that failed is not tried again.
@@ -357,7 +365,7 @@ impl<'a> Programs<'a> {
     fn build(&self, timeout: Duration) -> Result<[PathBuf; 2]> {
         let [old, new] = self.texts.each_ref().map(|t| t.as_ref().map_err(|u| anyhow!("unsupported: {}", u.0)));
         let (old, new) = (old?, new?);
-        let one = |side: Side, text: &str| build(self.tc, &self.dir.join(side.name()), side, text, timeout);
+        let one = |side: Side, text: &str| build(self.tc, &self.dir.join(side.name()), side, text, self.tag, timeout);
         thread::scope(|scope| {
             let other = scope.spawn(|| one(Side::Old, old));
             let new = one(Side::New, new);
@@ -383,16 +391,23 @@ const STOPPED_EXIT: i32 = 87;
 /// of its standard error is kept.
 const OUTPUT_CAP: usize = 16 << 20;
 
-/// Runs a program from [`build`] on `inputs` inside the sandbox, with at
-/// most `memory_mb` megabytes of memory.
+/// Runs a program from [`build`], whose generated names carry `tag`, on
+/// `inputs` inside the sandbox, with at most `memory_mb` megabytes of memory.
 ///
 /// What the code under check prints is not read as a result: the runtime
 /// points standard output elsewhere before it calls the function, and a
 /// sanitizer's report counts only when the run ended with the sanitizers'
 /// exit status, where it is the last one on standard error.
-pub fn run(tc: &Toolchain, bin: &Path, inputs: &[InputValue], timeout: Duration, memory_mb: u64) -> Result<ReplayRun> {
+pub fn run(
+    tc: &Toolchain,
+    bin: &Path,
+    inputs: &[InputValue],
+    tag: &Tag,
+    timeout: Duration,
+    memory_mb: u64,
+) -> Result<ReplayRun> {
     let mut argv = vec![bin.to_string_lossy().into_owned()];
-    argv.extend(inputs.iter().map(|i| format!("{}={}", i.name, i.bytes_hex)));
+    argv.extend(inputs.iter().map(|i| format!("{}={}", tag.apply(&i.name), i.bytes_hex)));
     let env = [
         // RLIMIT_AS cannot cap an AddressSanitizer program, whose shadow
         // memory alone is terabytes of address space; its own cap can.
@@ -417,7 +432,7 @@ pub fn run(tc: &Toolchain, bin: &Path, inputs: &[InputValue], timeout: Duration,
         },
     )?;
 
-    let lines = Lines::read(&String::from_utf8_lossy(&done.output.stdout));
+    let lines = Lines::read(&tag.readable(&String::from_utf8_lossy(&done.output.stdout)));
     let status = done.output.status;
     let cut = || End::Cut(format!("stopped before the end ({status})"));
     let end = if done.timed_out {
@@ -429,11 +444,13 @@ pub fn run(tc: &Toolchain, bin: &Path, inputs: &[InputValue], timeout: Duration,
         }
     } else {
         match (status.code(), lines.stopped) {
-            (Some(SANITIZER_EXIT), _) => match last_report(&String::from_utf8_lossy(&done.output.stderr)) {
-                Some(Report::MemoryCap) => End::Cut(format!("memory cap of {memory_mb} MB reached")),
-                Some(Report::Error(text)) => End::Crashed(shorten(&text)),
-                None => cut(),
-            },
+            (Some(SANITIZER_EXIT), _) => {
+                match last_report(&tag.readable(&String::from_utf8_lossy(&done.output.stderr))) {
+                    Some(Report::MemoryCap) => End::Cut(format!("memory cap of {memory_mb} MB reached")),
+                    Some(Report::Error(text)) => End::Crashed(shorten(&text)),
+                    None => cut(),
+                }
+            }
             (Some(STOPPED_EXIT), Some(why)) => End::Stopped(shorten(&why)),
             // The last line and the runtime's own exit: code under check that
             // ends the program early (exit(0)) never gets both.

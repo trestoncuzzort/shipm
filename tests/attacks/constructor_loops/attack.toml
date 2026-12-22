@@ -1,0 +1,4 @@
+tries = "never leaves a constructor, which the model checker takes for a path that does not exist"
+function = "total"
+outcome = ["unknown"]
+reason_has = "a constructor in the code"

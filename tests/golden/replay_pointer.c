@@ -1,5 +1,5 @@
 
-/* shipm: runs fill once and reports what it did (generated) */
+/* shipm: runs fill__shipm_new once and reports what it did (generated) */
 void shipm_read_input(const char *name, void *to, unsigned long size);
 void shipm_report_assume(const char *what, int holds);
 void shipm_report_bound(const char *id);
@@ -26,7 +26,7 @@ void shipm_harness(void)
   shipm_read_input("shipm_buf_1", shipm_buf_1, sizeof shipm_buf_1);
   shipm_report_assume("shipm_buf_1[7] == 0", shipm_buf_1[7] == 0);
   shipm_stubs_begin();
-  int shipm_out = fill(shipm_buf_0, shipm_buf_1);
+  int shipm_out = fill__shipm_new(shipm_buf_0, shipm_buf_1);
   shipm_report_value("return", &shipm_out, sizeof shipm_out);
   shipm_report_value("param.buf", shipm_buf_0, sizeof shipm_buf_0);
   shipm_report_value("param.name", shipm_buf_1, sizeof shipm_buf_1);

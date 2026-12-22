@@ -97,18 +97,21 @@ fn directives(src: &str) -> BTreeMap<u32, String> {
     found
 }
 
+/// The function to call where the two versions are compared.
+pub const COMPARED: &str = "shipm_compared";
+
+/// The one to call where the new version's run ends in a failed `assert` or a
+/// call that does not return.
+pub const ENDED: &str = "shipm_ended";
+
 /// What the model checker is asked about one function's changed lines.
 pub struct Questions {
-    /// The new unit with the marks in it.
+    /// The new unit with the marks in it, whose names carry the check's tag:
+    /// the code under check must not set one.
     pub unit: String,
-    /// The functions that ask, for after the unit.
+    /// The functions that ask, for after the unit. Generated text, which has
+    /// yet to get the tag.
     pub asks: String,
-    /// The one to call where the two versions are compared.
-    pub compared: String,
-    /// The one to call where the new version's run ends in a failed `assert`
-    /// or a call that does not return.
-    pub ended: String,
-    tag: Tag,
     /// `None` when the lines cannot be asked about.
     lines: Option<Vec<Line>>,
 }
@@ -124,12 +127,20 @@ struct Line {
 impl Questions {
     /// Only whether an input reaches the comparison.
     pub fn none(unit: &str) -> Questions {
-        Questions::write(unit, &[], None)
+        Questions { unit: unit.to_string(), asks: asks(&BTreeSet::new()), lines: None }
     }
 
     /// The questions about `changed`, lines of the file `path`, for the
-    /// function `name` in `unit`, whose lines are those of `origins`.
-    pub fn new(unit: &str, origins: &Origins, path: &str, name: &str, changed: &[ChangedLine]) -> Result<Questions> {
+    /// function `name` in `unit`, whose lines are those of `origins`. `name`
+    /// is the one it has in `unit`.
+    pub fn new(
+        unit: &str,
+        origins: &Origins,
+        path: &str,
+        name: &str,
+        changed: &[ChangedLine],
+        tag: &Tag,
+    ) -> Result<Questions> {
         let tree = parse(unit)?;
         let defs = definitions(&tree, unit, name);
         // A mark in code that did not read as C could change what it does.
@@ -163,20 +174,16 @@ impl Questions {
                 }
             })
             .collect();
-        Ok(Questions::write(unit, &body.marks, Some(lines)))
+        Ok(Questions::write(unit, &body.marks, lines, tag))
     }
 
-    fn write(unit: &str, marks: &[Mark], lines: Option<Vec<Line>>) -> Questions {
-        let used: BTreeSet<usize> = lines.iter().flatten().flat_map(|l| l.marks.iter().copied()).collect();
-        // The code under check must not set a mark or answer a question.
-        let tag = Tag::of(&[unit]);
+    fn write(unit: &str, marks: &[Mark], lines: Vec<Line>, tag: &Tag) -> Questions {
+        let used: BTreeSet<usize> = lines.iter().flat_map(|l| l.marks.iter().copied()).collect();
         let mut edits: Vec<(usize, i64, String)> = Vec::new();
         let mut declared = String::new();
-        let mut asks = tag.apply("\nvoid shipm_ask_marks(void)\n{\n");
         for &k in &used {
             let name = tag.apply(&format!("shipm_mark_{k}"));
             let _ = write!(declared, "unsigned char {name}; ");
-            let _ = writeln!(asks, "  __CPROVER_assert(!{name}, \"{}\");", tag.apply(&format!("shipm.mark.{k}")));
             // At one place, what closes comes before what opens, and the
             // inner of two closes first and opens last.
             let order = k as i64 + 1;
@@ -192,12 +199,6 @@ impl Questions {
                 Mark::Branch(at, false) => around(at, "(".into(), " ? 1 : (MARK = 1, 0))"),
             }
         }
-        asks.push_str("}\n");
-        for place in ["compared", "ended"] {
-            asks.push_str(&tag.apply(&format!(
-                "\nvoid shipm_{place}(void)\n{{\n  __CPROVER_assert(0, \"shipm.{place}\");\n  shipm_ask_marks();\n}}\n"
-            )));
-        }
         edits.sort();
         let mut text = declared;
         let mut last = 0;
@@ -207,8 +208,7 @@ impl Questions {
             last = at;
         }
         text.push_str(&unit[last..]);
-        let (compared, ended) = (tag.apply("shipm_compared"), tag.apply("shipm_ended"));
-        Questions { unit: text, asks, compared, ended, tag, lines }
+        Questions { unit: text, asks: asks(&used), lines: Some(lines) }
     }
 
     /// What the model checker answered; `None` when it did not finish.
@@ -222,7 +222,7 @@ impl Questions {
                 Status::Unknown => None,
             };
         }
-        let asked = |what: &str| reached.get(self.tag.apply(what).as_str()).copied();
+        let asked = |what: &str| reached.get(what).copied();
         let mark = |k: &usize| asked(&format!("shipm.mark.{k}"));
         let unreached = self.lines.as_ref().and_then(|lines| {
             let mut unreached = BTreeSet::new();
@@ -242,6 +242,22 @@ impl Questions {
             unreached,
         })
     }
+}
+
+/// The functions that ask about the marks in `used`.
+fn asks(used: &BTreeSet<usize>) -> String {
+    let mut s = String::from("\nvoid shipm_ask_marks(void)\n{\n");
+    for k in used {
+        let _ = writeln!(s, "  __CPROVER_assert(!shipm_mark_{k}, \"shipm.mark.{k}\");");
+    }
+    s.push_str("}\n");
+    for (function, place) in [(COMPARED, "compared"), (ENDED, "ended")] {
+        let _ = write!(
+            s,
+            "\nvoid {function}(void)\n{{\n  __CPROVER_assert(0, \"shipm.{place}\");\n  shipm_ask_marks();\n}}\n"
+        );
+    }
+    s
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

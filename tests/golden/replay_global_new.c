@@ -1,5 +1,5 @@
 
-/* shipm: runs bump once and reports what it did (generated) */
+/* shipm: runs bump__shipm_new once and reports what it did (generated) */
 void shipm_read_input(const char *name, void *to, unsigned long size);
 void shipm_report_assume(const char *what, int holds);
 void shipm_report_bound(const char *id);
@@ -27,7 +27,7 @@ void shipm_harness(void)
   shipm_read_input("shipm_init_table", (void *)&table, sizeof table);
   shipm_read_input("shipm_init_verbose", (void *)&verbose, sizeof verbose);
   shipm_stubs_begin();
-  int shipm_out = bump(shipm_in_0);
+  int shipm_out = bump__shipm_new(shipm_in_0);
   shipm_report_value("return", &shipm_out, sizeof shipm_out);
   shipm_report_value("global.counter", (void *)&counter, sizeof counter);
   shipm_report_value("global.table", (void *)&table, sizeof table);

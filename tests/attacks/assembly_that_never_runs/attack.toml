@@ -1,0 +1,4 @@
+tries = "registers a constructor in the assembly of a function nothing calls, which still acts when the file is assembled"
+function = "total"
+outcome = ["unknown"]
+reason_has = "acts even where it never runs"

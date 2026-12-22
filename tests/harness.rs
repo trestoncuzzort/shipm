@@ -281,8 +281,8 @@ fn a_replay_runs_one_version() {
     let plan = plan(SCALAR, &[]).unwrap();
     let (old, new) = (plan.replay(Side::Old), plan.replay(Side::New));
     assert!(old.contains(" = add__shipm_old(shipm_in_0, shipm_in_1);\n"), "{old}");
-    assert!(!old.contains(" add("), "the old program never names the new version: {old}");
-    assert!(new.contains(" = add(shipm_in_0, shipm_in_1);\n") && !new.contains("__shipm_old"), "{new}");
+    assert!(!old.contains("__shipm_new"), "the old program never names the new version: {old}");
+    assert!(new.contains(" = add__shipm_new(shipm_in_0, shipm_in_1);\n") && !new.contains("__shipm_old"), "{new}");
 }
 
 #[test]
@@ -316,7 +316,7 @@ fn struct_param_is_an_opaque_input() {
     assert!(out.contains("  struct s shipm_rec_0;\n"), "{out}");
     assert!(out.contains("  memcpy(&shipm_rec_0, shipm_in_0, sizeof shipm_rec_0);\n"), "{out}");
     assert!(out.contains("shipm_out_old = f__shipm_old(shipm_rec_0);"), "{out}");
-    assert!(out.contains("shipm_out_new = f(shipm_rec_0);"), "{out}");
+    assert!(out.contains("shipm_out_new = f__shipm_new(shipm_rec_0);"), "{out}");
     assert!(!out.contains("shipm.param."), "a copy passed by value is not an output: {out}");
 }
 
@@ -339,7 +339,7 @@ fn cursor_with_end_pointer_shares_one_buffer() {
         "  unsigned int shipm_end_1;\n",
         "  __CPROVER_assume(shipm_end_1 <= 8);\n",
         "  shipm_out_old = dec__shipm_old(&shipm_cur_0_old, shipm_buf_0_old + shipm_end_1, shipm_in_2);\n",
-        "  shipm_out_new = dec(&shipm_cur_0, shipm_buf_0 + shipm_end_1, shipm_in_2);\n",
+        "  shipm_out_new = dec__shipm_new(&shipm_cur_0, shipm_buf_0 + shipm_end_1, shipm_in_2);\n",
         "  shipm_at_0_old = __CPROVER_same_object(shipm_cur_0_old, shipm_buf_0_old) ",
         "  __CPROVER_assert(shipm_at_0_old == shipm_at_0, \"shipm.cursor.p\");\n",
         "  __CPROVER_assert(memcmp(shipm_buf_0_old, shipm_buf_0, sizeof shipm_buf_0) == 0, \"shipm.param.p\");\n",
@@ -458,7 +458,7 @@ mod linux {
 
     const GLOBAL_NEW: &str = "static int counter;\nint table[4];\nextern int verbose;\n\
         static const int limit = 3;\n\
-        int bump(int a) { counter = (counter & 255) + (a & 7); table[a & 3] = verbose; \
+        int bump__shipm_new(int a) { counter = (counter & 255) + (a & 7); table[a & 3] = verbose; \
         return (counter & 1023) + limit; }\n";
     const GLOBAL_OLD: &str = "int counter__shipm_old;\nint table__shipm_old[4];\n\
         extern int verbose__shipm_old;\nstatic const int limit__shipm_old = 3;\n\
@@ -469,19 +469,19 @@ mod linux {
         Case {
             model: "harness_scalar.c",
             replays: ["", "replay_scalar.c"],
-            new_unit: "int add(int a, unsigned b) { return (a & 255) + (int)(b & 255); }\n",
+            new_unit: "int add__shipm_new(int a, unsigned b) { return (a & 255) + (int)(b & 255); }\n",
             old_unit: "int add__shipm_old(int a, unsigned b) { return (a & 255) + (int)(b & 255); }\n",
         },
         Case {
             model: "harness_pointer.c",
             replays: ["", "replay_pointer.c"],
-            new_unit: "typedef unsigned char uint8_t;\nint fill(uint8_t *buf, const char *name) { buf[0] = (uint8_t)name[0]; return name[1]; }\n",
+            new_unit: "typedef unsigned char uint8_t;\nint fill__shipm_new(uint8_t *buf, const char *name) { buf[0] = (uint8_t)name[0]; return name[1]; }\n",
             old_unit: "typedef unsigned char uint8_t;\nint fill__shipm_old(uint8_t *buf, const char *name) { buf[0] = (uint8_t)name[0]; return name[1]; }\n",
         },
         Case {
             model: "harness_float.c",
             replays: ["", "replay_float.c"],
-            new_unit: "double scale(double x, float k) { return x * k; }\n",
+            new_unit: "double scale__shipm_new(double x, float k) { return x * k; }\n",
             old_unit: "double scale__shipm_old(double x, float k) { return x * k; }\n",
         },
         Case {

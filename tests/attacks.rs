@@ -112,6 +112,15 @@ fn run(dir: &Path) -> Result<(), String> {
             return Err(format!("the outcome does not say {want:?}: {outcome:#}"));
         }
     }
+    // The report quotes what is not shipm's. A reason quoted from end to end
+    // is one the report does not know as shipm's: it has no line in
+    // `SENTENCES` (src/report/reason.rs).
+    if let Some(reason) = outcome["reason"].as_str().filter(|reason| !reason.contains('`')) {
+        let report = fs::read_to_string(work.path().join("out/report.md")).map_err(|e| e.to_string())?;
+        if report.contains(&format!("`{reason}`")) {
+            return Err(format!("the report quotes the whole reason as if it were not shipm's: {reason}"));
+        }
+    }
     Ok(())
 }
 

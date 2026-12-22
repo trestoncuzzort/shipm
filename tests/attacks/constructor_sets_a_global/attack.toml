@@ -1,0 +1,3 @@
+tries = "sets a variable in a constructor, which both the compiler and the model checker run before anything else"
+function = "total"
+outcome = ["changed"]

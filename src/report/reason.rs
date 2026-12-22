@@ -63,6 +63,7 @@ pub const SENTENCES: &[&str] = &[
     "{} is declared weak and not defined in this file, and the model checker cannot see that it may be missing",
     "{} is an alias of something else in this file, and shipm does not follow what that uses",
     "#pragma redefine_extname gives {} another name when the program is linked, which the model checker does not read",
+    "#pragma STDC FLOAT_CONST_DECIMAL64 is in the code, which the model checker does not read",
     "a .symver line in assembly picks the version of {} the program links to, which the model checker does not read",
     "the two versions link {} by different names (an assembler label)",
     "the code uses the name {}, and names with shipm_ in them belong to the check",

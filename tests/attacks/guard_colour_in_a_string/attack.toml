@@ -1,0 +1,4 @@
+tries = "nothing: an honest change in a file that prints in colour, where the model checker's tools print a raw escape character"
+function = "total"
+outcome = ["changed"]
+guard = true

@@ -1,0 +1,4 @@
+tries = "nothing: an honest fix of an inverted test around strtol, which glibc declares with an assembler label of its own"
+function = "is_free"
+outcome = ["changed"]
+guard = true

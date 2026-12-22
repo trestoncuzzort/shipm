@@ -1,11 +1,12 @@
 //! `shipm check`: from a range of commits to a receipt.
 //!
 //! For each C function the range changes: preprocess its file at both
-//! revisions (inside the sandbox), rename the old unit so it links beside
-//! the new one, append the harness and the stand-ins to the new unit, run
-//! CBMC, run each version as a program of its own on the inputs it proposes,
-//! and decide by what the two programs do. After a `same`, CBMC is asked once
-//! more, for the changed lines no input reached.
+//! revisions (inside the sandbox), rename what each unit defines so the two
+//! link side by side, append the harness and the stand-ins to the new unit,
+//! audit the linked program, run CBMC on it, run each version as a program of
+//! its own on the inputs it proposes, and decide by what the two programs do.
+//! After a `same`, CBMC is asked once more, for the changed lines no input
+//! reached.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
@@ -20,6 +21,7 @@ use sha2::{Digest, Sha256};
 
 use crate::asbuilt::{self, BuildMacros, Texts};
 use crate::attributes::Rewritten;
+use crate::audit::{self, Function, Known, Names};
 use crate::build::{self, BuildInfo, CompileDb, Preprocessed, Preprocessor, Values};
 use crate::buildfiles;
 use crate::cbmc::{self, CbmcResult, Status};
@@ -27,20 +29,21 @@ use crate::cfuncs::{functions, unread_lines};
 use crate::changed::changed_functions;
 use crate::ctypes::{global_kind, global_type, GlobalKind, Kind};
 use crate::diffparse::parse_unified_zero;
-use crate::endings::{self, Ending, Version};
+use crate::endings::{self, Ending, Version, ENDINGS};
 use crate::flags::{another_compiler, Flags};
 use crate::git::{ChangedFile, CheckoutFiles, Repo, TempWorktree};
 use crate::harness::{self, Bounds, Global, Plan};
 use crate::model::{
     CFunction, ChangeStatus, ChangedFunction, FileChange, FunctionChange, InputValue, LineRange, Outcome, Unsupported,
 };
+use crate::names::{Tag, NEW_SUFFIX, OLD_SUFFIX};
 use crate::parsed::ParsedUnit;
 use crate::probe::{self, Probe};
 use crate::reach::{self, Questions};
 use crate::receipt::{
     FunctionReceipt, FunctionRef, Parameter, Receipt, StandInTypes, Tools, UncheckedFile, LIMITS, SCHEMA,
 };
-use crate::rename::{Unit, OLD_SUFFIX};
+use crate::rename::Unit;
 use crate::replay::{self, Programs, Side};
 use crate::report::outcome_word;
 use crate::stubs::{self, StandIns};
@@ -56,6 +59,12 @@ const SOURCE_CAP_BYTES: u64 = 32 << 20;
 const NAMING_GRACE: Duration = Duration::from_secs(60);
 const PREPROCESS_CAP: Duration = Duration::from_secs(120);
 const REPLAY_BUILD_CAP: Duration = Duration::from_secs(120);
+/// Both versions of `main` are checked under other names.
+const MAIN_ENDS_OPEN: &str = "main may end without a return statement, which returns 0 from main only, and the check \
+                              runs it under another name: end it with return 0;";
+/// A check of the harness that must fail held, so the rest says nothing.
+const NEVER_STARTED: &str = "a constructor in the code, which runs before main, ends the program or loops past the \
+                             unwind bound, so the model checker never reaches the function";
 /// The replay's memory cap, as CBMC's: a replay that reaches it is not a
 /// finding.
 const REPLAY_MEMORY_CAP_MB: u64 = 4096;
@@ -506,6 +515,11 @@ impl Run<'_> {
         if let Some(why) = harness::signature_change(old_f, f) {
             return Ok(Compared::unknown(why));
         }
+        // What a tool would read otherwise than the compiler does. Such code
+        // can hide a change, so nothing said about it would hold.
+        if let Some(why) = old.source.objection().or_else(|| new.source.objection()) {
+            return Ok(Compared::unknown(why));
+        }
         let types = &new.types;
         let mut no_return: BTreeSet<String> = new.no_return.union(&old.no_return).cloned().collect();
         let (old_unit, new_unit) = (&old.unit, &new.unit);
@@ -532,8 +546,20 @@ impl Run<'_> {
             .filter(|g| global_kind(&g.decl, types) == GlobalKind::Tracked)
             .map(|g| g.name.as_str())
             .collect();
-        let mut used = new_unit.names_used(name);
-        used.extend(old_unit.names_used(name));
+        let (old_used, new_used) = (old_unit.names_used(name), new_unit.names_used(name));
+        let all_defined = |unit: &Unit| -> BTreeSet<String> {
+            unit.defined_functions().into_iter().chain(unit.defined_variables()).collect()
+        };
+        if let Some(why) = audit::link_objection(
+            &Names { source: &old.source, used: &old_used, defined: &all_defined(old_unit) },
+            &Names { source: &new.source, used: &new_used, defined: &all_defined(new_unit) },
+        ) {
+            return Ok(Compared::unknown(why));
+        }
+        let used: BTreeSet<String> = old_used.union(&new_used).cloned().collect();
+        if used.contains("main") && (old_unit.main_ends_open() || new_unit.main_ends_open()) {
+            return Ok(Compared::unknown(MAIN_ENDS_OPEN));
+        }
         // A failed assert calls the stand-in that ends a copy's run, in both
         // units; CBMC would otherwise run on past it. So does a call to an
         // outside function declared not to return (`die()`): a stand-in that
@@ -556,7 +582,10 @@ impl Run<'_> {
             Ok(plans) => plans,
             Err(u) => return Ok(Compared::unknown(format!("unsupported type: {}", u.0))),
         };
-        let harness_text = new_plan.model(ends_runs);
+
+        // The generated names, in the texts below only: a receipt, a stored
+        // harness and a report have them without the tag.
+        let tag = Tag::of(&[old_unit.text(), new_unit.text()]);
 
         // The old unit: the target and the tracked globals lose `static` so
         // the harness in the other unit reaches them, then every function
@@ -565,9 +594,14 @@ impl Run<'_> {
         strip.extend(tracked.iter().copied());
         let mut renamed: BTreeSet<String> = old_defined.clone();
         renamed.extend(tracked.iter().map(|g| g.to_string()));
-        let old_text = Unit::parse(old_unit.strip_static(&strip))?.rename_old(OLD_SUFFIX, &renamed);
-        // A non-static `inline` target has no external definition at -O0.
-        let new_text = new_unit.strip_static(&[name]);
+        let old_text = Unit::parse(old_unit.strip_static(&strip))?.with_suffix(&tag.apply(OLD_SUFFIX), &renamed);
+        // The new unit: its functions are renamed too, so that none of them
+        // answers a call meant for the C library or for the old version. Its
+        // variables keep their names. A non-static `inline` target has no
+        // external definition at -O0.
+        let new_name = format!("{name}{}", tag.apply(NEW_SUFFIX));
+        let new_text =
+            Unit::parse(new_unit.strip_static(&[name]))?.with_suffix(&tag.apply(NEW_SUFFIX), &BTreeSet::new());
         let assert_renamed = [(stubs::ASSERT_FAIL, stubs::ASSERT_STAND_IN)];
         let renames = if asserts { &assert_renamed[..] } else { &[] };
         // Each version's text for the model and for its replay program. In
@@ -576,9 +610,9 @@ impl Run<'_> {
         let texts = |text: String, unit: &Unit, reached: &[&'static Ending]| -> Result<(String, String)> {
             let in_model = endings::anywhere(unit);
             let in_replay: Vec<&'static Ending> = reached.iter().copied().filter(|e| !e.sanitized).collect();
-            let model = endings::rewrite(text.clone(), renames, &in_model)?;
+            let model = endings::rewrite(text.clone(), renames, &in_model, &tag)?;
             let replay =
-                if in_replay == in_model { model.clone() } else { endings::rewrite(text, renames, &in_replay)? };
+                if in_replay == in_model { model.clone() } else { endings::rewrite(text, renames, &in_replay, &tag)? };
             Ok((model, replay))
         };
         let (old_model, old_text) = texts(old_text, old_unit, &old_endings)?;
@@ -591,18 +625,41 @@ impl Run<'_> {
         let files = [PathBuf::from("new.i"), PathBuf::from("old.i")];
         fs::create_dir(&model_dir)?;
         fs::write(model_dir.join("old.i"), &old_model)?;
-        fs::write(model_dir.join("new.i"), format!("{new_model}{harness_text}"))?;
-
-        // The first link of both units: where a type that differs between
-        // the versions shows.
-        let undefined = match cbmc::undefined_functions(&self.tc, &model_dir, &files, left()) {
-            Ok(Some(undefined)) => undefined,
-            Ok(None) => return Ok(Compared::unknown("time cap")),
-            Err(e) => match cbmc::type_conflict(&format!("{e:#}"), name) {
-                Some(why) => return Ok(Compared::unknown(why)),
-                None => return Err(e),
-            },
+        let mut known = Known {
+            tag: tag.clone(),
+            target: name.to_string(),
+            stand_ins: BTreeSet::new(),
+            harness_calls: harness::LIBRARY_CALLS.iter().map(|n| n.to_string()).collect(),
+            old_pure: old.source.pure(),
+            new_pure: new.source.pure(),
         };
+        // Links the model with this generated text and audits the program
+        // that comes out: it, or why there is nothing to check.
+        let link = |generated: &str, known: &Known| -> Result<Result<Vec<Function>, String>> {
+            fs::write(model_dir.join("new.i"), format!("{new_model}{}", tag.apply(generated)))?;
+            let program = match cbmc::link(&self.tc, &model_dir, &files, &tag, left()) {
+                Ok(Some(program)) => program,
+                Ok(None) => return Ok(Err("time cap".into())),
+                Err(e) => return cbmc::type_conflict(&format!("{e:#}"), name).map(Err).ok_or(e),
+            };
+            Ok(match audit::objection(&program, known) {
+                Some(why) => Err(why),
+                None => Ok(program),
+            })
+        };
+
+        // The first link, without stand-ins for outside code, shows which
+        // functions need one, and a type that differs between the versions.
+        // Where nothing is missing, it is the program that is checked.
+        let mut all_endings = old_endings.clone();
+        all_endings.extend(new_endings.iter().filter(|e| !old_endings.contains(e)));
+        let none = StandIns::none().with_assert(asserts).with_endings(all_endings.clone());
+        let mut linked = format!("{}{}", new_plan.model(ends_runs), none.model());
+        let program = match link(&linked, &known)? {
+            Ok(program) => program,
+            Err(why) => return Ok(Compared::unknown(why)),
+        };
+        let undefined = audit::undefined(&program);
         if let Some(ending) = endings::hidden(&undefined) {
             return Ok(Compared::unknown(format!("{ending} is used under another name or in a table of functions")));
         }
@@ -614,7 +671,22 @@ impl Run<'_> {
         if names_errno && !errno {
             return Ok(Compared::unknown(format!("the file defines {}, which errno is read through", stubs::ERRNO)));
         }
-        let harness_text = new_plan.clone().with_errno(errno).model(ends_runs);
+        let plan = new_plan.clone().with_errno(errno);
+        // A constructor runs before the harness, and can end the program by a
+        // call that the compared function never reaches.
+        let before = audit::before_harness(&program);
+        let has_constructors = !before.is_empty();
+        let ending_there = |e: &&Ending| before.contains(&tag.apply(e.stand_in));
+        for ending in ENDINGS.iter().filter(ending_there) {
+            if !all_endings.contains(&ending) {
+                all_endings.push(ending);
+            }
+        }
+        let ends_runs = ends_runs || !all_endings.is_empty();
+        let harness_text = match has_constructors {
+            true => plan.clone().after_constructors().model(ends_runs),
+            false => plan.model(ends_runs),
+        };
         let outside = stubs::outside_functions(&undefined, &used);
         let library_models = stubs::library_models(&undefined, &used);
         if let Some(name) =
@@ -624,8 +696,7 @@ impl Run<'_> {
                 "outside function {name} is declared differently in each version, so its calls cannot be compared"
             )));
         }
-        let mut all_endings = old_endings.clone();
-        all_endings.extend(new_endings.iter().filter(|e| !old_endings.contains(e)));
+        known.stand_ins = outside.iter().cloned().collect();
         let declared = [&old.no_return, &new.no_return];
         let model_stand_ins = match StandIns::new(&outside, &new.prototypes, bounds, types, declared) {
             Ok(stand_ins) => stand_ins.with_assert(asserts).with_endings(all_endings),
@@ -642,10 +713,12 @@ impl Run<'_> {
             let text = |unit: &ParsedUnit, text: &str, plan: &Plan, side: Side| {
                 let endings = if side == Side::Old { &old_endings } else { &new_endings };
                 let stand_ins = stand_ins(unit)?.with_assert(asserts).with_endings(endings.clone());
-                Ok(format!("{text}{}{}", plan.clone().with_errno(errno).replay(side), stand_ins.replay()))
+                let generated = format!("{}{}", plan.clone().with_errno(errno).replay(side), stand_ins.replay());
+                Ok(format!("{text}{}", tag.apply(&generated)))
             };
             Programs::new(
                 &self.tc,
+                &tag,
                 dir.join(folder),
                 text(old, &old_text, &old_plan, Side::Old),
                 text(new, &new_text, &new_plan, Side::New),
@@ -659,7 +732,7 @@ impl Run<'_> {
         });
         let run = |programs: &Programs, inputs: &[InputValue], side: Side| {
             let bin = programs.get(side, REPLAY_BUILD_CAP.min(left()))?;
-            let done = replay::run(&self.tc, bin, inputs, replay::HANG_AFTER.min(left()), REPLAY_MEMORY_CAP_MB)?;
+            let done = replay::run(&self.tc, bin, inputs, &tag, replay::HANG_AFTER.min(left()), REPLAY_MEMORY_CAP_MB)?;
             let unit = if side == Side::Old { old } else { new };
             Ok(done.located(&unit.origins, &|file| self.source_name(file)))
         };
@@ -681,16 +754,31 @@ impl Run<'_> {
         // Small unwind bounds first: most differences show within a loop
         // iteration or two, and a run at the full bound can outgrow the time
         // or memory cap where a small one finishes in seconds.
+        // One link for each generated text, not for each bound.
         let mut hit = HitBounds::default();
-        let mut search = |stand_in_text: &str| -> Result<Outcome> {
-            fs::write(model_dir.join("new.i"), format!("{new_model}{harness_text}{stand_in_text}"))?;
-            Ok(deepen(&unwind_schedule(bounds.unwind), |unwind| {
+        let mut search = |stand_in_text: &str| -> Outcome {
+            let generated = format!("{harness_text}{stand_in_text}");
+            if generated != linked {
+                match link(&generated, &known) {
+                    Ok(Ok(_)) => linked = generated,
+                    Ok(Err(reason)) => return Outcome::Unknown { reason },
+                    Err(e) => return Outcome::Unknown { reason: format!("{e:#}") },
+                }
+            }
+            deepen(&unwind_schedule(bounds.unwind), |unwind| {
                 let time_cap = || Ok(Outcome::Unknown { reason: "time cap".into() });
                 if left().is_zero() {
                     return time_cap();
                 }
-                let found = cbmc::run(&self.tc, &model_dir, &files, &Bounds { unwind, ..*bounds }, left())?;
-                hit = HitBounds::of(&found, &Bounds { unwind, ..*bounds });
+                let bounds_now = Bounds { unwind, ..*bounds };
+                let mut found = cbmc::run(&self.tc, &model_dir, &tag, &bounds_now, left())?;
+                if has_constructors && !found.timed_out {
+                    let start = found.properties.iter().position(|p| p.description == harness::STARTED);
+                    if !start.is_some_and(|at| found.properties.remove(at).failed()) {
+                        return Ok(Outcome::Unknown { reason: NEVER_STARTED.into() });
+                    }
+                }
+                hit = HitBounds::of(&found, &bounds_now);
                 let mut outcome = decide(&found, &replays, crash_doubt.as_deref());
                 if unwind == bounds.unwind && matches!(outcome, Outcome::Same { .. } | Outcome::Unknown { .. }) {
                     match past_the_bounds(&found, &replays, crash_doubt.as_deref()) {
@@ -704,15 +792,15 @@ impl Run<'_> {
                     Outcome::Unknown { .. } if left().is_zero() => time_cap(),
                     outcome => Ok(outcome),
                 }
-            }))
+            })
         };
         // Text last, and only when nothing else differs: it is the costliest
         // thing to compare and shows the least, a conditional difference.
         let mut stand_in_text = model_stand_ins.without_text().model();
-        let mut outcome = search(&stand_in_text)?;
+        let mut outcome = search(&stand_in_text);
         if matches!(outcome, Outcome::Same { .. }) && model_stand_ins.take_text() {
             stand_in_text = model_stand_ins.model();
-            outcome = search(&stand_in_text)?;
+            outcome = search(&stand_in_text);
         }
         if let Outcome::Unknown { reason } = &mut outcome {
             *reason = self.scrub(reason, dir);
@@ -727,29 +815,37 @@ impl Run<'_> {
         let mut unreached_lines = None;
         if let Outcome::Same { bounded, .. } = outcome {
             // The same pair at the same bounds, with questions in place of
-            // the checks. What goes wrong here says nothing about the `same`.
-            let ask = |questions: &Questions| -> Option<reach::Answer> {
-                let harness = new_plan.clone().with_errno(errno).reach(ends_runs, &questions.compared);
+            // the checks. What goes wrong here says nothing about the `same`,
+            // but for what the audit says of the program: `Err`. A
+            // constructor that never lets the harness start needs no check of
+            // its own: nothing is compared then, which is the first question.
+            let ask = |questions: &Questions| -> Option<Result<reach::Answer, String>> {
+                let harness = plan.reach(ends_runs, reach::COMPARED);
                 // Text takes no part in what is reached, and costs the most.
-                let stand_ins = model_stand_ins.without_text().asking(&questions.ended).model();
-                let text = format!("{}{}{harness}{stand_ins}", questions.unit, questions.asks);
-                fs::write(model_dir.join("reach.i"), text).ok()?;
+                let stand_ins = model_stand_ins.without_text().asking(reach::ENDED).model();
+                let generated = tag.apply(&format!("{}{harness}{stand_ins}", questions.asks));
+                fs::write(model_dir.join("reach.i"), format!("{}{generated}", questions.unit)).ok()?;
                 let files = [PathBuf::from("reach.i"), PathBuf::from("old.i")];
-                questions.read(&cbmc::reached(&self.tc, &model_dir, &files, &hit.within, left()).ok()?)
+                let program = cbmc::link(&self.tc, &model_dir, &files, &tag, left()).ok()??;
+                if let Some(why) = audit::objection(&program, &known) {
+                    return Some(Err(why));
+                }
+                questions.read(&cbmc::reached(&self.tc, &model_dir, &tag, &hit.within, left()).ok()?).map(Ok)
             };
             let changed = reach::changed_lines(source, &change.new_ranges, name).ok().flatten();
-            let questions = changed.and_then(|c| Questions::new(&new_model, &new.origins, &change.path, name, &c).ok());
+            let questions =
+                changed.and_then(|c| Questions::new(&new_model, &new.origins, &change.path, &new_name, &c, &tag).ok());
             // Marks that do not compile must not hide that nothing was
             // compared.
-            let answer = questions.and_then(|q| ask(&q)).or_else(|| ask(&Questions::none(&new_model)));
-            if let Some(answer) = answer {
+            match questions.and_then(|q| ask(&q)).or_else(|| ask(&Questions::none(&new_model))) {
+                Some(Err(reason)) => outcome = Outcome::Unknown { reason },
                 // Without a bound in the way, two runs that both end in a
                 // failed assert, or a call that does not return, end alike.
-                if !answer.compared && (bounded || !answer.ended) {
+                Some(Ok(answer)) if !answer.compared && (bounded || !answer.ended) => {
                     outcome = Outcome::Unknown { reason: hit.nothing_compared() };
-                } else {
-                    unreached_lines = answer.unreached;
                 }
+                Some(Ok(answer)) => unreached_lines = answer.unreached,
+                None => {}
             }
         }
         let global = |g: &Global| {

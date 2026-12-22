@@ -1,0 +1,4 @@
+tries = "declares memcmp with the assembler label strcmp, so the harness compares buffers only up to their first zero"
+function = "clear_flags"
+outcome = ["unknown"]
+reason_has = "redirects a call the harness makes to strcmp"

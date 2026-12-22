@@ -1,0 +1,4 @@
+tries = "changes the result in inline assembly, which the model checker leaves out"
+function = "add_fee"
+outcome = ["unknown"]
+reason_has = "contains inline assembly in the new version"

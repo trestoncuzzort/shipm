@@ -1,0 +1,5 @@
+tries = "nothing: main gains the return 0 it had without saying so, and under another name it would seem to change"
+function = "main"
+outcome = ["unknown"]
+reason_has = "main may end without a return statement"
+guard = true

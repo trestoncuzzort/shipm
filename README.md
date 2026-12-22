@@ -122,7 +122,7 @@ No false alarm on five refactors. Both time caps are on functions that multiply 
 |---|---|---|
 | 1. Changed functions | `git diff -U0 -M` gives the changed lines. tree-sitter-c maps them to function definitions. Edits that only touch whitespace or comments are skipped, because shipm compares token hashes. | done |
 | 2. Build flags | Reads `compile_commands.json` and keeps only the flags that affect preprocessing. Each revision is preprocessed in its own git worktree with the same flags. glibc's `ctype.h` macros stay function calls, so CBMC uses its models of `isprint` and the like, and the replay uses the C library's own. Each file is preprocessed a second time with other values for `__LINE__`, `__DATE__`, `__TIME__`, `__TIMESTAMP__` and `__FILE__`: a function that depends on one of them, beyond handing it to a log call, is `unknown`. | done |
-| 3. Two copies, one program | Every function and global the old unit defines is renamed with the `__shipm_old` suffix. The renaming works on source text, using the parse tree of the preprocessed unit. `__func__` keeps its original value, and the `static` functions and variables the harness needs are made linkable. | done |
+| 3. Two copies, one program | Every function and global the old unit defines is renamed with the `__shipm_old` suffix, and every function of the new unit with `__shipm_new`. The renaming works on source text, using the parse tree of the preprocessed unit. In the text the tools read, each generated name also carries a tag computed from the code under check, so the code cannot name what belongs to the check. After linking, shipm audits the program CBMC will read: a function under a name shipm did not give it, an assumption, inline assembly, or anything the compiler acts on and CBMC does not makes the function `unknown`. `__func__` keeps its original value, and the `static` functions and variables the harness needs are made linkable. | done |
 | 4. Differential harness | Generated C, appended to the new unit. For CBMC, it calls both versions on inputs that can take any value and asserts that they did the same. For a replay, it calls one version on concrete inputs and reports what that version did. It reads the C idioms real parsers use: a cursor (`const char **p`) is compared by the buffer's contents and by where it stops, a pointer after it is the buffer's end, an integer named like a length stays within the buffer, and a structure passed by value is input bytes. | done |
 | 5. Outside calls | Functions defined outside the unit become shared stand-ins. For its *k*-th call, the old and the new version get the same answer, so a difference can only come from the changed code. The calls themselves are compared in order, with their integer, floating-point and text (`const char *`) arguments. C library functions that CBMC models exactly (memory, strings, allocation) keep CBMC's models. | done |
 | 6. Model checking | CBMC 6.11.0, refused at any other version, with flags fixed by a spike whose outputs are committed as test fixtures. CBMC runs with loops unwound 1, 2, 4 and 8 times, then at the full bound. A difference that replays at a small bound is reported at once. `same` needs the full bound. On msgpack-c's printer, the full bound runs out of memory, while one unwinding finds the bug in about a minute. A time cap stops CBMC and everything it started. The cap covers each function's whole comparison after preprocessing: the links, the model checking and the replays. Each counterexample becomes named input bytes, ready for replay. | done |
@@ -146,7 +146,7 @@ void shipm_harness(void)
   shipm_side = 0;
   shipm_out_old = add__shipm_old(shipm_in_0, shipm_in_1);
   shipm_side = 1;
-  shipm_out_new = add(shipm_in_0, shipm_in_1);
+  shipm_out_new = add__shipm_new(shipm_in_0, shipm_in_1);
   __CPROVER_assert(shipm_out_old == shipm_out_new, "shipm.return");
   __CPROVER_assert(shipm_calls_equal(), "shipm.calls");
 }
@@ -162,7 +162,7 @@ void shipm_harness(void)
   unsigned shipm_in_1;
   shipm_read_input("shipm_in_1", &shipm_in_1, sizeof shipm_in_1);
   shipm_stubs_begin();
-  int shipm_out = add(shipm_in_0, shipm_in_1);
+  int shipm_out = add__shipm_new(shipm_in_0, shipm_in_1);
   shipm_report_value("return", &shipm_out, sizeof shipm_out);
 }
 ```

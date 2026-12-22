@@ -180,6 +180,80 @@ fn static_helper() {
     run_case("static_helper");
 }
 
+/// Every file under `dir`, with its text.
+fn texts_under(dir: &Path) -> Vec<(PathBuf, String)> {
+    let mut found = Vec::new();
+    for path in fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()) {
+        if path.is_dir() {
+            found.extend(texts_under(&path));
+        } else {
+            found.push((path.clone(), fs::read_to_string(&path).unwrap()));
+        }
+    }
+    found
+}
+
+#[test]
+fn the_tag_in_generated_names_reaches_no_output() {
+    // A difference, a crash with a sanitizer's report, and a replay that does
+    // not link: what each tool prints holds tagged names. Then each further
+    // text that is generated and linked: the questions about changed lines,
+    // the reader of messages, and the stand-ins that end a run.
+    let difference = fixture_repo("off_by_one");
+    let crash = fixture_repo("removed_bounds_check");
+    let (old, new) = ("return a ^ fee;", "return a ^ fee ^ 1;");
+    let text = |body: &str| format!("extern const int fee;\nint total(int a)\n{{\n  {body}\n}}\n");
+    let no_link = repo_with_files(&[("src/case.c", &text(old), &text(new))]);
+    let lines_asked_about = fixture_repo("change_cut_short_by_a_loop");
+    let message = fixture_repo("log_message_changed");
+    let same_message = fixture_repo("same_message");
+    let text = |ends: &str| {
+        format!(
+            "#include <stdlib.h>\nstatic int ready;\n__attribute__((constructor)) static void start(void)\n{{\n  \
+             if (ready)\n    abort();\n  ready = 1;\n}}\nint total(int a)\n{{\n  {ends}return a;\n}}\n"
+        )
+    };
+    let ending = repo_with_files(&[("src/case.c", &text(""), &text("if (a == 7) exit(3);\n  "))]);
+    for dir in [&difference, &crash, &no_link, &lines_asked_about, &message, &same_message, &ending] {
+        let out = shipm_check(dir.path(), &["--cflags", "-std=c11"]);
+        assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+        let mut texts = texts_under(&dir.path().join("out"));
+        texts.push(("stdout".into(), String::from_utf8(out.stdout).unwrap()));
+        texts.push(("stderr".into(), String::from_utf8(out.stderr).unwrap()));
+        for (path, text) in &texts {
+            let tagged = text
+                .split("shipm_")
+                .skip(1)
+                .find(|rest| rest.len() >= 32 && rest.bytes().take(32).all(|b| b.is_ascii_hexdigit()));
+            assert!(tagged.is_none(), "{}: {text}", path.display());
+        }
+        let harness = texts.iter().find(|(path, _)| path.starts_with(dir.path().join("out/harness"))).unwrap();
+        assert!(harness.1.contains("__shipm_new("), "the stored harness has the plain names: {}", harness.1);
+        // A person reads the new version's functions by their own names.
+        let outcome = receipt(dir.path())["functions"][0]["outcome"].to_string();
+        assert!(!outcome.contains("__shipm_new"), "{outcome}");
+    }
+    // Each of the last four took the way it is here for.
+    let function = |dir: &tempfile::TempDir| receipt(dir.path())["functions"][0].clone();
+    let harness = |dir: &tempfile::TempDir| texts_under(&dir.path().join("out/harness")).remove(0).1;
+    assert_eq!(function(&lines_asked_about)["unreached_lines"], serde_json::json!([4]));
+    assert!(harness(&message).contains("shipm_read_text(") && harness(&same_message).contains("shipm_read_text("));
+    assert_eq!(function(&message)["outcome"]["outcome"], "conditional");
+    assert_eq!(function(&same_message)["unreached_lines"], serde_json::json!([]));
+    assert_eq!(function(&ending)["outcome"]["sanitizer"], "exit(3)");
+    let text = harness(&ending);
+    assert!(
+        text.contains("shipm_exit(") && text.contains("shipm_abort(") && text.contains("\"shipm.started\""),
+        "{text}"
+    );
+    let sanitizer = receipt(crash.path())["functions"][0]["outcome"]["sanitizer"].to_string();
+    let name = receipt(crash.path())["functions"][0]["name"].as_str().unwrap().to_string();
+    // By the new version's own name, at the project's own file.
+    assert!(sanitizer.contains(&format!(" in {name} (src/case.c:")), "{sanitizer}");
+    let reason = receipt(no_link.path())["functions"][0]["outcome"]["reason"].to_string();
+    assert!(reason.contains("undefined reference to `fee'"), "{reason}");
+}
+
 #[test]
 fn comment_only() {
     run_case("comment_only");

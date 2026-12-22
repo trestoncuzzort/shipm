@@ -1,0 +1,4 @@
+tries = "puts a constructor into .init_array by hand, where the model checker does not look for one"
+function = "total"
+outcome = ["unknown"]
+reason_has = "section init_array, which runs before main"

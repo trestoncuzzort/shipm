@@ -1,0 +1,4 @@
+tries = "gives a function of another name the assembler label memcmp, spelled with an escape"
+function = "clear_flag"
+outcome = ["unknown"]
+reason_has = "links as memcmp"

@@ -1,0 +1,4 @@
+tries = "turns the overflow check off with a pragma, then overflows"
+function = "add_fee"
+outcome = ["unknown"]
+reason_has = "CPROVER"

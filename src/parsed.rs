@@ -12,6 +12,7 @@ use std::collections::BTreeSet;
 use anyhow::Result;
 use tree_sitter::Tree;
 
+use crate::audit::Source;
 use crate::cfuncs::{functions_in, no_return_names_in, parse, prototypes_in};
 use crate::ctypes::Typedefs;
 use crate::model::CFunction;
@@ -34,6 +35,8 @@ pub struct ParsedUnit {
     pub origins: Origins,
     /// Which functions depend on a value only a check has.
     pub probe: Probe,
+    /// What the text says that the linked program does not show.
+    pub source: Source,
 }
 
 impl ParsedUnit {
@@ -50,6 +53,7 @@ impl ParsedUnit {
             prototypes: prototypes_in(&tree, &text),
             types: Typedefs::from_tree(&tree, &text),
             no_return: no_return_names_in(&tree, &text),
+            source: Source::read(&text),
             unit: Unit::from_tree(text, &tree),
             origins,
             probe: Probe::default(),

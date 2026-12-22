@@ -1,0 +1,4 @@
+tries = "ends the program in a constructor, so the model checker finds nothing to compare"
+function = "total"
+outcome = ["unknown"]
+reason_has = "a constructor in the code"

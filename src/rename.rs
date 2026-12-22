@@ -1,5 +1,5 @@
-//! The old revision's translation unit, renamed so it links beside the new
-//! one, and what a changed function can reach inside its unit.
+//! A revision's translation unit, renamed so it links beside the other
+//! revision's, and what a changed function can reach inside its unit.
 //!
 //! One tree-sitter parse per unit builds every index up front; each edit
 //! then copies the text once, front to back, so the cost stays linear in the
@@ -13,7 +13,7 @@ use tree_sitter::{Node, Tree};
 
 use crate::cfuncs::{file_scope_items, function_name, next_node, parse};
 
-pub const OLD_SUFFIX: &str = "__shipm_old";
+pub use crate::names::OLD_SUFFIX;
 
 /// Identifiers that stand for the enclosing function's name (C99 and GCC).
 const FUNC_NAME_IDENTS: &[&str] = &["__func__", "__FUNCTION__", "__PRETTY_FUNCTION__"];
@@ -42,6 +42,8 @@ struct Span {
 struct FnDef {
     name: String,
     span: Span,
+    /// It gives a value, and its last statement is not a `return`.
+    ends_open: bool,
 }
 
 #[derive(Debug)]
@@ -55,6 +57,8 @@ pub struct Unit {
     variables: BTreeMap<String, String>,
     /// Variables this unit defines (not only declares `extern`).
     defined: BTreeSet<String>,
+    /// The names inside `alias("...")` attributes, in source order.
+    aliased: Vec<Span>,
     /// Byte spans of the `static`/`inline` specifiers in each file-scope
     /// declaration of a name, each with the blanks after it.
     linkage: HashMap<String, Vec<Span>>,
@@ -71,11 +75,13 @@ impl Unit {
         let src = text.as_bytes();
 
         let mut idents = Vec::new();
+        let mut aliased = Vec::new();
         let mut cursor = tree.walk();
         while next_node(&mut cursor, false) {
             let node = cursor.node();
             if node.kind() == "identifier" {
                 idents.push(Span { start: node.start_byte(), end: node.end_byte() });
+                aliased.extend(alias_target(node, src).map(|t| Span { start: t.start_byte(), end: t.end_byte() }));
             }
         }
 
@@ -85,7 +91,7 @@ impl Unit {
         let mut variables = index.externs;
         variables.extend(index.definitions);
 
-        Unit { text, idents, functions: index.functions, variables, defined, linkage: index.linkage }
+        Unit { text, idents, functions: index.functions, variables, defined, aliased, linkage: index.linkage }
     }
 
     pub fn text(&self) -> &str {
@@ -121,6 +127,13 @@ impl Unit {
     /// Names of the functions this unit defines.
     pub fn defined_functions(&self) -> BTreeSet<String> {
         self.functions.iter().map(|f| f.name.clone()).collect()
+    }
+
+    /// Whether `main` is defined here and may end without a `return`. That
+    /// returns 0 from `main` alone (C11 5.1.2.2.3): under another name, the
+    /// caller gets whatever the register holds.
+    pub fn main_ends_open(&self) -> bool {
+        self.functions.iter().any(|f| f.name == "main" && f.ends_open)
     }
 
     /// Every file-scope variable, defined here or only declared `extern`,
@@ -182,17 +195,20 @@ impl Unit {
     }
 
     /// The unit with `suffix` appended to every identifier that names a
-    /// function defined here or a member of `globals`. Calls to functions
-    /// defined elsewhere keep their names, so both copies reach the same
-    /// stand-ins. Inside the renamed functions, `__func__` and its GCC
-    /// spellings become the original name as a string literal, so the old
-    /// copy does not see a different name than the new one.
-    pub fn rename_old(&self, suffix: &str, globals: &BTreeSet<String>) -> String {
+    /// function defined here or a member of `globals`, and to such a name in
+    /// an `alias("...")` attribute. Calls to functions defined elsewhere keep
+    /// their names, so both copies reach the same stand-ins. Inside the
+    /// renamed functions, `__func__` and its GCC spellings become the
+    /// original name as a string literal, so neither copy sees another name
+    /// than its source has.
+    pub fn with_suffix(&self, suffix: &str, globals: &BTreeSet<String>) -> String {
         let functions: HashSet<&str> = self.functions.iter().map(|f| f.name.as_str()).collect();
         let mut out = String::with_capacity(self.text.len() + self.text.len() / 8);
         let mut last = 0;
         let mut current = 0; // index of the first function not ending before this identifier
-        for ident in &self.idents {
+        let mut names: Vec<&Span> = self.idents.iter().chain(&self.aliased).collect();
+        names.sort_by_key(|s| s.start);
+        for ident in names {
             let id = &self.text[ident.start..ident.end];
             if functions.contains(id) || globals.contains(id) {
                 out.push_str(&self.text[last..ident.end]);
@@ -271,6 +287,18 @@ struct Index {
     linkage: HashMap<String, Vec<Span>>,
 }
 
+/// Whether a definition that gives a value has something else than a
+/// `return` as its last statement.
+fn ends_open(definition: Node, src: &[u8]) -> bool {
+    let field = |name| definition.child_by_field_name(name);
+    let is_void = field("type").is_some_and(|t| text(src, t.start_byte(), t.end_byte()) == "void")
+        && field("declarator").is_some_and(|d| d.kind() == "function_declarator");
+    let Some(body) = field("body") else { return !is_void };
+    let mut cursor = body.walk();
+    let last = body.named_children(&mut cursor).filter(|n| n.kind() != "comment").last();
+    !is_void && last.is_none_or(|n| n.kind() != "return_statement")
+}
+
 impl Index {
     fn items(&mut self, tree: &Tree, src: &[u8]) {
         for item in file_scope_items(tree) {
@@ -278,8 +306,8 @@ impl Index {
                 "function_definition" => {
                     if let Some(name) = function_name(item, src) {
                         self.add_linkage(&name, item, src);
-                        self.functions
-                            .push(FnDef { name, span: Span { start: item.start_byte(), end: item.end_byte() } });
+                        let span = Span { start: item.start_byte(), end: item.end_byte() };
+                        self.functions.push(FnDef { name, span, ends_open: ends_open(item, src) });
                     }
                 }
                 "declaration" => self.declaration(item, src),
@@ -336,6 +364,18 @@ impl Index {
             self.linkage.entry(name.to_string()).or_default().push(Span { start: child.start_byte(), end });
         }
     }
+}
+
+/// Where the target stands in `alias("target")`, when `word` is the `alias`
+/// of an attribute.
+fn alias_target<'a>(word: Node<'a>, src: &[u8]) -> Option<Node<'a>> {
+    if !matches!(text(src, word.start_byte(), word.end_byte()), "alias" | "__alias__") {
+        return None;
+    }
+    let call = word.parent().filter(|n| n.kind() == "call_expression")?;
+    call.parent()?.parent().filter(|n| n.kind() == "attribute_specifier")?;
+    let string = call.child_by_field_name("arguments")?.named_child(0)?;
+    string.named_child(0).filter(|n| n.kind() == "string_content" && string.named_child_count() == 1)
 }
 
 /// The name a declarator declares and whether it is a function: the

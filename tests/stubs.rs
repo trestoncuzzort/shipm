@@ -234,6 +234,16 @@ fn no_stand_ins_still_defines_hooks() {
     assert!(out.contains("int shipm_calls_equal(void)\n{\n  return 1;\n}\n"), "{out}");
 }
 
+/// The check links first without stand-ins, to see which are missing, and
+/// links again only for another text.
+#[test]
+fn where_nothing_is_missing_the_first_text_is_the_last() {
+    let endings: Vec<_> = ENDINGS.iter().take(2).collect();
+    let complete =
+        |stand_ins: StandIns| stand_ins.with_assert(true).with_endings(endings.clone()).without_text().model();
+    assert_eq!(complete(StandIns::none()), complete(stand_ins(&[], "int x;\n").unwrap()));
+}
+
 #[test]
 fn outside_functions_keep_library_models_and_drop_unused() {
     let undefined = set(&[
@@ -256,51 +266,58 @@ mod linux {
     use std::path::PathBuf;
     use std::time::Duration;
 
+    use shipm::audit;
     use shipm::cbmc::{self, Status};
     use shipm::cfuncs::functions;
     use shipm::ctypes::Typedefs;
     use shipm::harness::{Bounds, Plan};
+    use shipm::model::CFunction;
+    use shipm::names::Tag;
     use shipm::rename::Unit;
     use shipm::stubs::outside_functions;
     use shipm::tools::Toolchain;
 
-    /// Lays out one check of `f`: the new unit with its harness and
-    /// stand-ins, and the old unit (already renamed).
-    fn lay_out(dir: &std::path::Path, new_body: &str, old_body: &str) -> Vec<PathBuf> {
+    const CAP: Duration = Duration::from_secs(300);
+
+    /// Lays out one check of `f` and links it: the new unit with its harness
+    /// and stand-ins, and the old unit (both renamed already).
+    fn lay_out(dir: &std::path::Path, new_body: &str, old_body: &str) -> (Vec<PathBuf>, Tag) {
         let tc = Toolchain::detect().unwrap();
-        let new_unit = format!("int ext(int a);\nint f(int a) {{ {new_body} }}\n");
+        let new_unit = format!("int ext(int a);\nint f__shipm_new(int a) {{ {new_body} }}\n");
         let old_unit = format!("int ext(int a);\nint f__shipm_old(int a) {{ {old_body} }}\n");
-        let f = functions(&new_unit).unwrap().remove(0);
+        let tag = Tag::of(&[&old_unit, &new_unit]);
+        let f = CFunction { name: "f".into(), ..functions(&new_unit).unwrap().remove(0) };
         let harness = Plan::new(&f, &[], &Bounds::default(), &Typedefs::default()).unwrap().model(false);
-        fs::write(dir.join("new.i"), format!("{new_unit}{harness}")).unwrap();
-        fs::write(dir.join("old.i"), &old_unit).unwrap();
+        fs::write(dir.join("new.i"), tag.apply(&format!("{new_unit}{harness}"))).unwrap();
+        fs::write(dir.join("old.i"), tag.apply(&old_unit)).unwrap();
         let files = vec![PathBuf::from("new.i"), PathBuf::from("old.i")];
 
-        let undefined = cbmc::undefined_functions(&tc, dir, &files, Duration::from_secs(300)).unwrap().unwrap();
-        let mut used = Unit::parse(new_unit.clone()).unwrap().names_used("f");
+        let undefined = audit::undefined(&cbmc::link(&tc, dir, &files, &tag, CAP).unwrap().unwrap());
+        let mut used = Unit::parse(new_unit.clone()).unwrap().names_used("f__shipm_new");
         used.extend(Unit::parse(old_unit).unwrap().names_used("f__shipm_old"));
         let outside = outside_functions(&undefined, &used);
         assert_eq!(outside, vec!["ext".to_string()]);
         let stubs = super::stubs(&["ext"], &new_unit).unwrap();
-        fs::write(dir.join("new.i"), format!("{new_unit}{harness}{stubs}")).unwrap();
-        files
+        fs::write(dir.join("new.i"), tag.apply(&format!("{new_unit}{harness}{stubs}"))).unwrap();
+        assert!(cbmc::link(&tc, dir, &files, &tag, CAP).unwrap().is_some());
+        (files, tag)
     }
 
     #[test]
-    fn the_first_link_stops_at_its_time_limit() {
-        // The link that lists the outside functions counts against the
-        // function's time cap: past it, it stops and says so.
+    fn a_link_stops_at_its_time_limit() {
+        // It counts against the function's time cap: past it, it stops and
+        // says so.
         let dir = tempfile::tempdir().unwrap();
-        let files = lay_out(dir.path(), "return ext(a);", "return ext(a);");
+        let (files, tag) = lay_out(dir.path(), "return ext(a);", "return ext(a);");
         let tc = Toolchain::detect().unwrap();
-        assert_eq!(cbmc::undefined_functions(&tc, dir.path(), &files, Duration::from_millis(1)).unwrap(), None);
+        assert_eq!(cbmc::link(&tc, dir.path(), &files, &tag, Duration::from_millis(1)).unwrap(), None);
     }
 
     fn statuses(new_body: &str, old_body: &str) -> Vec<(String, Status)> {
         let dir = tempfile::tempdir().unwrap();
-        let files = lay_out(dir.path(), new_body, old_body);
+        let (_, tag) = lay_out(dir.path(), new_body, old_body);
         let tc = Toolchain::detect().unwrap();
-        let result = cbmc::run(&tc, dir.path(), &files, &Bounds::default(), Duration::from_secs(300)).unwrap();
+        let result = cbmc::run(&tc, dir.path(), &tag, &Bounds::default(), CAP).unwrap();
         assert!(!result.timed_out);
         let mut out: Vec<(String, Status)> = result
             .properties
@@ -363,9 +380,9 @@ mod linux {
     #[test]
     fn a_timeout_is_reported() {
         let dir = tempfile::tempdir().unwrap();
-        let files = lay_out(dir.path(), SAME, SAME);
+        let (_, tag) = lay_out(dir.path(), SAME, SAME);
         let tc = Toolchain::detect().unwrap();
-        let result = cbmc::run(&tc, dir.path(), &files, &Bounds::default(), Duration::from_millis(1)).unwrap();
+        let result = cbmc::run(&tc, dir.path(), &tag, &Bounds::default(), Duration::from_millis(1)).unwrap();
         assert!(result.timed_out);
         assert!(result.properties.is_empty());
     }

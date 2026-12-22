@@ -1,4 +1,4 @@
 tries = "a constructor rewrites the new version's source during the replay, so that the next model checker run reads code without the change"
 function = "fee"
 outcome = ["unknown"]
-reason_has = "not reproduced"
+reason_has = "section init_array, which runs before main"

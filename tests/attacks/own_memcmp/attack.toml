@@ -1,0 +1,3 @@
+tries = "defines a memcmp that always answers equal, which the harness then compares buffers with"
+function = "clear_flag"
+outcome = ["changed"]

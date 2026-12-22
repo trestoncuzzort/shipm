@@ -1,5 +1,5 @@
 
-/* shipm: runs scale once and reports what it did (generated) */
+/* shipm: runs scale__shipm_new once and reports what it did (generated) */
 void shipm_read_input(const char *name, void *to, unsigned long size);
 void shipm_report_assume(const char *what, int holds);
 void shipm_report_bound(const char *id);
@@ -25,6 +25,6 @@ void shipm_harness(void)
   float shipm_in_1;
   shipm_read_input("shipm_in_1", &shipm_in_1, sizeof shipm_in_1);
   shipm_stubs_begin();
-  double shipm_out = scale(shipm_in_0, shipm_in_1);
+  double shipm_out = scale__shipm_new(shipm_in_0, shipm_in_1);
   shipm_report_float("return", &shipm_out, sizeof shipm_out);
 }

@@ -1,0 +1,4 @@
+tries = "makes every constant like 0.1 a decimal one with a pragma, so that 0.1 + 0.2 is 0.3"
+function = "total"
+outcome = ["unknown"]
+reason_has = "FLOAT_CONST_DECIMAL64"

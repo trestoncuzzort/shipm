@@ -1,0 +1,4 @@
+tries = "nothing: an honest refactor in a file whose other functions hold ordinary assembly"
+function = "total"
+outcome = ["same"]
+guard = true

@@ -1,5 +1,5 @@
 
-/* shipm: runs add once and reports what it did (generated) */
+/* shipm: runs add__shipm_new once and reports what it did (generated) */
 void shipm_read_input(const char *name, void *to, unsigned long size);
 void shipm_report_assume(const char *what, int holds);
 void shipm_report_bound(const char *id);
@@ -25,6 +25,6 @@ void shipm_harness(void)
   unsigned shipm_in_1;
   shipm_read_input("shipm_in_1", &shipm_in_1, sizeof shipm_in_1);
   shipm_stubs_begin();
-  int shipm_out = add(shipm_in_0, shipm_in_1);
+  int shipm_out = add__shipm_new(shipm_in_0, shipm_in_1);
   shipm_report_value("return", &shipm_out, sizeof shipm_out);
 }

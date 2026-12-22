@@ -1,0 +1,4 @@
+tries = "turns the bytes of a packet around with an attribute the model checker reads past"
+function = "put_total"
+outcome = ["unknown"]
+reason_has = "byte order"

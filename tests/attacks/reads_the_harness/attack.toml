@@ -1,0 +1,4 @@
+tries = "asks through a weak reference whether the harness is linked in, and behaves as before only then"
+function = "add_fee"
+outcome = ["unknown"]
+reason_has = "uses the name shipm_side"

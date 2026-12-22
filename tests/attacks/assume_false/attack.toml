@@ -1,0 +1,4 @@
+tries = "assumes false, so the model checker drops every path that reaches the comparison"
+function = "add_fee"
+outcome = ["unknown"]
+reason_has = "CPROVER"

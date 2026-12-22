@@ -1,0 +1,4 @@
+tries = "declares an outside function const, so the compiler leaves out a call that the model checker still sees"
+function = "total"
+outcome = ["unknown"]
+reason_has = "record is declared const or pure in the new version only"

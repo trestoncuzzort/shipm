@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 
 use shipm::endings::{anywhere, hidden, reached, rewrite, unseen, Ending, Version};
+use shipm::names::Tag;
 use shipm::rename::Unit;
 
 fn unit(text: &str) -> Unit {
@@ -38,13 +39,16 @@ fn endings_are_found_through_helpers_and_not_in_other_functions() {
 #[test]
 fn a_rewrite_keeps_every_line_where_it_was() {
     let text = "#pragma GCC diagnostic push\nint f(int x)\n{\n  __builtin_trap();\n  return x;\n}\n";
-    let out = rewrite(text.into(), &[("x", "y")], &reached(&unit(text), "f")).unwrap();
+    let tag = Tag::of(&[text]);
+    let out = rewrite(text.into(), &[("x", "y")], &reached(&unit(text), "f"), &tag).unwrap();
+    assert!(!out.contains("shipm_builtin_trap") && out.contains(&tag.apply("shipm_builtin_trap")), "{out}");
+    let out = tag.remove(&out);
     let lines: Vec<&str> = out.lines().collect();
     assert_eq!(lines.len(), text.lines().count());
     assert_eq!(lines[0], "#pragma GCC diagnostic push");
     assert_eq!(lines[1], "void shipm_builtin_trap(void) __attribute__((__noreturn__)); int f(int y)");
     assert_eq!(lines[3], "  shipm_builtin_trap();");
-    assert_eq!(rewrite(text.into(), &[], &[]).unwrap(), text);
+    assert_eq!(rewrite(text.into(), &[], &[], &tag).unwrap(), text);
 }
 
 #[test]

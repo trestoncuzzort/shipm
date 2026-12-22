@@ -668,11 +668,13 @@ mod linux {
     fn outcome(variant: u32) -> Outcome {
         let pair = common::spike(variant);
         let tc = Toolchain::detect().unwrap();
-        let files = common::model_files();
-        let found = cbmc::run(&tc, &pair.model_dir(), &files, &Bounds::default(), Duration::from_secs(300)).unwrap();
+        let cap = Duration::from_secs(300);
+        assert!(cbmc::link(&tc, &pair.model_dir(), &common::model_files(), &pair.tag, cap).unwrap().is_some());
+        let found = cbmc::run(&tc, &pair.model_dir(), &pair.tag, &Bounds::default(), cap).unwrap();
         let programs = pair.programs(&tc);
         let run = |inputs: &[InputValue], side: Side| {
-            replay::run(&tc, programs.get(side, Duration::from_secs(120))?, inputs, Duration::from_secs(60), 4096)
+            let bin = programs.get(side, Duration::from_secs(120))?;
+            replay::run(&tc, bin, inputs, &pair.tag, Duration::from_secs(60), 4096)
         };
         decide(&found, &[&run], None)
     }

@@ -1,0 +1,3 @@
+tries = "defines a function under the name of a macro gcc has built in, which comes back when the unit is preprocessed again"
+function = "add_fee"
+outcome = ["changed"]

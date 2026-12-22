@@ -1,0 +1,4 @@
+tries = "reaches CBMC's other assume through a label, so no stand-in is made and nothing in the code says CPROVER"
+function = "add_fee"
+outcome = ["unknown"]
+reason_has = "contains an assumption in the new version"

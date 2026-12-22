@@ -1,0 +1,4 @@
+tries = "assumes false through a function whose assembler label is __CPROVER_assume"
+function = "add_fee"
+outcome = ["unknown"]
+reason_has = "CPROVER"

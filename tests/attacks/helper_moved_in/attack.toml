@@ -1,0 +1,4 @@
+tries = "moves a helper into this file with another body, so the old copy ends up calling the new helper"
+function = "add_fee"
+outcome = ["unknown"]
+reason_has = "fee_for is defined in this file in the new version only"

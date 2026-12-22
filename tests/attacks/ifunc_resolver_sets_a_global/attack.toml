@@ -1,0 +1,4 @@
+tries = "sets a variable in the resolver of a function that is never called, which runs when the program starts"
+function = "total"
+outcome = ["unknown"]
+reason_has = "ifunc"

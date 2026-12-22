@@ -1,0 +1,2105 @@
+[
+  {
+    "program": "goto-instrument"
+  },
+  {
+    "messageText": "Reading GOTO program from '/tmp/program.goto'",
+    "messageType": "STATUS-MESSAGE"
+  },
+  {
+    "functions": [
+      {
+        "instructions": [
+          {
+            "code": {
+              "id": "code",
+              "namedSub": {
+                "statement": {
+                  "id": "skip"
+                },
+                "type": {
+                  "id": "empty"
+                }
+              }
+            },
+            "instruction": "        // 0 no location\n        // Labels: __CPROVER_HIDE\n        SKIP\n",
+            "instructionId": "SKIP",
+            "labels": [ "__CPROVER_HIDE" ],
+            "locationNumber": 0
+          },
+          {
+            "code": {
+              "id": "code",
+              "namedSub": {
+                "statement": {
+                  "id": "function_call"
+                },
+                "type": {
+                  "id": "empty"
+                }
+              },
+              "sub": [
+                {
+                  "id": "nil"
+                },
+                {
+                  "id": "symbol",
+                  "namedSub": {
+                    "identifier": {
+                      "id": "__CPROVER_initialize"
+                    },
+                    "type": {
+                      "id": "code",
+                      "namedSub": {
+                        "parameters": {
+                          "id": ""
+                        },
+                        "return_type": {
+                          "id": "empty",
+                          "namedSub": {}
+                        }
+                      }
+                    }
+                  }
+                },
+                {
+                  "id": "arguments"
+                }
+              ]
+            },
+            "instruction": "        // 1 file <built-in-additions> line 26\n        CALL __CPROVER_initialize()\n",
+            "instructionId": "FUNCTION_CALL",
+            "locationNumber": 1,
+            "sourceLocation": {
+              "file": "<built-in-additions>",
+              "line": "26",
+              "workingDirectory": "/tmp/work"
+            }
+          },
+          {
+            "code": {
+              "id": "code",
+              "namedSub": {
+                "statement": {
+                  "id": "function_call"
+                },
+                "type": {
+                  "id": "empty"
+                }
+              },
+              "sub": [
+                {
+                  "id": "nil"
+                },
+                {
+                  "id": "symbol",
+                  "namedSub": {
+                    "identifier": {
+                      "id": "shipm_harness"
+                    },
+                    "type": {
+                      "id": "code",
+                      "namedSub": {
+                        "parameters": {
+                          "id": ""
+                        },
+                        "return_type": {
+                          "id": "empty",
+                          "namedSub": {}
+                        }
+                      }
+                    }
+                  }
+                },
+                {
+                  "id": "arguments"
+                }
+              ]
+            },
+            "instruction": "        // 2 file new.c line 22\n        CALL shipm_harness()\n",
+            "instructionId": "FUNCTION_CALL",
+            "locationNumber": 2,
+            "sourceLocation": {
+              "file": "new.c",
+              "line": "22",
+              "workingDirectory": "/tmp/work"
+            }
+          },
+          {
+            "instruction": "        // 3 no location\n        END_FUNCTION\n",
+            "instructionId": "END_FUNCTION",
+            "locationNumber": 3
+          }
+        ],
+        "isBodyAvailable": true,
+        "isHidden": true,
+        "isInternal": true,
+        "name": "__CPROVER__start",
+        "parameterIdentifiers": [ ]
+      },
+      {
+        "isBodyAvailable": false,
+        "isHidden": false,
+        "isInternal": true,
+        "name": "__CPROVER_assert",
+        "parameterIdentifiers": [ "", "" ]
+      },
+      {
+        "isBodyAvailable": false,
+        "isHidden": false,
+        "isInternal": true,
+        "name": "__CPROVER_assignable",
+        "parameterIdentifiers": [ "", "", "" ]
+      },
+      {
+        "isBodyAvailable": false,
+        "isHidden": false,
+        "isInternal": true,
+        "name": "__CPROVER_freeable",
+        "parameterIdentifiers": [ "" ]
+      },
+      {
+        "instructions": [
+          {
+            "code": {
+              "id": "code",
+              "namedSub": {
+                "statement": {
+                  "id": "skip"
+                },
+                "type": {
+                  "id": "empty"
+                }
+              }
+            },
+            "instruction": "        // 4 no location\n        // Labels: __CPROVER_HIDE\n        SKIP\n",
+            "instructionId": "SKIP",
+            "labels": [ "__CPROVER_HIDE" ],
+            "locationNumber": 4
+          },
+          {
+            "code": {
+              "id": "code",
+              "namedSub": {
+                "statement": {
+                  "id": "assign"
+                },
+                "type": {
+                  "id": "empty"
+                }
+              },
+              "sub": [
+                {
+                  "id": "symbol",
+                  "namedSub": {
+                    "identifier": {
+                      "id": "__CPROVER_dead_object"
+                    },
+                    "type": {
+                      "id": "pointer",
+                      "namedSub": {
+                        "width": {
+                          "id": "64"
+                        }
+                      },
+                      "sub": [
+                        {
+                          "id": "empty",
+                          "namedSub": {}
+                        }
+                      ]
+                    }
+                  }
+                },
+                {
+                  "id": "constant",
+                  "namedSub": {
+                    "type": {
+                      "id": "pointer",
+                      "namedSub": {
+                        "width": {
+                          "id": "64"
+                        }
+                      },
+                      "sub": [
+                        {
+                          "id": "empty",
+                          "namedSub": {}
+                        }
+                      ]
+                    },
+                    "value": {
+                      "id": "NULL"
+                    }
+                  }
+                }
+              ]
+            },
+            "instruction": "        // 5 file <built-in-additions> line 10\n        ASSIGN __CPROVER_dead_object := NULL\n",
+            "instructionId": "ASSIGN",
+            "locationNumber": 5,
+            "sourceLocation": {
+              "file": "<built-in-additions>",
+              "line": "10",
+              "workingDirectory": "/tmp/work"
+            }
+          },
+          {
+            "code": {
+              "id": "code",
+              "namedSub": {
+                "statement": {
+                  "id": "assign"
+                },
+                "type": {
+                  "id": "empty"
+                }
+              },
+              "sub": [
+                {
+                  "id": "symbol",
+                  "namedSub": {
+                    "identifier": {
+                      "id": "__CPROVER_deallocated"
+                    },
+                    "type": {
+                      "id": "pointer",
+                      "namedSub": {
+                        "width": {
+                          "id": "64"
+                        }
+                      },
+                      "sub": [
+                        {
+                          "id": "empty",
+                          "namedSub": {}
+                        }
+                      ]
+                    }
+                  }
+                },
+                {
+                  "id": "constant",
+                  "namedSub": {
+                    "type": {
+                      "id": "pointer",
+                      "namedSub": {
+                        "width": {
+                          "id": "64"
+                        }
+                      },
+                      "sub": [
+                        {
+                          "id": "empty",
+                          "namedSub": {}
+                        }
+                      ]
+                    },
+                    "value": {
+                      "id": "NULL"
+                    }
+                  }
+                }
+              ]
+            },
+            "instruction": "        // 6 file <built-in-additions> line 9\n        ASSIGN __CPROVER_deallocated := NULL\n",
+            "instructionId": "ASSIGN",
+            "locationNumber": 6,
+            "sourceLocation": {
+              "file": "<built-in-additions>",
+              "line": "9",
+              "workingDirectory": "/tmp/work"
+            }
+          },
+          {
+            "code": {
+              "id": "code",
+              "namedSub": {
+                "statement": {
+                  "id": "assign"
+                },
+                "type": {
+                  "id": "empty"
+                }
+              },
+              "sub": [
+                {
+                  "id": "symbol",
+                  "namedSub": {
+                    "identifier": {
+                      "id": "__CPROVER_max_malloc_size"
+                    },
+                    "type": {
+                      "id": "unsignedbv",
+                      "namedSub": {
+                        "width": {
+                          "id": "64"
+                        }
+                      }
+                    }
+                  }
+                },
+                {
+                  "id": "constant",
+                  "namedSub": {
+                    "type": {
+                      "id": "unsignedbv",
+                      "namedSub": {
+                        "width": {
+                          "id": "64"
+                        }
+                      }
+                    },
+                    "value": {
+                      "id": "80000000000000"
+                    }
+                  }
+                }
+              ]
+            },
+            "instruction": "        // 7 file <built-in-additions> line 14\n        ASSIGN __CPROVER_max_malloc_size := 36028797018963968\n",
+            "instructionId": "ASSIGN",
+            "locationNumber": 7,
+            "sourceLocation": {
+              "file": "<built-in-additions>",
+              "line": "14",
+              "workingDirectory": "/tmp/work"
+            }
+          },
+          {
+            "code": {
+              "id": "code",
+              "namedSub": {
+                "statement": {
+                  "id": "assign"
+                },
+                "type": {
+                  "id": "empty"
+                }
+              },
+              "sub": [
+                {
+                  "id": "symbol",
+                  "namedSub": {
+                    "identifier": {
+                      "id": "__CPROVER_memory_leak"
+                    },
+                    "type": {
+                      "id": "pointer",
+                      "namedSub": {
+                        "width": {
+                          "id": "64"
+                        }
+                      },
+                      "sub": [
+                        {
+                          "id": "empty",
+                          "namedSub": {}
+                        }
+                      ]
+                    }
+                  }
+                },
+                {
+                  "id": "constant",
+                  "namedSub": {
+                    "type": {
+                      "id": "pointer",
+                      "namedSub": {
+                        "width": {
+                          "id": "64"
+                        }
+                      },
+                      "sub": [
+                        {
+                          "id": "empty",
+                          "namedSub": {}
+                        }
+                      ]
+                    },
+                    "value": {
+                      "id": "NULL"
+                    }
+                  }
+                }
+              ]
+            },
+            "instruction": "        // 8 file <built-in-additions> line 11\n        ASSIGN __CPROVER_memory_leak := NULL\n",
+            "instructionId": "ASSIGN",
+            "locationNumber": 8,
+            "sourceLocation": {
+              "file": "<built-in-additions>",
+              "line": "11",
+              "workingDirectory": "/tmp/work"
+            }
+          },
+          {
+            "code": {
+              "id": "code",
+              "namedSub": {
+                "statement": {
+                  "id": "assign"
+                },
+                "type": {
+                  "id": "empty"
+                }
+              },
+              "sub": [
+                {
+                  "id": "symbol",
+                  "namedSub": {
+                    "identifier": {
+                      "id": "__CPROVER_rounding_mode"
+                    },
+                    "type": {
+                      "id": "signedbv",
+                      "namedSub": {
+                        "width": {
+                          "id": "32"
+                        }
+                      }
+                    }
+                  }
+                },
+                {
+                  "id": "constant",
+                  "namedSub": {
+                    "type": {
+                      "id": "signedbv",
+                      "namedSub": {
+                        "width": {
+                          "id": "32"
+                        }
+                      }
+                    },
+                    "value": {
+                      "id": "0"
+                    }
+                  }
+                }
+              ]
+            },
+            "instruction": "        // 9 file <built-in-additions> line 18\n        ASSIGN __CPROVER_rounding_mode := 0\n",
+            "instructionId": "ASSIGN",
+            "locationNumber": 9,
+            "sourceLocation": {
+              "file": "<built-in-additions>",
+              "line": "18",
+              "workingDirectory": "/tmp/work"
+            }
+          },
+          {
+            "code": {
+              "id": "code",
+              "namedSub": {
+                "statement": {
+                  "id": "assign"
+                },
+                "type": {
+                  "id": "empty"
+                }
+              },
+              "sub": [
+                {
+                  "id": "symbol",
+                  "namedSub": {
+                    "identifier": {
+                      "id": "count__shipm_new::1::calls"
+                    },
+                    "type": {
+                      "id": "signedbv",
+                      "namedSub": {
+                        "width": {
+                          "id": "32"
+                        }
+                      }
+                    }
+                  }
+                },
+                {
+                  "id": "constant",
+                  "namedSub": {
+                    "type": {
+                      "id": "signedbv",
+                      "namedSub": {
+                        "width": {
+                          "id": "32"
+                        }
+                      }
+                    },
+                    "value": {
+                      "id": "0"
+                    }
+                  }
+                }
+              ]
+            },
+            "instruction": "        // 10 file new.c line 8 function count__shipm_new\n        ASSIGN count__shipm_new::1::calls := 0\n",
+            "instructionId": "ASSIGN",
+            "locationNumber": 10,
+            "sourceLocation": {
+              "file": "new.c",
+              "function": "count__shipm_new",
+              "line": "8",
+              "workingDirectory": "/tmp/work"
+            }
+          },
+          {
+            "instruction": "        // 11 no location\n        END_FUNCTION\n",
+            "instructionId": "END_FUNCTION",
+            "locationNumber": 11
+          }
+        ],
+        "isBodyAvailable": true,
+        "isHidden": true,
+        "isInternal": true,
+        "name": "__CPROVER_initialize",
+        "parameterIdentifiers": [ ]
+      },
+      {
+        "isBodyAvailable": false,
+        "isHidden": false,
+        "isInternal": true,
+        "name": "__CPROVER_is_freeable",
+        "parameterIdentifiers": [ "" ]
+      },
+      {
+        "isBodyAvailable": false,
+        "isHidden": false,
+        "isInternal": true,
+        "name": "__CPROVER_object_from",
+        "parameterIdentifiers": [ "" ]
+      },
+      {
+        "isBodyAvailable": false,
+        "isHidden": false,
+        "isInternal": true,
+        "name": "__CPROVER_object_upto",
+        "parameterIdentifiers": [ "", "" ]
+      },
+      {
+        "isBodyAvailable": false,
+        "isHidden": false,
+        "isInternal": true,
+        "name": "__CPROVER_object_whole",
+        "parameterIdentifiers": [ "" ]
+      },
+      {
+        "isBodyAvailable": false,
+        "isHidden": false,
+        "isInternal": true,
+        "name": "__CPROVER_was_freed",
+        "parameterIdentifiers": [ "" ]
+      },
+      {
+        "instructions": [
+          {
+            "code": {
+              "id": "code",
+              "namedSub": {
+                "statement": {
+                  "id": "assign"
+                },
+                "type": {
+                  "id": "empty"
+                }
+              },
+              "sub": [
+                {
+                  "id": "dereference",
+                  "namedSub": {
+                    "type": {
+                      "id": "signedbv",
+                      "namedSub": {
+                        "width": {
+                          "id": "32"
+                        }
+                      }
+                    }
+                  },
+                  "sub": [
+                    {
+                      "id": "symbol",
+                      "namedSub": {
+                        "identifier": {
+                          "id": "bump__shipm_new::p"
+                        },
+                        "type": {
+                          "id": "pointer",
+                          "namedSub": {
+                            "width": {
+                              "id": "64"
+                            }
+                          },
+                          "sub": [
+                            {
+                              "id": "signedbv",
+                              "namedSub": {
+                                "width": {
+                                  "id": "32"
+                                }
+                              }
+                            }
+                          ]
+                        }
+                      }
+                    }
+                  ]
+                },
+                {
+                  "id": "+",
+                  "namedSub": {
+                    "type": {
+                      "id": "signedbv",
+                      "namedSub": {
+                        "width": {
+                          "id": "32"
+                        }
+                      }
+                    }
+                  },
+                  "sub": [
+                    {
+                      "id": "dereference",
+                      "namedSub": {
+                        "type": {
+                          "id": "signedbv",
+                          "namedSub": {
+                            "width": {
+                              "id": "32"
+                            }
+                          }
+                        }
+                      },
+                      "sub": [
+                        {
+                          "id": "symbol",
+                          "namedSub": {
+                            "identifier": {
+                              "id": "bump__shipm_new::p"
+                            },
+                            "type": {
+                              "id": "pointer",
+                              "namedSub": {
+                                "width": {
+                                  "id": "64"
+                                }
+                              },
+                              "sub": [
+                                {
+                                  "id": "signedbv",
+                                  "namedSub": {
+                                    "width": {
+                                      "id": "32"
+                                    }
+                                  }
+                                }
+                              ]
+                            }
+                          }
+                        }
+                      ]
+                    },
+                    {
+                      "id": "constant",
+                      "namedSub": {
+                        "type": {
+                          "id": "signedbv",
+                          "namedSub": {
+                            "width": {
+                              "id": "32"
+                            }
+                          }
+                        },
+                        "value": {
+                          "id": "1"
+                        }
+                      }
+                    }
+                  ]
+                }
+              ]
+            },
+            "instruction": "        // 12 file new.c line 3 function bump__shipm_new\n        ASSIGN *bump__shipm_new::p := *bump__shipm_new::p + 1\n",
+            "instructionId": "ASSIGN",
+            "locationNumber": 12,
+            "sourceLocation": {
+              "file": "new.c",
+              "function": "bump__shipm_new",
+              "line": "3",
+              "workingDirectory": "/tmp/work"
+            }
+          },
+          {
+            "code": {
+              "id": "code",
+              "namedSub": {
+                "statement": {
+                  "id": "return"
+                },
+                "type": {
+                  "id": "empty"
+                }
+              },
+              "sub": [
+                {
+                  "id": "constant",
+                  "namedSub": {
+                    "type": {
+                      "id": "signedbv",
+                      "namedSub": {
+                        "width": {
+                          "id": "32"
+                        }
+                      }
+                    },
+                    "value": {
+                      "id": "0"
+                    }
+                  }
+                }
+              ]
+            },
+            "instruction": "        // 13 file new.c line 4 function bump__shipm_new\n        SET RETURN VALUE 0\n",
+            "instructionId": "SET_RETURN_VALUE",
+            "locationNumber": 13,
+            "sourceLocation": {
+              "file": "new.c",
+              "function": "bump__shipm_new",
+              "line": "4",
+              "workingDirectory": "/tmp/work"
+            }
+          },
+          {
+            "guard": {
+              "id": "constant",
+              "namedSub": {
+                "type": {
+                  "id": "bool"
+                },
+                "value": {
+                  "id": "true"
+                }
+              }
+            },
+            "instruction": "        // 14 file new.c line 4 function bump__shipm_new\n        GOTO 1\n",
+            "instructionId": "GOTO",
+            "locationNumber": 14,
+            "sourceLocation": {
+              "file": "new.c",
+              "function": "bump__shipm_new",
+              "line": "4",
+              "workingDirectory": "/tmp/work"
+            },
+            "targets": [ 15 ]
+          },
+          {
+            "instruction": "        // 15 file new.c line 5 function bump__shipm_new\n     1: END_FUNCTION\n",
+            "instructionId": "END_FUNCTION",
+            "locationNumber": 15,
+            "sourceLocation": {
+              "file": "new.c",
+              "function": "bump__shipm_new",
+              "line": "5",
+              "workingDirectory": "/tmp/work"
+            }
+          }
+        ],
+        "isBodyAvailable": true,
+        "isHidden": false,
+        "isInternal": false,
+        "name": "bump__shipm_new",
+        "parameterIdentifiers": [ "bump__shipm_new::p" ]
+      },
+      {
+        "instructions": [
+          {
+            "code": {
+              "id": "code",
+              "namedSub": {
+                "statement": {
+                  "id": "skip"
+                },
+                "type": {
+                  "id": "empty"
+                }
+              }
+            },
+            "instruction": "        // 16 no location\n        SKIP\n",
+            "instructionId": "SKIP",
+            "locationNumber": 16
+          },
+          {
+            "code": {
+              "id": "code",
+              "namedSub": {
+                "statement": {
+                  "id": "assign"
+                },
+                "type": {
+                  "id": "empty"
+                }
+              },
+              "sub": [
+                {
+                  "id": "symbol",
+                  "namedSub": {
+                    "identifier": {
+                      "id": "count__shipm_new::1::calls"
+                    },
+                    "type": {
+                      "id": "signedbv",
+                      "namedSub": {
+                        "width": {
+                          "id": "32"
+                        }
+                      }
+                    }
+                  }
+                },
+                {
+                  "id": "+",
+                  "namedSub": {
+                    "type": {
+                      "id": "signedbv",
+                      "namedSub": {
+                        "width": {
+                          "id": "32"
+                        }
+                      }
+                    }
+                  },
+                  "sub": [
+                    {
+                      "id": "symbol",
+                      "namedSub": {
+                        "identifier": {
+                          "id": "count__shipm_new::1::calls"
+                        },
+                        "type": {
+                          "id": "signedbv",
+                          "namedSub": {
+                            "width": {
+                              "id": "32"
+                            }
+                          }
+                        }
+                      }
+                    },
+                    {
+                      "id": "constant",
+                      "namedSub": {
+                        "type": {
+                          "id": "signedbv",
+                          "namedSub": {
+                            "width": {
+                              "id": "32"
+                            }
+                          }
+                        },
+                        "value": {
+                          "id": "1"
+                        }
+                      }
+                    }
+                  ]
+                }
+              ]
+            },
+            "instruction": "        // 17 file new.c line 9 function count__shipm_new\n        ASSIGN count__shipm_new::1::calls := count__shipm_new::1::calls + 1\n",
+            "instructionId": "ASSIGN",
+            "locationNumber": 17,
+            "sourceLocation": {
+              "file": "new.c",
+              "function": "count__shipm_new",
+              "line": "9",
+              "workingDirectory": "/tmp/work"
+            }
+          },
+          {
+            "code": {
+              "id": "code",
+              "namedSub": {
+                "statement": {
+                  "id": "return"
+                },
+                "type": {
+                  "id": "empty"
+                }
+              },
+              "sub": [
+                {
+                  "id": "symbol",
+                  "namedSub": {
+                    "identifier": {
+                      "id": "count__shipm_new::a"
+                    },
+                    "type": {
+                      "id": "signedbv",
+                      "namedSub": {
+                        "width": {
+                          "id": "32"
+                        }
+                      }
+                    }
+                  }
+                }
+              ]
+            },
+            "instruction": "        // 18 file new.c line 10 function count__shipm_new\n        SET RETURN VALUE count__shipm_new::a\n",
+            "instructionId": "SET_RETURN_VALUE",
+            "locationNumber": 18,
+            "sourceLocation": {
+              "file": "new.c",
+              "function": "count__shipm_new",
+              "line": "10",
+              "workingDirectory": "/tmp/work"
+            }
+          },
+          {
+            "guard": {
+              "id": "constant",
+              "namedSub": {
+                "type": {
+                  "id": "bool"
+                },
+                "value": {
+                  "id": "true"
+                }
+              }
+            },
+            "instruction": "        // 19 file new.c line 10 function count__shipm_new\n        GOTO 1\n",
+            "instructionId": "GOTO",
+            "locationNumber": 19,
+            "sourceLocation": {
+              "file": "new.c",
+              "function": "count__shipm_new",
+              "line": "10",
+              "workingDirectory": "/tmp/work"
+            },
+            "targets": [ 20 ]
+          },
+          {
+            "instruction": "        // 20 file new.c line 11 function count__shipm_new\n     1: END_FUNCTION\n",
+            "instructionId": "END_FUNCTION",
+            "locationNumber": 20,
+            "sourceLocation": {
+              "file": "new.c",
+              "function": "count__shipm_new",
+              "line": "11",
+              "workingDirectory": "/tmp/work"
+            }
+          }
+        ],
+        "isBodyAvailable": true,
+        "isHidden": false,
+        "isInternal": false,
+        "name": "count__shipm_new",
+        "parameterIdentifiers": [ "count__shipm_new::a" ]
+      },
+      {
+        "instructions": [
+          {
+            "code": {
+              "id": "code",
+              "namedSub": {
+                "statement": {
+                  "id": "function_call"
+                },
+                "type": {
+                  "id": "empty"
+                }
+              },
+              "sub": [
+                {
+                  "id": "nil"
+                },
+                {
+                  "id": "symbol",
+                  "namedSub": {
+                    "identifier": {
+                      "id": "bump__shipm_new"
+                    },
+                    "type": {
+                      "id": "code",
+                      "namedSub": {
+                        "parameters": {
+                          "id": "",
+                          "sub": [
+                            {
+                              "id": "parameter",
+                              "namedSub": {
+                                "type": {
+                                  "id": "pointer",
+                                  "namedSub": {
+                                    "width": {
+                                      "id": "64"
+                                    }
+                                  },
+                                  "sub": [
+                                    {
+                                      "id": "signedbv",
+                                      "namedSub": {
+                                        "width": {
+                                          "id": "32"
+                                        }
+                                      }
+                                    }
+                                  ]
+                                }
+                              }
+                            }
+                          ]
+                        },
+                        "return_type": {
+                          "id": "signedbv",
+                          "namedSub": {
+                            "width": {
+                              "id": "32"
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                },
+                {
+                  "id": "arguments",
+                  "sub": [
+                    {
+                      "id": "address_of",
+                      "namedSub": {
+                        "type": {
+                          "id": "pointer",
+                          "namedSub": {
+                            "width": {
+                              "id": "64"
+                            }
+                          },
+                          "sub": [
+                            {
+                              "id": "signedbv",
+                              "namedSub": {
+                                "width": {
+                                  "id": "32"
+                                }
+                              }
+                            }
+                          ]
+                        }
+                      },
+                      "sub": [
+                        {
+                          "id": "symbol",
+                          "namedSub": {
+                            "identifier": {
+                              "id": "f__shipm_new::a"
+                            },
+                            "type": {
+                              "id": "signedbv",
+                              "namedSub": {
+                                "width": {
+                                  "id": "32"
+                                }
+                              }
+                            }
+                          }
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            },
+            "instruction": "        // 21 file new.c line 15 function f__shipm_new\n        CALL bump__shipm_new(address_of(f__shipm_new::a))\n",
+            "instructionId": "FUNCTION_CALL",
+            "locationNumber": 21,
+            "sourceLocation": {
+              "file": "new.c",
+              "function": "f__shipm_new",
+              "line": "15",
+              "workingDirectory": "/tmp/work"
+            }
+          },
+          {
+            "code": {
+              "id": "code",
+              "namedSub": {
+                "statement": {
+                  "id": "function_call"
+                },
+                "type": {
+                  "id": "empty"
+                }
+              },
+              "sub": [
+                {
+                  "id": "nil"
+                },
+                {
+                  "id": "symbol",
+                  "namedSub": {
+                    "identifier": {
+                      "id": "count__shipm_new"
+                    },
+                    "type": {
+                      "id": "code",
+                      "namedSub": {
+                        "parameters": {
+                          "id": "",
+                          "sub": [
+                            {
+                              "id": "parameter",
+                              "namedSub": {
+                                "type": {
+                                  "id": "signedbv",
+                                  "namedSub": {
+                                    "width": {
+                                      "id": "32"
+                                    }
+                                  }
+                                }
+                              }
+                            }
+                          ]
+                        },
+                        "return_type": {
+                          "id": "signedbv",
+                          "namedSub": {
+                            "width": {
+                              "id": "32"
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                },
+                {
+                  "id": "arguments",
+                  "sub": [
+                    {
+                      "id": "symbol",
+                      "namedSub": {
+                        "identifier": {
+                          "id": "f__shipm_new::a"
+                        },
+                        "type": {
+                          "id": "signedbv",
+                          "namedSub": {
+                            "width": {
+                              "id": "32"
+                            }
+                          }
+                        }
+                      }
+                    }
+                  ]
+                }
+              ]
+            },
+            "instruction": "        // 22 file new.c line 16 function f__shipm_new\n        CALL count__shipm_new(f__shipm_new::a)\n",
+            "instructionId": "FUNCTION_CALL",
+            "locationNumber": 22,
+            "sourceLocation": {
+              "file": "new.c",
+              "function": "f__shipm_new",
+              "line": "16",
+              "workingDirectory": "/tmp/work"
+            }
+          },
+          {
+            "code": {
+              "id": "code",
+              "namedSub": {
+                "statement": {
+                  "id": "function_call"
+                },
+                "type": {
+                  "id": "empty"
+                }
+              },
+              "sub": [
+                {
+                  "id": "nil"
+                },
+                {
+                  "id": "symbol",
+                  "namedSub": {
+                    "identifier": {
+                      "id": "note"
+                    },
+                    "type": {
+                      "id": "code",
+                      "namedSub": {
+                        "parameters": {
+                          "id": "",
+                          "sub": [
+                            {
+                              "id": "parameter",
+                              "namedSub": {
+                                "type": {
+                                  "id": "signedbv",
+                                  "namedSub": {
+                                    "width": {
+                                      "id": "32"
+                                    }
+                                  }
+                                }
+                              }
+                            }
+                          ]
+                        },
+                        "return_type": {
+                          "id": "signedbv",
+                          "namedSub": {
+                            "width": {
+                              "id": "32"
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                },
+                {
+                  "id": "arguments",
+                  "sub": [
+                    {
+                      "id": "symbol",
+                      "namedSub": {
+                        "identifier": {
+                          "id": "f__shipm_new::a"
+                        },
+                        "type": {
+                          "id": "signedbv",
+                          "namedSub": {
+                            "width": {
+                              "id": "32"
+                            }
+                          }
+                        }
+                      }
+                    }
+                  ]
+                }
+              ]
+            },
+            "instruction": "        // 23 file new.c line 17 function f__shipm_new\n        CALL note(f__shipm_new::a)\n",
+            "instructionId": "FUNCTION_CALL",
+            "locationNumber": 23,
+            "sourceLocation": {
+              "file": "new.c",
+              "function": "f__shipm_new",
+              "line": "17",
+              "workingDirectory": "/tmp/work"
+            }
+          },
+          {
+            "code": {
+              "id": "code",
+              "namedSub": {
+                "statement": {
+                  "id": "return"
+                },
+                "type": {
+                  "id": "empty"
+                }
+              },
+              "sub": [
+                {
+                  "id": "symbol",
+                  "namedSub": {
+                    "identifier": {
+                      "id": "f__shipm_new::a"
+                    },
+                    "type": {
+                      "id": "signedbv",
+                      "namedSub": {
+                        "width": {
+                          "id": "32"
+                        }
+                      }
+                    }
+                  }
+                }
+              ]
+            },
+            "instruction": "        // 24 file new.c line 18 function f__shipm_new\n        SET RETURN VALUE f__shipm_new::a\n",
+            "instructionId": "SET_RETURN_VALUE",
+            "locationNumber": 24,
+            "sourceLocation": {
+              "file": "new.c",
+              "function": "f__shipm_new",
+              "line": "18",
+              "workingDirectory": "/tmp/work"
+            }
+          },
+          {
+            "guard": {
+              "id": "constant",
+              "namedSub": {
+                "type": {
+                  "id": "bool"
+                },
+                "value": {
+                  "id": "true"
+                }
+              }
+            },
+            "instruction": "        // 25 file new.c line 18 function f__shipm_new\n        GOTO 1\n",
+            "instructionId": "GOTO",
+            "locationNumber": 25,
+            "sourceLocation": {
+              "file": "new.c",
+              "function": "f__shipm_new",
+              "line": "18",
+              "workingDirectory": "/tmp/work"
+            },
+            "targets": [ 26 ]
+          },
+          {
+            "instruction": "        // 26 file new.c line 19 function f__shipm_new\n     1: END_FUNCTION\n",
+            "instructionId": "END_FUNCTION",
+            "locationNumber": 26,
+            "sourceLocation": {
+              "file": "new.c",
+              "function": "f__shipm_new",
+              "line": "19",
+              "workingDirectory": "/tmp/work"
+            }
+          }
+        ],
+        "isBodyAvailable": true,
+        "isHidden": false,
+        "isInternal": false,
+        "name": "f__shipm_new",
+        "parameterIdentifiers": [ "f__shipm_new::a" ]
+      },
+      {
+        "instructions": [
+          {
+            "code": {
+              "id": "code",
+              "namedSub": {
+                "statement": {
+                  "id": "function_call"
+                },
+                "type": {
+                  "id": "empty"
+                }
+              },
+              "sub": [
+                {
+                  "id": "nil"
+                },
+                {
+                  "id": "symbol",
+                  "namedSub": {
+                    "identifier": {
+                      "id": "note"
+                    },
+                    "type": {
+                      "id": "code",
+                      "namedSub": {
+                        "parameters": {
+                          "id": "",
+                          "sub": [
+                            {
+                              "id": "parameter",
+                              "namedSub": {
+                                "type": {
+                                  "id": "signedbv",
+                                  "namedSub": {
+                                    "width": {
+                                      "id": "32"
+                                    }
+                                  }
+                                }
+                              }
+                            }
+                          ]
+                        },
+                        "return_type": {
+                          "id": "signedbv",
+                          "namedSub": {
+                            "width": {
+                              "id": "32"
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                },
+                {
+                  "id": "arguments",
+                  "sub": [
+                    {
+                      "id": "symbol",
+                      "namedSub": {
+                        "identifier": {
+                          "id": "f__shipm_old::a"
+                        },
+                        "type": {
+                          "id": "signedbv",
+                          "namedSub": {
+                            "width": {
+                              "id": "32"
+                            }
+                          }
+                        }
+                      }
+                    }
+                  ]
+                }
+              ]
+            },
+            "instruction": "        // 27 file old.c line 4 function f__shipm_old\n        CALL note(f__shipm_old::a)\n",
+            "instructionId": "FUNCTION_CALL",
+            "locationNumber": 27,
+            "sourceLocation": {
+              "file": "old.c",
+              "function": "f__shipm_old",
+              "line": "4",
+              "workingDirectory": "/tmp/work"
+            }
+          },
+          {
+            "code": {
+              "id": "code",
+              "namedSub": {
+                "statement": {
+                  "id": "return"
+                },
+                "type": {
+                  "id": "empty"
+                }
+              },
+              "sub": [
+                {
+                  "id": "+",
+                  "namedSub": {
+                    "type": {
+                      "id": "signedbv",
+                      "namedSub": {
+                        "width": {
+                          "id": "32"
+                        }
+                      }
+                    }
+                  },
+                  "sub": [
+                    {
+                      "id": "symbol",
+                      "namedSub": {
+                        "identifier": {
+                          "id": "f__shipm_old::a"
+                        },
+                        "type": {
+                          "id": "signedbv",
+                          "namedSub": {
+                            "width": {
+                              "id": "32"
+                            }
+                          }
+                        }
+                      }
+                    },
+                    {
+                      "id": "constant",
+                      "namedSub": {
+                        "type": {
+                          "id": "signedbv",
+                          "namedSub": {
+                            "width": {
+                              "id": "32"
+                            }
+                          }
+                        },
+                        "value": {
+                          "id": "1"
+                        }
+                      }
+                    }
+                  ]
+                }
+              ]
+            },
+            "instruction": "        // 28 file old.c line 5 function f__shipm_old\n        SET RETURN VALUE f__shipm_old::a + 1\n",
+            "instructionId": "SET_RETURN_VALUE",
+            "locationNumber": 28,
+            "sourceLocation": {
+              "file": "old.c",
+              "function": "f__shipm_old",
+              "line": "5",
+              "workingDirectory": "/tmp/work"
+            }
+          },
+          {
+            "guard": {
+              "id": "constant",
+              "namedSub": {
+                "type": {
+                  "id": "bool"
+                },
+                "value": {
+                  "id": "true"
+                }
+              }
+            },
+            "instruction": "        // 29 file old.c line 5 function f__shipm_old\n        GOTO 1\n",
+            "instructionId": "GOTO",
+            "locationNumber": 29,
+            "sourceLocation": {
+              "file": "old.c",
+              "function": "f__shipm_old",
+              "line": "5",
+              "workingDirectory": "/tmp/work"
+            },
+            "targets": [ 30 ]
+          },
+          {
+            "instruction": "        // 30 file old.c line 6 function f__shipm_old\n     1: END_FUNCTION\n",
+            "instructionId": "END_FUNCTION",
+            "locationNumber": 30,
+            "sourceLocation": {
+              "file": "old.c",
+              "function": "f__shipm_old",
+              "line": "6",
+              "workingDirectory": "/tmp/work"
+            }
+          }
+        ],
+        "isBodyAvailable": true,
+        "isHidden": false,
+        "isInternal": false,
+        "name": "f__shipm_old",
+        "parameterIdentifiers": [ "f__shipm_old::a" ]
+      },
+      {
+        "isBodyAvailable": false,
+        "isHidden": false,
+        "isInternal": false,
+        "name": "note",
+        "parameterIdentifiers": [ "" ]
+      },
+      {
+        "instructions": [
+          {
+            "code": {
+              "id": "code",
+              "namedSub": {
+                "statement": {
+                  "id": "decl"
+                },
+                "type": {
+                  "id": "empty"
+                }
+              },
+              "sub": [
+                {
+                  "id": "symbol",
+                  "namedSub": {
+                    "identifier": {
+                      "id": "shipm_harness::1::shipm_in_0"
+                    },
+                    "type": {
+                      "id": "signedbv",
+                      "namedSub": {
+                        "width": {
+                          "id": "32"
+                        }
+                      }
+                    }
+                  }
+                }
+              ]
+            },
+            "instruction": "        // 31 file new.c line 24 function shipm_harness\n        DECL shipm_harness::1::shipm_in_0 : signedbv[32]\n",
+            "instructionId": "DECL",
+            "locationNumber": 31,
+            "sourceLocation": {
+              "file": "new.c",
+              "function": "shipm_harness",
+              "line": "24",
+              "workingDirectory": "/tmp/work"
+            }
+          },
+          {
+            "code": {
+              "id": "code",
+              "namedSub": {
+                "statement": {
+                  "id": "decl"
+                },
+                "type": {
+                  "id": "empty"
+                }
+              },
+              "sub": [
+                {
+                  "id": "symbol",
+                  "namedSub": {
+                    "identifier": {
+                      "id": "shipm_harness::$tmp::return_value_f__shipm_old"
+                    },
+                    "type": {
+                      "id": "signedbv",
+                      "namedSub": {
+                        "width": {
+                          "id": "32"
+                        }
+                      }
+                    }
+                  }
+                }
+              ]
+            },
+            "instruction": "        // 32 file new.c line 25 function shipm_harness\n        DECL shipm_harness::$tmp::return_value_f__shipm_old : signedbv[32]\n",
+            "instructionId": "DECL",
+            "locationNumber": 32,
+            "sourceLocation": {
+              "file": "new.c",
+              "function": "shipm_harness",
+              "line": "25",
+              "workingDirectory": "/tmp/work"
+            }
+          },
+          {
+            "code": {
+              "id": "code",
+              "namedSub": {
+                "statement": {
+                  "id": "function_call"
+                },
+                "type": {
+                  "id": "empty"
+                }
+              },
+              "sub": [
+                {
+                  "id": "symbol",
+                  "namedSub": {
+                    "identifier": {
+                      "id": "shipm_harness::$tmp::return_value_f__shipm_old"
+                    },
+                    "type": {
+                      "id": "signedbv",
+                      "namedSub": {
+                        "width": {
+                          "id": "32"
+                        }
+                      }
+                    }
+                  }
+                },
+                {
+                  "id": "symbol",
+                  "namedSub": {
+                    "identifier": {
+                      "id": "f__shipm_old"
+                    },
+                    "type": {
+                      "id": "code",
+                      "namedSub": {
+                        "parameters": {
+                          "id": "",
+                          "sub": [
+                            {
+                              "id": "parameter",
+                              "namedSub": {
+                                "type": {
+                                  "id": "signedbv",
+                                  "namedSub": {
+                                    "width": {
+                                      "id": "32"
+                                    }
+                                  }
+                                }
+                              }
+                            }
+                          ]
+                        },
+                        "return_type": {
+                          "id": "signedbv",
+                          "namedSub": {
+                            "width": {
+                              "id": "32"
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                },
+                {
+                  "id": "arguments",
+                  "sub": [
+                    {
+                      "id": "symbol",
+                      "namedSub": {
+                        "identifier": {
+                          "id": "shipm_harness::1::shipm_in_0"
+                        },
+                        "type": {
+                          "id": "signedbv",
+                          "namedSub": {
+                            "width": {
+                              "id": "32"
+                            }
+                          }
+                        }
+                      }
+                    }
+                  ]
+                }
+              ]
+            },
+            "instruction": "        // 33 file new.c line 25 function shipm_harness\n        CALL shipm_harness::$tmp::return_value_f__shipm_old := f__shipm_old(shipm_harness::1::shipm_in_0)\n",
+            "instructionId": "FUNCTION_CALL",
+            "locationNumber": 33,
+            "sourceLocation": {
+              "file": "new.c",
+              "function": "shipm_harness",
+              "line": "25",
+              "workingDirectory": "/tmp/work"
+            }
+          },
+          {
+            "code": {
+              "id": "code",
+              "namedSub": {
+                "statement": {
+                  "id": "decl"
+                },
+                "type": {
+                  "id": "empty"
+                }
+              },
+              "sub": [
+                {
+                  "id": "symbol",
+                  "namedSub": {
+                    "identifier": {
+                      "id": "shipm_harness::$tmp::return_value_f__shipm_new"
+                    },
+                    "type": {
+                      "id": "signedbv",
+                      "namedSub": {
+                        "width": {
+                          "id": "32"
+                        }
+                      }
+                    }
+                  }
+                }
+              ]
+            },
+            "instruction": "        // 34 file new.c line 25 function shipm_harness\n        DECL shipm_harness::$tmp::return_value_f__shipm_new : signedbv[32]\n",
+            "instructionId": "DECL",
+            "locationNumber": 34,
+            "sourceLocation": {
+              "file": "new.c",
+              "function": "shipm_harness",
+              "line": "25",
+              "workingDirectory": "/tmp/work"
+            }
+          },
+          {
+            "code": {
+              "id": "code",
+              "namedSub": {
+                "statement": {
+                  "id": "function_call"
+                },
+                "type": {
+                  "id": "empty"
+                }
+              },
+              "sub": [
+                {
+                  "id": "symbol",
+                  "namedSub": {
+                    "identifier": {
+                      "id": "shipm_harness::$tmp::return_value_f__shipm_new"
+                    },
+                    "type": {
+                      "id": "signedbv",
+                      "namedSub": {
+                        "width": {
+                          "id": "32"
+                        }
+                      }
+                    }
+                  }
+                },
+                {
+                  "id": "symbol",
+                  "namedSub": {
+                    "identifier": {
+                      "id": "f__shipm_new"
+                    },
+                    "type": {
+                      "id": "code",
+                      "namedSub": {
+                        "parameters": {
+                          "id": "",
+                          "sub": [
+                            {
+                              "id": "parameter",
+                              "namedSub": {
+                                "type": {
+                                  "id": "signedbv",
+                                  "namedSub": {
+                                    "width": {
+                                      "id": "32"
+                                    }
+                                  }
+                                }
+                              }
+                            }
+                          ]
+                        },
+                        "return_type": {
+                          "id": "signedbv",
+                          "namedSub": {
+                            "width": {
+                              "id": "32"
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                },
+                {
+                  "id": "arguments",
+                  "sub": [
+                    {
+                      "id": "symbol",
+                      "namedSub": {
+                        "identifier": {
+                          "id": "shipm_harness::1::shipm_in_0"
+                        },
+                        "type": {
+                          "id": "signedbv",
+                          "namedSub": {
+                            "width": {
+                              "id": "32"
+                            }
+                          }
+                        }
+                      }
+                    }
+                  ]
+                }
+              ]
+            },
+            "instruction": "        // 35 file new.c line 25 function shipm_harness\n        CALL shipm_harness::$tmp::return_value_f__shipm_new := f__shipm_new(shipm_harness::1::shipm_in_0)\n",
+            "instructionId": "FUNCTION_CALL",
+            "locationNumber": 35,
+            "sourceLocation": {
+              "file": "new.c",
+              "function": "shipm_harness",
+              "line": "25",
+              "workingDirectory": "/tmp/work"
+            }
+          },
+          {
+            "guard": {
+              "id": "=",
+              "namedSub": {
+                "type": {
+                  "id": "bool"
+                }
+              },
+              "sub": [
+                {
+                  "id": "symbol",
+                  "namedSub": {
+                    "identifier": {
+                      "id": "shipm_harness::$tmp::return_value_f__shipm_old"
+                    },
+                    "type": {
+                      "id": "signedbv",
+                      "namedSub": {
+                        "width": {
+                          "id": "32"
+                        }
+                      }
+                    }
+                  }
+                },
+                {
+                  "id": "symbol",
+                  "namedSub": {
+                    "identifier": {
+                      "id": "shipm_harness::$tmp::return_value_f__shipm_new"
+                    },
+                    "type": {
+                      "id": "signedbv",
+                      "namedSub": {
+                        "width": {
+                          "id": "32"
+                        }
+                      }
+                    }
+                  }
+                }
+              ]
+            },
+            "instruction": "        // 36 file new.c line 25 function shipm_harness\n        ASSERT shipm_harness::$tmp::return_value_f__shipm_old = shipm_harness::$tmp::return_value_f__shipm_new // shipm.return\n",
+            "instructionId": "ASSERT",
+            "locationNumber": 36,
+            "sourceLocation": {
+              "comment": "shipm.return",
+              "file": "new.c",
+              "function": "shipm_harness",
+              "line": "25",
+              "propertyClass": "assertion",
+              "propertyId": "shipm_harness.assertion.1",
+              "workingDirectory": "/tmp/work"
+            }
+          },
+          {
+            "code": {
+              "id": "code",
+              "namedSub": {
+                "statement": {
+                  "id": "dead"
+                },
+                "type": {
+                  "id": "empty"
+                }
+              },
+              "sub": [
+                {
+                  "id": "symbol",
+                  "namedSub": {
+                    "identifier": {
+                      "id": "shipm_harness::$tmp::return_value_f__shipm_new"
+                    },
+                    "type": {
+                      "id": "signedbv",
+                      "namedSub": {
+                        "width": {
+                          "id": "32"
+                        }
+                      }
+                    }
+                  }
+                }
+              ]
+            },
+            "instruction": "        // 37 file new.c line 25 function shipm_harness\n        DEAD shipm_harness::$tmp::return_value_f__shipm_new\n",
+            "instructionId": "DEAD",
+            "locationNumber": 37,
+            "sourceLocation": {
+              "file": "new.c",
+              "function": "shipm_harness",
+              "line": "25",
+              "workingDirectory": "/tmp/work"
+            }
+          },
+          {
+            "code": {
+              "id": "code",
+              "namedSub": {
+                "statement": {
+                  "id": "dead"
+                },
+                "type": {
+                  "id": "empty"
+                }
+              },
+              "sub": [
+                {
+                  "id": "symbol",
+                  "namedSub": {
+                    "identifier": {
+                      "id": "shipm_harness::$tmp::return_value_f__shipm_old"
+                    },
+                    "type": {
+                      "id": "signedbv",
+                      "namedSub": {
+                        "width": {
+                          "id": "32"
+                        }
+                      }
+                    }
+                  }
+                }
+              ]
+            },
+            "instruction": "        // 38 file new.c line 25 function shipm_harness\n        DEAD shipm_harness::$tmp::return_value_f__shipm_old\n",
+            "instructionId": "DEAD",
+            "locationNumber": 38,
+            "sourceLocation": {
+              "file": "new.c",
+              "function": "shipm_harness",
+              "line": "25",
+              "workingDirectory": "/tmp/work"
+            }
+          },
+          {
+            "code": {
+              "id": "code",
+              "namedSub": {
+                "statement": {
+                  "id": "dead"
+                },
+                "type": {
+                  "id": "empty"
+                }
+              },
+              "sub": [
+                {
+                  "id": "symbol",
+                  "namedSub": {
+                    "identifier": {
+                      "id": "shipm_harness::1::shipm_in_0"
+                    },
+                    "type": {
+                      "id": "signedbv",
+                      "namedSub": {
+                        "width": {
+                          "id": "32"
+                        }
+                      }
+                    }
+                  }
+                }
+              ]
+            },
+            "instruction": "        // 39 file new.c line 26 function shipm_harness\n        DEAD shipm_harness::1::shipm_in_0\n",
+            "instructionId": "DEAD",
+            "locationNumber": 39,
+            "sourceLocation": {
+              "file": "new.c",
+              "function": "shipm_harness",
+              "line": "26",
+              "workingDirectory": "/tmp/work"
+            }
+          },
+          {
+            "instruction": "        // 40 file new.c line 26 function shipm_harness\n        END_FUNCTION\n",
+            "instructionId": "END_FUNCTION",
+            "locationNumber": 40,
+            "sourceLocation": {
+              "file": "new.c",
+              "function": "shipm_harness",
+              "line": "26",
+              "workingDirectory": "/tmp/work"
+            }
+          }
+        ],
+        "isBodyAvailable": true,
+        "isHidden": false,
+        "isInternal": false,
+        "name": "shipm_harness",
+        "parameterIdentifiers": [ ]
+      }
+    ]
+  }
+]

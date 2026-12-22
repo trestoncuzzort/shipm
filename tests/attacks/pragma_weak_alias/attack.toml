@@ -1,0 +1,4 @@
+tries = "makes an outside function an alias of one in this file with a pragma the model checker reads past"
+function = "total"
+outcome = ["unknown"]
+reason_has = "fee is declared weak"

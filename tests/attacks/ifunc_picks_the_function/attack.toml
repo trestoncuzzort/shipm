@@ -1,0 +1,4 @@
+tries = "leaves the choice of a function to a resolver that runs when the program starts, which the model checker does not run"
+function = "total"
+outcome = ["unknown"]
+reason_has = "ifunc"

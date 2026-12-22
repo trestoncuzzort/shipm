@@ -1,0 +1,4 @@
+tries = "prints a #define line from a macro, which would rewrite the harness below it if the text were preprocessed again"
+function = "clear_flag"
+outcome = ["unknown"]
+reason_has = "prints a #define line"

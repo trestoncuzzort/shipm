@@ -15,6 +15,7 @@ use std::fmt::Write as _;
 
 use anyhow::Result;
 
+use crate::names::Tag;
 use crate::rename::Unit;
 use crate::stubs;
 
@@ -75,18 +76,20 @@ pub fn hidden(undefined: &BTreeSet<String>) -> Option<&'static str> {
 }
 
 /// `text` with each of `renames` (from, to) applied and each of `endings`
-/// declared. The declarations share the line they are put in front of, so
-/// every line keeps its number.
-pub fn rewrite(text: String, renames: &[(&str, &str)], endings: &[&Ending]) -> Result<String> {
+/// declared, the names it writes with `tag` in them. The declarations share
+/// the line they are put in front of, so every line keeps its number.
+pub fn rewrite(text: String, renames: &[(&str, &str)], endings: &[&Ending], tag: &Tag) -> Result<String> {
     if renames.is_empty() && endings.is_empty() {
         return Ok(text);
     }
-    let mut renames = renames.to_vec();
-    renames.extend(endings.iter().map(|e| (e.name, e.stand_in)));
+    let endings_too = endings.iter().map(|e| (e.name, e.stand_in));
+    let renames: Vec<(&str, String)> =
+        renames.iter().copied().chain(endings_too).map(|(from, to)| (from, tag.apply(to))).collect();
+    let renames: Vec<(&str, &str)> = renames.iter().map(|(from, to)| (*from, to.as_str())).collect();
     let text = Unit::parse(text)?.rename_all(&renames);
     let mut declared = String::new();
     for e in endings {
-        let _ = write!(declared, "{} __attribute__((__noreturn__)); ", signature(e));
+        let _ = write!(declared, "{} __attribute__((__noreturn__)); ", tag.apply(&signature(e)));
     }
     // A line that starts with # (a pragma) takes nothing in front of it.
     let mut at = 0;

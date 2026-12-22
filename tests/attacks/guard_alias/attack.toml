@@ -1,0 +1,4 @@
+tries = "nothing: an honest change to a function that keeps an older name as an alias"
+function = "total"
+outcome = ["changed"]
+guard = true

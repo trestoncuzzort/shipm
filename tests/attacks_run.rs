@@ -264,9 +264,10 @@ fn change_that_does_not_read_as_c() {
 #[test]
 fn an_assembler_error_is_the_same_in_every_run() {
     let pr = PullRequest::on(&[("src/a.c", OLD_F)]);
-    pr.write("src/a.c", format!("__asm__(\".incbin \\\"/etc/passwd\\\"\");\n{NEW_F}"));
+    // In a function nothing calls: the audit refuses assembly anywhere else.
+    pr.write("src/a.c", format!("void g(void) {{ __asm__(\"no_such_instruction\"); }}\n{NEW_F}"));
     let first = pr.check();
-    assert!(first.reason("f").contains("/etc/passwd"), "{:#}", first.receipt);
+    assert!(first.reason("f").contains("no such instruction: `no_such_instruction'"), "{:#}", first.receipt);
     assert_eq!(first.receipt, pr.check_committed().receipt);
 }
 

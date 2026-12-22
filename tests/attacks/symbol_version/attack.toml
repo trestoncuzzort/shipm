@@ -1,0 +1,4 @@
+tries = "picks an older version of a library function with a .symver line, which the model checker leaves out"
+function = "total"
+outcome = ["unknown"]
+reason_has = "picks the version of fee"

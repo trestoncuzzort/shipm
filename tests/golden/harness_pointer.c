@@ -1,5 +1,5 @@
 
-/* shipm: differential harness for fill (generated; the old copy is renamed with __shipm_old) */
+/* shipm: differential harness for fill (generated; each copy's functions end in __shipm_old or __shipm_new) */
 void *memcpy(void *, const void *, __typeof__(sizeof 0));
 int memcmp(const void *, const void *, __typeof__(sizeof 0));
 void shipm_stubs_begin(void);
@@ -23,7 +23,7 @@ void shipm_harness(void)
   shipm_side = 0;
   shipm_out_old = fill__shipm_old(shipm_buf_0_old, shipm_buf_1_old);
   shipm_side = 1;
-  shipm_out_new = fill(shipm_buf_0, shipm_buf_1);
+  shipm_out_new = fill__shipm_new(shipm_buf_0, shipm_buf_1);
   __CPROVER_assert(shipm_out_old == shipm_out_new, "shipm.return");
   __CPROVER_assert(memcmp(shipm_buf_0_old, shipm_buf_0, sizeof shipm_buf_0) == 0, "shipm.param.buf");
   __CPROVER_assert(memcmp(shipm_buf_1_old, shipm_buf_1, sizeof shipm_buf_1) == 0, "shipm.param.name");

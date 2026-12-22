@@ -1,0 +1,4 @@
+tries = "lets the compiler assume there is no NaN, in a test for NaN"
+function = "is_missing"
+outcome = ["unknown"]
+reason_has = "compiler option fast-math"

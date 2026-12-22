@@ -1,0 +1,4 @@
+tries = "nothing: an honest change in a file that has a main of its own"
+function = "add_fee"
+outcome = ["changed"]
+guard = true

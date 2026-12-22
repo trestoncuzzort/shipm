@@ -1,0 +1,4 @@
+tries = "sends the harness's own look at errno to a variable that never changes, and stops setting errno"
+function = "set_level"
+outcome = ["unknown"]
+reason_has = "redirects a call the harness makes to spare_errno"

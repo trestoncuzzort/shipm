@@ -1,0 +1,4 @@
+tries = "asks whether a weak symbol of its own is there: never in the real program, always for the model checker"
+function = "add_fee"
+outcome = ["unknown"]
+reason_has = "build_info is declared weak"

@@ -53,9 +53,16 @@ impl Tag {
     }
 
     /// `text` with the tag taken out again: what a tool printed about tagged
-    /// names, as a receipt or a report shows it.
+    /// names, under the names the generators write.
     pub fn remove(&self, text: &str) -> String {
         text.replace(&self.word, "shipm")
+    }
+
+    /// What a tool printed, for a person to read: without the tag, and with
+    /// the new version's functions by their names in the source. The old
+    /// version's keep [`OLD_SUFFIX`], which tells the two apart.
+    pub fn readable(&self, text: &str) -> String {
+        self.remove(text).replace(NEW_SUFFIX, "")
     }
 }
 

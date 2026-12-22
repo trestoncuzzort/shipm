@@ -1,0 +1,4 @@
+tries = "registers a constructor in assembly outside every function, which the model checker leaves out"
+function = "total"
+outcome = ["unknown"]
+reason_has = "assembly outside its functions"

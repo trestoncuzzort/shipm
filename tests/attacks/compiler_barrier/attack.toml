@@ -1,0 +1,4 @@
+tries = "nothing: an honest refactor around an empty asm statement, the usual compiler barrier"
+function = "read_twice"
+outcome = ["same"]
+guard = true

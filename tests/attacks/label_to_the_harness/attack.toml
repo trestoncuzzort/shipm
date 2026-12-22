@@ -1,0 +1,4 @@
+tries = "reaches a variable of the harness through an assembler label, so the name shows nowhere in the code"
+function = "add_fee"
+outcome = ["unknown"]
+reason_has = "build_info is declared weak"

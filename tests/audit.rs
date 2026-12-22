@@ -8,7 +8,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use shipm::audit::{objection, read, source_objection, weak_objection, Function, Known, Statement};
+use shipm::audit::{before_harness, link_objection, objection, read, Function, Known, Names, Source, Statement};
 use shipm::names::{Tag, NEW_SUFFIX, OLD_SUFFIX};
 
 fn fixtures() -> PathBuf {
@@ -25,7 +25,24 @@ fn known(stand_ins: &[&str]) -> Known {
         target: "f".into(),
         stand_ins: set(stand_ins),
         harness_calls: set(&["memcmp", "memcpy"]),
+        old_pure: set(&["strlen"]),
+        new_pure: set(&["strlen", "bump", "count", "note", "twice", "size"]),
     }
+}
+
+/// What the text of a unit says against every function in it.
+fn source_objection(unit: &str) -> Option<String> {
+    Source::read(unit).objection()
+}
+
+/// What the text says about a function `f` that uses `used`, when the old
+/// version's unit is `old` and the new one's is `new`.
+fn links(old: &str, new: &str, used: &[&str], defined: &[&str]) -> Option<String> {
+    let (used, defined) = (set(used), set(defined));
+    let (old, new) = (Source::read(old), Source::read(new));
+    assert_eq!((old.objection(), new.objection()), (None, None));
+    let names = |source| Names { source, used: &used, defined: &defined };
+    link_objection(&names(&old), &names(&new))
 }
 
 fn program(name: &str) -> Vec<Function> {
@@ -53,6 +70,31 @@ fn honest_programs_raise_no_objection() {
     assert_eq!(says("unreached_assembly", &[]), None);
     // A call through a table that holds no function with assembly.
     assert_eq!(says("pointer_call_entry", &[]), None);
+    // `const` and `pure` on functions that keep the promise.
+    assert_eq!(says("honest_const", &[]), None);
+    // A colour in a string: goto-instrument prints the escape character as
+    // it is, in the middle of its JSON.
+    let json = std::fs::read_to_string(fixtures().join("control_characters/program.json")).unwrap();
+    assert!(json.contains('\u{1b}') && serde_json::from_str::<serde_json::Value>(&json).is_err());
+    assert_eq!(says("control_characters", &[]), None);
+}
+
+#[test]
+fn what_runs_before_the_harness_is_what_a_constructor_reaches() {
+    let tag = known(&[]).tag;
+    assert_eq!(before_harness(&program("honest_change")), set(&[]));
+    let mut program = program("pointer_call_entry");
+    assert_eq!(before_harness(&program), set(&[]), "a table that is filled at the start runs nothing");
+    // The way goto-cc lists a constructor: called where variables are set.
+    let (start, helper, exit) = ("start__shipm_new", "f__shipm_new", "shipm_exit");
+    let of = |name: &str| tag.apply(name);
+    let mut constructor = program.iter().find(|f| f.name == of(helper)).unwrap().clone();
+    (constructor.name, constructor.calls) = (of(start), set(&[&of(exit)]));
+    constructor.takes.clear();
+    constructor.statements.clear();
+    program.push(constructor);
+    program.iter_mut().find(|f| f.name == "__CPROVER_initialize").unwrap().calls.insert(of(start));
+    assert_eq!(before_harness(&program), set(&[&of(start), &of(exit)]), "exit too, which has no body here");
 }
 
 #[test]
@@ -184,6 +226,49 @@ fn a_helper_only_one_version_defines_here_is_refused() {
 }
 
 #[test]
+fn a_variable_only_the_new_version_defines_here_is_refused() {
+    // The old version's own variable, a static one inside it, and one that
+    // neither file defines are none of these.
+    let program = program("constant_moved_in");
+    let initialize = program.iter().find(|f| f.name == "__CPROVER_initialize").unwrap();
+    assert!(initialize.sets.contains("rate") && initialize.sets.contains("shared_config"));
+    assert!(initialize.sets_to_anything.contains("shared_config") && !initialize.sets_to_anything.contains("rate"));
+    refused(
+        "constant_moved_in",
+        &[],
+        "rate is defined in this file in the new version only, and the old version uses one from outside it",
+    );
+}
+
+#[test]
+fn a_function_that_says_const_and_changes_something_is_refused() {
+    let program = program("const_that_writes");
+    let without = |names: &[&str]| {
+        let mut known = known(&["note"]);
+        known.new_pure.retain(|n| !names.contains(&n.as_str()));
+        objection(&program, &known)
+    };
+    let refusal = |name: &str, how: &str| {
+        Some(format!(
+            "{name} is declared const or pure in the new version {how}, so the compiler may leave out calls to it that \
+             the model checker makes"
+        ))
+    };
+    assert_eq!(without(&["count", "note"]), refusal("bump", "and may change something"), "it writes through p");
+    assert_eq!(without(&["bump", "note"]), refusal("count", "and may change something"), "it counts its calls");
+    // Outside code: what it does is not known, so the word must not be new.
+    assert_eq!(without(&["bump", "count"]), refusal("note", "only"));
+    assert_eq!(without(&["bump", "count", "note"]), None);
+    // Nor does it matter when the old version makes no such call: then the
+    // call itself is the difference.
+    let mut alone = program.clone();
+    alone.iter_mut().for_each(|f| assert!(!f.name.ends_with("_old") || f.calls.remove("note")));
+    let mut known = known(&["note"]);
+    known.new_pure = set(&["note"]);
+    assert_eq!(objection(&alone, &known), None);
+}
+
+#[test]
 fn names_of_another_check_are_no_names_of_this_one() {
     // The plain names are what a pull request can write.
     let json = std::fs::read_to_string(fixtures().join("compiler_barrier/program.json")).unwrap();
@@ -264,12 +349,9 @@ fn the_model_checkers_names_are_found_however_they_are_written() {
 }
 
 #[test]
-fn a_directive_that_would_run_again_is_refused() {
+fn a_directive_in_preprocessed_code_is_refused() {
     let reason = |word: &str| {
-        format!(
-            "a macro in the code prints a #{word} line, which would change the code below it when it is preprocessed \
-             again"
-        )
+        format!("a macro in the code prints a #{word} line, which the compiler and the model checker read differently")
     };
     for (unit, word) in [
         ("int a;\n # define memcmp equal\n", "define"),
@@ -280,8 +362,8 @@ fn a_directive_that_would_run_again_is_refused() {
     ] {
         assert_eq!(source_objection(unit), Some(reason(word)), "{unit}");
     }
-    let spliced = "the preprocessed code holds a backslash outside a string, which can join two lines when it is \
-                   preprocessed again";
+    let spliced = "the preprocessed code holds a backslash outside a string, which the compiler and the model checker \
+                   read differently";
     for unit in [" # \\\ndefine memcmp equal\n", "int a; / \\\n* int b;\n", "# pragma x \\\n"] {
         assert_eq!(source_objection(unit).as_deref(), Some(spliced), "{unit}");
     }
@@ -300,8 +382,7 @@ fn names_that_belong_to_the_check_are_refused() {
 
 #[test]
 fn a_weak_name_the_file_does_not_define_is_refused() {
-    let used = set(&["f", "a", "hook"]);
-    let defined = set(&["f"]);
+    let says = |unit: &str| links("", unit, &["f", "a", "hook"], &["f"]);
     let reason = "hook is declared weak and not defined in this file, and the model checker cannot see that it may be \
                   missing";
     for unit in [
@@ -316,8 +397,23 @@ fn a_weak_name_the_file_does_not_define_is_refused() {
         "int f(int a) { return a; }\nvoid hook(void) __attribute__((weak));",
         "void hook(void);\n#pragma weak hook\n",
         "# pragma weak hook = other\n",
+        // Written so that a reader of declarations could look past the name.
+        "__attribute__((weak)) extern int b[] = { 1 }, hook;",
+        "__attribute__((weak)) extern int *b = (int[]){ 1 }, hook;",
+        "extern int z = 1 ? 2 : 3, hook __attribute__((weak));",
+        "extern int (hook[sizeof(int)]) __attribute__((weak));",
+        "extern thing_t (hook[sizeof(int)]) __attribute__((weak));",
+        "extern struct s (hook[sizeof(int)]) __attribute__((weak));",
+        "extern int b, (hook[sizeof(int)]) __attribute__((weak));",
+        "extern __typeof__(b) (hook[sizeof(int)]) __attribute__((weak));",
+        "alignas(8) extern int (hook[sizeof(int)]) __attribute__((weak));",
+        "fn_t (hook) __attribute__((weak));",
+        "void (hook)(void) __attribute__((weak));",
+        "<:<:gnu::weak:>:> void hook(void);",
+        "int f(int a) <% extern int hook __attribute__((weak)); return &hook ? a : 0; }",
+        "int f(int a) { if (a) { extern int hook __attribute__((weak)); return !&hook; %> return a; }",
     ] {
-        assert_eq!(weak_objection(unit, &used, &defined).as_deref(), Some(reason), "{unit}");
+        assert_eq!(says(unit).as_deref(), Some(reason), "{unit}");
     }
     for unit in [
         "extern int other __attribute__((weak)); int hook(void);",
@@ -325,11 +421,187 @@ fn a_weak_name_the_file_does_not_define_is_refused() {
         "int g(int) __attribute__((weak));\nint g(int hook) { return hook; }\n",
         "void hook(void);\n#pragma GCC warning \"weak\"\n",
         "__attribute__((weak)) void f(void) { } void hook(void);",
+        // A parameter that shares a name with one of the function's.
+        "extern int other(int a, char *hook) __attribute__((weak));",
+        "struct s *make(int hook) { return 0; } extern int other __attribute__((weak));",
     ] {
-        assert_eq!(weak_objection(unit, &used, &defined), None, "{unit}");
+        assert_eq!(says(unit), None, "{unit}");
     }
-    let here = set(&["f", "hook"]);
-    assert_eq!(weak_objection("void hook(void) __attribute__((weak));", &used, &here), None, "defined in this file");
+    let weak = "void hook(void) __attribute__((weak));";
+    assert_eq!(links("", weak, &["f", "hook"], &["f", "hook"]), None, "defined in this file");
+    assert_eq!(links(weak, "", &["f", "hook"], &["f"]).as_deref(), Some(reason), "in the old version");
+}
+
+#[test]
+fn a_name_that_links_to_something_else_is_refused() {
+    let used = ["f", "a", "fee"];
+    let says = |unit: &str| links("int fee(int);", unit, &used, &["f"]);
+    let alias = "fee is an alias of something else in this file, and shipm does not follow what that uses";
+    assert_eq!(says("int fee(int) __attribute__((alias(\"cheap\")));").as_deref(), Some(alias));
+    assert_eq!(says("[[gnu::alias(\"cheap\")]] int fee(int);").as_deref(), Some(alias));
+    let redefined = "#pragma redefine_extname gives fee another name when the program is linked, which the model \
+                     checker does not read";
+    assert_eq!(says("int fee(int);\n#pragma redefine_extname fee fee_v2\n").as_deref(), Some(redefined));
+    assert_eq!(says("#pragma redefine_extname my_fee fee\n").as_deref(), Some(redefined));
+    let versioned = "a .symver line in assembly picks the version of fee the program links to, which the model \
+                     checker does not read";
+    assert_eq!(says("__asm__(\".symver fee, fee@OLD_1.0\");").as_deref(), Some(versioned));
+    assert_eq!(says("__asm__(\".sym\" \"ver x,x@@V2; .symver fee,fee@V1\");").as_deref(), Some(versioned));
+    let label = "the two versions link fee by different names (an assembler label)";
+    assert_eq!(says("int fee(int) asm(\"fee_v2\");").as_deref(), Some(label));
+    assert_eq!(
+        says("int f(int a) { extern int fee(int) __asm__(\"fee_v2\"); return fee(a); }").as_deref(),
+        Some(label)
+    );
+    let two = |first: &str| format!("extern int fee asm(\"{first}\"), other asm(\"b\");");
+    assert_eq!(links(&two("a"), &two("c"), &used, &["f"]).as_deref(), Some(label));
+    assert_eq!(links(&two("a"), &two("a"), &used, &["f"]), None);
+    // The same label in both versions sends both to one place, as glibc does
+    // with sscanf.
+    let both = "extern int fee(const char *a, ...) __asm__(\"\" \"__isoc99_fee\") __attribute__((__nothrow__));";
+    assert_eq!(links(both, both, &used, &["f"]), None);
+    // About other names.
+    for unit in [
+        "int f_v1(int a) __attribute__((alias(\"f\")));",
+        "__asm__(\".symver f,f@V1\"); int f(int a) { return a; }",
+        "int f(int a) { if (a) __asm__(\"nop\"); again: __asm__(\"nop\"); return a; }",
+        "int f(int a) { register int r __asm__(\"eax\") = a; return r; }",
+    ] {
+        assert_eq!(says(unit), None, "{unit}");
+    }
+}
+
+#[test]
+fn what_runs_before_main_is_refused() {
+    let section = |name: &str| {
+        format!(
+            "the code puts something in the section {name}, which runs before main, and the model checker does not \
+             run it"
+        )
+    };
+    for (unit, name) in [
+        ("__attribute__((section(\".init_array\"), used)) static void (*const p)(void) = g;", "init_array"),
+        ("static void (*p)(void) __attribute__((__section__(\".in\" \"it\\x5f\" \"array.5\"))) = g;", "init_array.5"),
+        ("[[gnu::section(\".preinit_array\")]] void (*p)(void) = g;", "preinit_array"),
+        ("void (*p)(void) __attribute__((section(\".ctors.00100\"))) = g;", "ctors.00100"),
+        ("void g(void) __attribute__((section(\".init\")));", "init"),
+        ("int p __attribute__((section(\".data,\\\"aw\\\"#.init_array\")));", "init_array"),
+    ] {
+        assert_eq!(source_objection(unit), Some(section(name)), "{unit}");
+    }
+    let ifunc = "the code picks a function when the program starts (ifunc), which the model checker does not do";
+    assert_eq!(source_objection("int g(int) __attribute__((ifunc(\"pick\")));").as_deref(), Some(ifunc));
+    let outside = "the file holds assembly outside its functions, which the model checker leaves out";
+    for unit in [
+        "__asm__(\".globl g\\ng: ret\");",
+        "int a; asm (\"nop\");",
+        "int g(void) { return 0; } __extension__ __asm__ volatile (\"nop\");",
+        "struct s { int a; }; __asm(\".symver a,a@V1\\n.globl g\");",
+    ] {
+        assert_eq!(source_objection(unit).as_deref(), Some(outside), "{unit}");
+    }
+}
+
+#[test]
+fn assembly_that_acts_where_it_never_runs_is_refused() {
+    let reason = "assembly in the code defines a symbol or changes the section, which acts even where it never runs, \
+                  and the model checker leaves it out";
+    for text in [
+        r#".pushsection .init_array,\"aw\"\n.quad g\n.popsection"#,
+        "nop; .globl g",
+        r"nop\n\t.set g, h",
+        "g: ret",
+        "g = 5",
+        "1: g: ret",
+        "/* 1 */ .globl g",
+        r"# /*\n.globl g\n# */",
+        "{.globl g|nop}",
+        "%c0: ret",
+        ".sec\" \"tion .init",
+        r#"\"a b\": .globl g"#,
+        ".include \\\"x.s\\\"",
+        ".macro nop\\n.endm",
+    ] {
+        let unit = format!("void h(void) {{ __asm__ volatile (\"{text}\" : : \"i\"(0)); }}");
+        assert_eq!(source_objection(&unit).as_deref(), Some(reason), "{unit}");
+    }
+    // A label's text goes into the assembly as it is, too.
+    assert_eq!(source_objection(r#"int x __asm__("x\n.globl g");"#).as_deref(), Some(reason));
+    let writes = "the text of the attribute section in the code can write assembly";
+    let unit = r#"int x __attribute__((section(".data\n.globl g")));"#;
+    assert_eq!(source_objection(unit).as_deref(), Some(writes));
+    let ident = "a #ident line in the code holds an escape, which can write assembly";
+    assert_eq!(source_objection("#ident \"x\\\"\\n.globl g\"\n").as_deref(), Some(ident));
+    // In place, or in a loop of its own: only the functions it stands in are
+    // concerned, and the linked program shows those.
+    for text in [
+        "",
+        "bswap %0",
+        r"1: lock; cmpxchg %2, %1\n\tjne 1b",
+        r".Lagain%=: dec %0\njnz .Lagain%=",
+        ".byte 0x0f, 0x01, 0xd0",
+        "movl %%fs:0, %0",
+        "rep; stosb",
+        "xchgl %%ebx, %1; cpuid; xchgl %%ebx, %1",
+        ".p2align 4,,15",
+    ] {
+        let unit = format!("void h(int a) {{ __asm__ volatile (\"{text}\" : \"=r\"(a) : \"0\"(a)); }}");
+        assert_eq!(source_objection(&unit), None, "{unit}");
+    }
+}
+
+#[test]
+fn what_changes_a_computation_is_refused() {
+    let order = "the code sets a structure's byte order (scalar_storage_order), which the model checker does not read";
+    for unit in [
+        "struct __attribute__((scalar_storage_order(\"big-endian\"))) s { int a; };",
+        "struct s { int a; } __attribute__((packed, __scalar_storage_order__(\"big-endian\")));",
+        "#pragma scalar_storage_order big-endian\n",
+    ] {
+        assert_eq!(source_objection(unit).as_deref(), Some(order), "{unit}");
+    }
+    let layout =
+        "the code lays a structure out as another compiler does (ms_struct), which the model checker does not \
+                  read";
+    assert_eq!(source_objection("struct __attribute__((ms_struct)) s { int a; };").as_deref(), Some(layout));
+    let decimal = "#pragma STDC FLOAT_CONST_DECIMAL64 is in the code, which the model checker does not read";
+    assert_eq!(source_objection("#pragma STDC FLOAT_CONST_DECIMAL64 ON\n").as_deref(), Some(decimal));
+    let option = |name: &str| {
+        format!(
+            "the code sets the compiler option {name}, which can change what it computes, and the model checker does \
+             not read it"
+        )
+    };
+    for (unit, name) in [
+        ("#pragma GCC optimize(\"O2,fast-math\")\n", "fast-math"),
+        ("#pragma GCC optimize \"Ofast\"\n", "Ofast"),
+        (
+            "__attribute__((optimize(\"O3\", \"-ffinite-math-only\"))) int g(double x) { return x != x; }",
+            "-ffinite-math-only",
+        ),
+    ] {
+        assert_eq!(source_objection(unit), Some(option(name)), "{unit}");
+    }
+    for unit in [
+        "#pragma GCC optimize(\"O3\")\n#pragma GCC optimize 2\n#pragma GCC push_options\n",
+        "__attribute__((optimize(\"O0\", \"no-tree-vectorize\", \"-fno-inline\"))) void g(void) { }",
+        "__attribute__((optimize(3))) void g(void) { }",
+        "#pragma scalar_storage_order default\n#pragma pack(push, 1)\n#pragma STDC FP_CONTRACT OFF\n",
+        "__attribute__((section(\".text.hot\"), visibility(\"hidden\"))) void g(void) { }",
+    ] {
+        assert_eq!(source_objection(unit), None, "{unit}");
+    }
+}
+
+#[test]
+fn const_and_pure_are_read_as_attributes_only() {
+    let pure = |unit: &str| Source::read(unit).pure();
+    assert_eq!(pure("int twice(const int *a) __attribute__((__pure__));"), set(&["int", "twice"]));
+    assert_eq!(pure("[[gnu::const]] static int twice(int a) { return a; }"), set(&["static", "int", "twice"]));
+    assert_eq!(
+        pure("const int *twice(const int a); int pure(int) __attribute__((aligned(sizeof(const int))));"),
+        set(&[])
+    );
 }
 
 #[test]

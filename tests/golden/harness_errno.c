@@ -1,5 +1,5 @@
 
-/* shipm: differential harness for set_level (generated; the old copy is renamed with __shipm_old) */
+/* shipm: differential harness for set_level (generated; each copy's functions end in __shipm_old or __shipm_new) */
 void *memcpy(void *, const void *, __typeof__(sizeof 0));
 int memcmp(const void *, const void *, __typeof__(sizeof 0));
 void shipm_stubs_begin(void);
@@ -24,7 +24,7 @@ void shipm_harness(void)
   shipm_errno_old = *__errno_location();
   shipm_side = 1;
   *__errno_location() = shipm_init_errno;
-  shipm_out_new = set_level(shipm_in_0);
+  shipm_out_new = set_level__shipm_new(shipm_in_0);
   shipm_errno_new = *__errno_location();
   __CPROVER_assert(shipm_out_old == shipm_out_new, "shipm.return");
   __CPROVER_assert(shipm_errno_old == shipm_errno_new, "shipm.global.errno");

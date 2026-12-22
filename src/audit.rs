@@ -7,17 +7,21 @@
 //! string escape hides both. So after linking, `goto-instrument
 //! --show-goto-functions --json-ui` lists the program as CBMC sees it,
 //! [`read`] takes from it what the rules need, and [`objection`] says what is
-//! wrong with it. [`source_objection`] and [`weak_objection`] hold the rules
-//! about the code's text, for what leaves no trace in the linked program.
+//! wrong with it. [`Source`] and [`link_objection`] hold the rules about the
+//! code's text, for what leaves no trace in the linked program.
 //!
 //! An objection makes the function's outcome `unknown`. Nothing here can turn
 //! a result into `same`.
+
+mod source;
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{anyhow, bail, Context, Result};
 
 use crate::names::{Tag, NEW_SUFFIX, OLD_SUFFIX};
+
+pub use source::{link_objection, Names, Source};
 
 /// One function of the linked program.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,6 +34,15 @@ pub struct Function {
     pub calls: BTreeSet<String>,
     /// Functions it names as a value: a callback, an entry of a table.
     pub takes: BTreeSet<String>,
+    /// Variables outside every function that it names.
+    pub mentions: BTreeSet<String>,
+    /// Variables it assigns to, its own among them.
+    pub sets: BTreeSet<String>,
+    /// The ones of these it gives any value at all. That is how CBMC starts
+    /// a variable the program declares and does not define.
+    pub sets_to_anything: BTreeSet<String>,
+    /// It writes through a pointer.
+    pub stores: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,7 +69,53 @@ pub struct Known {
     pub stand_ins: BTreeSet<String>,
     /// Library functions the harness and the stand-ins call.
     pub harness_calls: BTreeSet<String>,
+    /// The names each version declares `const` or `pure` (see
+    /// [`Source::pure`]).
+    pub old_pure: BTreeSet<String>,
+    pub new_pure: BTreeSet<String>,
 }
+
+impl Known {
+    fn pure(&self, version: Version) -> &BTreeSet<String> {
+        match version {
+            Version::Old => &self.old_pure,
+            Version::New => &self.new_pure,
+        }
+    }
+}
+
+/// Library functions that change nothing, for a function that says the same
+/// of itself.
+const CHANGE_NOTHING: &[&str] = &[
+    "abs",
+    "isalnum",
+    "isalpha",
+    "isblank",
+    "iscntrl",
+    "isdigit",
+    "isgraph",
+    "islower",
+    "isprint",
+    "ispunct",
+    "isspace",
+    "isupper",
+    "isxdigit",
+    "labs",
+    "llabs",
+    "memchr",
+    "memcmp",
+    "strcasecmp",
+    "strchr",
+    "strcmp",
+    "strlen",
+    "strncasecmp",
+    "strncmp",
+    "strnlen",
+    "strrchr",
+    "strstr",
+    "tolower",
+    "toupper",
+];
 
 /// The two functions with a body that goto-cc writes itself.
 const GENERATED: &[&str] = &["__CPROVER__start", "__CPROVER_initialize"];
@@ -87,13 +146,13 @@ impl Version {
 }
 
 /// How the check named things, with its tag applied.
-struct Names {
+struct Given {
     old: String,
     new: String,
     harness: String,
 }
 
-impl Names {
+impl Given {
     fn suffix(&self, version: Version) -> &str {
         match version {
             Version::Old => &self.old,
@@ -114,7 +173,7 @@ impl Names {
 
 /// Why the outcome of checking this program would mean nothing, or `None`.
 pub fn objection(program: &[Function], known: &Known) -> Option<String> {
-    let names = Names {
+    let names = Given {
         old: known.tag.apply(OLD_SUFFIX),
         new: known.tag.apply(NEW_SUFFIX),
         harness: known.tag.apply("shipm_"),
@@ -154,6 +213,14 @@ pub fn objection(program: &[Function], known: &Known) -> Option<String> {
         }
     }
 
+    // Every variable starts with a value there; one that any value will do for
+    // is defined in neither file.
+    let initialize = by_name.get("__CPROVER_initialize");
+    let defined_here =
+        |v: &&String| initialize.is_some_and(|i| i.sets.contains(*v) && !i.sets_to_anything.contains(*v));
+    let calls = |version: Version, callee: &String| {
+        by_name.values().any(|f| f.name.ends_with(names.suffix(version)) && f.calls.contains(callee))
+    };
     let reached = reached(&by_name, &entry);
     for f in reached.iter().filter_map(|name| by_name.get(name)) {
         let Some((version, source)) = names.version(&f.name) else { continue };
@@ -166,19 +233,101 @@ pub fn objection(program: &[Function], known: &Known) -> Option<String> {
         }
         let other = version.other();
         let moved = |name: &&String| by_name.contains_key(format!("{name}{}", names.suffix(other)).as_str());
-        if let Some(callee) = f.calls.iter().chain(&f.takes).find(moved) {
+        // Every variable the old version's file defines carries its suffix.
+        let borrowed = |v: &&String| {
+            version == Version::Old
+                && defined_here(v)
+                && !(v.ends_with(&names.old) || v.starts_with(&names.harness) || v.starts_with("__CPROVER_"))
+        };
+        let callee = f.calls.iter().chain(&f.takes).find(moved);
+        if let Some(name) = callee.or_else(|| f.mentions.iter().find(borrowed)) {
             return Some(format!(
                 "{} is defined in this file in the {} version only, and the {} version uses one from outside it",
-                shown(callee),
+                shown(name),
                 other.word(),
                 version.word()
             ));
+        }
+        for callee in &f.calls {
+            let source = names.source(callee);
+            if !known.pure(version).contains(source) {
+                continue;
+            }
+            // The compiler may leave out a call to a function that says it
+            // changes nothing. For CBMC the word means nothing.
+            if names.version(callee).is_some() {
+                if changes_something(&by_name, callee, &names) {
+                    return Some(format!(
+                        "{} is declared const or pure in the {} version and may change something, so the compiler may \
+                         leave out calls to it that the model checker makes",
+                        shown(source),
+                        version.word()
+                    ));
+                }
+            } else if !known.pure(other).contains(source) && !CHANGE_NOTHING.contains(&source) && calls(other, callee) {
+                return Some(format!(
+                    "{} is declared const or pure in the {} version only, so the compiler may leave out calls to it \
+                     that the model checker makes",
+                    shown(source),
+                    version.word()
+                ));
+            }
         }
     }
     None
 }
 
-fn harness_may_call(callee: &str, known: &Known, names: &Names) -> bool {
+/// Whether a call to `start` can change anything but its own variables, or
+/// reaches code that cannot be read here.
+fn changes_something(by_name: &BTreeMap<&str, &Function>, start: &str, names: &Given) -> bool {
+    let lasting = by_name.get("__CPROVER_initialize").map(|f| &f.sets);
+    let mut queue = vec![start];
+    let mut seen = BTreeSet::new();
+    while let Some(name) = queue.pop() {
+        if !seen.insert(name) {
+            continue;
+        }
+        let Some(f) = by_name.get(name) else {
+            let harmless =
+                CHANGE_NOTHING.contains(&name) || ["__builtin_", "__CPROVER_"].iter().any(|p| name.starts_with(p));
+            if harmless {
+                continue;
+            }
+            return true;
+        };
+        let foreign = names.version(name).is_none();
+        let acts = |s: &Statement| !matches!(s, Statement::Assembly { barrier: true });
+        // The marks of `reach` are the check's own.
+        let theirs = |v: &&String| !v.starts_with(&names.harness);
+        let keeps = f.sets.iter().filter(theirs).any(|v| lasting.is_none_or(|l| l.contains(v)));
+        if foreign || f.stores || keeps || f.statements.iter().any(acts) {
+            return true;
+        }
+        queue.extend(f.calls.iter().map(String::as_str));
+    }
+    false
+}
+
+/// The functions that run before the harness: the constructors of either file
+/// and everything they reach, with a body or without. Empty when neither file
+/// has a constructor.
+pub fn before_harness(program: &[Function]) -> BTreeSet<String> {
+    let by_name: BTreeMap<&str, &Function> =
+        program.iter().filter(|f| f.has_body).map(|f| (f.name.as_str(), f)).collect();
+    let Some(initialize) = by_name.get("__CPROVER_initialize") else { return BTreeSet::new() };
+    let started: BTreeSet<&String> = initialize.calls.iter().collect();
+    let on_the_way = reached(&by_name, "").into_iter().filter_map(|name| by_name.get(name));
+    let named = on_the_way.flat_map(|f| f.calls.iter().chain(&f.takes));
+    started.into_iter().chain(named).cloned().collect()
+}
+
+/// The functions without a body: code outside both files, the C library, and
+/// CBMC's own.
+pub fn undefined(program: &[Function]) -> BTreeSet<String> {
+    program.iter().filter(|f| !f.has_body).map(|f| f.name.clone()).collect()
+}
+
+fn harness_may_call(callee: &str, known: &Known, names: &Given) -> bool {
     callee.starts_with(&names.harness)
         || callee.starts_with("__CPROVER_")
         || known.harness_calls.contains(callee)
@@ -256,7 +405,11 @@ pub fn read(json: &str) -> Result<Vec<Function>> {
     // A value is any symbol an instruction names, variables among them.
     let names: BTreeSet<String> = functions.iter().map(|f| f.name.clone()).collect();
     for f in &mut functions {
-        f.takes.retain(|name| names.contains(name));
+        let (takes, others) = std::mem::take(&mut f.takes).into_iter().partition(|name| names.contains(name));
+        f.takes = takes;
+        // `f::1::x` is a variable of a function, and `tag-s` a structure.
+        f.mentions = others;
+        f.mentions.retain(|name| !name.contains("::") && !name.starts_with("tag-"));
     }
     Ok(functions)
 }
@@ -283,6 +436,13 @@ struct Instruction {
     /// Whether the second operand has parts of its own: in an assembly
     /// statement, its outputs.
     has_outputs: bool,
+    /// The variable the first operand is, or is a part of: what an
+    /// assignment changes.
+    target: Option<String>,
+    /// The first operand is reached through a pointer.
+    through_pointer: bool,
+    /// Any value will do somewhere in it.
+    anything: bool,
 }
 
 impl Draft {
@@ -298,6 +458,15 @@ impl Draft {
                 let instruction = &mut self.instructions[*i];
                 if matches!(rest, [Key("code"), Key("sub"), Index(1), Key("sub"), Index(_), ..]) {
                     instruction.has_outputs = true;
+                }
+                if let ([Key("code"), Key("sub"), Index(0), target @ ..], Event::Text(id)) = (rest, &event) {
+                    // Down the first operands: `a.b[i]` is a part of `a`.
+                    let parts = target.chunks(2).take_while(|step| *step == [Key("sub"), Index(0)]).count();
+                    match &target[2 * parts..] {
+                        [Key("id")] if id == "dereference" => instruction.through_pointer = true,
+                        [Key("namedSub"), Key("identifier"), Key("id")] => instruction.target = Some(id.clone()),
+                        _ => {}
+                    }
                 }
                 match (rest, event) {
                     ([Key("instructionId")], Event::Text(id)) => instruction.id = Some(id),
@@ -315,6 +484,9 @@ impl Draft {
                     ([.., Key("namedSub"), Key("identifier"), Key("id")], Event::Text(id)) => {
                         self.symbols.insert(id);
                     }
+                    ([.., Key("namedSub"), Key("statement"), Key("id")], Event::Text(id)) if id == "nondet" => {
+                        instruction.anything = true;
+                    }
                     _ => {}
                 }
             }
@@ -330,8 +502,21 @@ impl Draft {
             statements: Vec::new(),
             calls: BTreeSet::new(),
             takes: self.symbols,
+            mentions: BTreeSet::new(),
+            sets: BTreeSet::new(),
+            sets_to_anything: BTreeSet::new(),
+            stores: false,
         };
         for i in self.instructions {
+            if matches!(i.id.as_deref(), Some("ASSIGN" | "FUNCTION_CALL")) {
+                f.stores |= i.through_pointer;
+                if let Some(target) = i.target.filter(|_| !i.through_pointer) {
+                    if i.anything {
+                        f.sets_to_anything.insert(target.clone());
+                    }
+                    f.sets.insert(target);
+                }
+            }
             match (i.id.as_deref(), i.statement.as_deref()) {
                 (None, _) => bail!("an instruction of {} has no kind", f.name),
                 (Some("ASSUME"), _) => f.statements.push(Statement::Assume),
@@ -390,7 +575,7 @@ fn walk<'a>(json: &'a str, visit: &mut dyn FnMut(&[Step<'a>], Event<'a>)) -> Res
             }
             Some(b'"') => {
                 let raw = at.string()?;
-                visit(&path, Event::Text(serde_json::from_str(raw)?));
+                visit(&path, Event::Text(decoded(raw)?));
             }
             _ => visit(&path, Event::Word(at.word()?)),
         }
@@ -413,6 +598,17 @@ fn walk<'a>(json: &'a str, visit: &mut dyn FnMut(&[Step<'a>], Event<'a>)) -> Res
             break;
         }
     }
+}
+
+/// The text a string stands for. goto-instrument escapes quotes, backslashes
+/// and `\n`, but prints any other control character of a C string as it is
+/// (`"\x1b[0m"`, a colour), which JSON does not allow.
+fn decoded(raw: &str) -> Result<String> {
+    if !raw.contains(|c: char| c < ' ') {
+        return Ok(serde_json::from_str(raw)?);
+    }
+    let escape = |c: char| if c < ' ' { format!("\\u{:04x}", c as u32) } else { c.to_string() };
+    Ok(serde_json::from_str(&raw.chars().map(escape).collect::<String>())?)
 }
 
 struct Cursor<'a> {
@@ -473,314 +669,4 @@ impl<'a> Cursor<'a> {
     fn error(&self, what: &str) -> anyhow::Error {
         anyhow!("{what} at byte {} of {}", self.at, self.text.len())
     }
-}
-
-/// Why the preprocessed text of a version cannot be checked, or `None`: what
-/// the linked program does not show. `#pragma CPROVER check disable` takes
-/// checks away before linking, and since goto-cc preprocesses the unit again
-/// with the harness below it, a `#define` that a macro printed rewrites the
-/// harness.
-pub fn source_objection(unit: &str) -> Option<String> {
-    // The strings that stand side by side here: C reads them as one.
-    let mut joined: Vec<u8> = Vec::new();
-    for token in Tokens::of(unit) {
-        match token {
-            Token::Text(text) => {
-                // Only what is new, and the few bytes a word could begin in:
-                // a table of text can be thousands of strings long.
-                let seen = joined.len().saturating_sub(b"CPROVER".len());
-                joined.extend(text);
-                if holds_cprover(&joined[seen..]) {
-                    return Some(CPROVER.into());
-                }
-            }
-            Token::Word(word) => {
-                if holds_cprover(word.as_bytes()) {
-                    return Some(CPROVER.into());
-                }
-                if word.to_ascii_lowercase().contains("shipm_") {
-                    return Some(format!(
-                        "the code uses the name {}, and names with shipm_ in them belong to the check",
-                        shown(&word)
-                    ));
-                }
-                if !["L", "u", "U", "u8"].contains(&word.as_str()) {
-                    joined.clear();
-                }
-            }
-            Token::Directive(line) => {
-                if let Some(why) = directive_objection(line) {
-                    return Some(why);
-                }
-            }
-            Token::Mark(b'\\') => return Some(STRAY_BACKSLASH.into()),
-            Token::Mark(_) | Token::Char => joined.clear(),
-        }
-    }
-    None
-}
-
-/// Why the preprocessed text of a version cannot be checked when the
-/// compared function uses the names in `used` and the unit defines those in
-/// `defined`, or `None`. The address of a weak symbol nobody defines is null
-/// in the real program and never null for CBMC, so `if (&symbol)` tells the
-/// two apart, whatever the symbol is called. Every name in a weak
-/// declaration counts, its parameters' too: telling them apart is where a
-/// hostile declaration would hide.
-pub fn weak_objection(unit: &str, used: &BTreeSet<String>, defined: &BTreeSet<String>) -> Option<String> {
-    let found = |words: &[String]| {
-        words.iter().find(|w| used.contains(*w) && !defined.contains(*w)).map(|name| {
-            format!(
-                "{} is declared weak and not defined in this file, and the model checker cannot see that it may be \
-                 missing",
-                shown(name)
-            )
-        })
-    };
-    // The declaration being read, and those around it: a structure's members
-    // stand inside the declaration that uses it.
-    let mut words: Vec<String> = Vec::new();
-    let mut around: Vec<(Vec<String>, usize)> = Vec::new();
-    let mut parens = 0usize;
-    for token in Tokens::of(unit) {
-        match token {
-            Token::Word(word) => words.push(word),
-            Token::Directive(line) => {
-                let line: Vec<String> = Tokens::of(&String::from_utf8_lossy(&line[1..]))
-                    .filter_map(|t| if let Token::Word(word) = t { Some(word) } else { None })
-                    .collect();
-                if line.iter().any(|w| w == "weak") {
-                    if let Some(why) = found(&line) {
-                        return Some(why);
-                    }
-                }
-            }
-            Token::Mark(b'(' | b'[') => parens += 1,
-            Token::Mark(b')' | b']') => parens = parens.saturating_sub(1),
-            Token::Mark(b';') => {
-                if is_weak(&words) {
-                    if let Some(why) = found(&words) {
-                        return Some(why);
-                    }
-                }
-                words.clear();
-            }
-            Token::Mark(b'{') => around.push((std::mem::take(&mut words), std::mem::take(&mut parens))),
-            Token::Mark(b'}') => {
-                (words, parens) = around.pop().unwrap_or_default();
-                // A function's body ends its definition without a semicolon.
-                let holds_type = words.iter().any(|w| ["struct", "union", "enum"].contains(&w.as_str()));
-                if parens == 0 && !holds_type {
-                    words.clear();
-                }
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
-/// Whether a declaration of these words gives something the attribute
-/// `weak`, and does not only name something so.
-fn is_weak(words: &[String]) -> bool {
-    let any = |of: &[&str]| words.iter().any(|w| of.contains(&w.as_str()));
-    any(&["weak", "__weak__", "weakref", "__weakref__"]) && any(&["__attribute__", "__attribute", "gnu", "__gnu__"])
-}
-
-enum Token<'a> {
-    /// An identifier, a keyword or a number, `\u0043` decoded.
-    Word(String),
-    /// What a string literal stands for.
-    Text(Vec<u8>),
-    /// A character literal.
-    Char,
-    /// A line that begins with `#`, whole.
-    Directive(&'a [u8]),
-    /// Any other byte.
-    Mark(u8),
-}
-
-/// The tokens of preprocessed C, as the compiler that reads it again sees
-/// them.
-struct Tokens<'a> {
-    bytes: &'a [u8],
-    at: usize,
-    line_start: bool,
-}
-
-impl<'a> Tokens<'a> {
-    fn of(unit: &'a str) -> Tokens<'a> {
-        Tokens { bytes: unit.as_bytes(), at: 0, line_start: true }
-    }
-
-    fn word(&mut self) -> String {
-        let mut word = Vec::new();
-        while let Some(&b) = self.bytes.get(self.at) {
-            if let Some((c, len)) = universal(&self.bytes[self.at..]) {
-                push_char(&mut word, c);
-                self.at += len;
-            } else if is_word(b) {
-                word.push(b);
-                self.at += 1;
-            } else {
-                break;
-            }
-        }
-        String::from_utf8_lossy(&word).into_owned()
-    }
-}
-
-impl<'a> Iterator for Tokens<'a> {
-    type Item = Token<'a>;
-
-    fn next(&mut self) -> Option<Token<'a>> {
-        loop {
-            let rest = &self.bytes[self.at..];
-            let b = *rest.first()?;
-            if b == b'\n' {
-                self.line_start = true;
-                self.at += 1;
-            } else if b.is_ascii_whitespace() || b == 0x0b {
-                self.at += 1;
-            } else if rest.starts_with(b"/*") {
-                self.at += find(&rest[2..], b"*/").map_or(rest.len(), |end| end + 4);
-            } else if rest.starts_with(b"//") {
-                self.at += line_len(rest);
-            } else if self.line_start && (b == b'#' || rest.starts_with(b"%:")) {
-                self.at += line_len(rest);
-                return Some(Token::Directive(&rest[..line_len(rest)]));
-            } else {
-                break;
-            }
-        }
-        self.line_start = false;
-        let rest = &self.bytes[self.at..];
-        let b = rest[0];
-        if b == b'"' || b == b'\'' {
-            let mut text = Vec::new();
-            self.at += literal(rest, b, &mut text);
-            return Some(if b == b'"' { Token::Text(text) } else { Token::Char });
-        }
-        if is_word(b) || universal(rest).is_some() {
-            return Some(Token::Word(self.word()));
-        }
-        self.at += 1;
-        Some(Token::Mark(b))
-    }
-}
-
-const CPROVER: &str = "the code holds the text CPROVER, written out or in escapes: with the model checker's own \
-                       names it can hide paths and turn checks off";
-
-const STRAY_BACKSLASH: &str = "the preprocessed code holds a backslash outside a string, which can join two lines \
-                               when it is preprocessed again";
-
-/// What is wrong with a line that begins with `#`. gcc leaves `#pragma` and
-/// `#ident` in preprocessed text; a macro can also print a line marker, which
-/// only moves positions. Any other directive would run a second time.
-fn directive_objection(line: &[u8]) -> Option<String> {
-    if holds_cprover(line) {
-        return Some(CPROVER.into());
-    }
-    if line.trim_ascii_end().ends_with(b"\\") {
-        return Some(STRAY_BACKSLASH.into());
-    }
-    let after = line.strip_prefix(b"#").or_else(|| line.strip_prefix(b"%:")).unwrap_or(line).trim_ascii_start();
-    let word = &after[..after.iter().take_while(|b| is_word(**b)).count()];
-    let harmless = matches!(word, b"pragma" | b"ident" | b"sccs") || word.iter().all(u8::is_ascii_digit);
-    let blank = after.is_empty();
-    (!blank && (!harmless || word.is_empty())).then(|| {
-        format!(
-            "a macro in the code prints a #{} line, which would change the code below it when it is preprocessed again",
-            shown(&String::from_utf8_lossy(word))
-        )
-    })
-}
-
-fn holds_cprover(text: &[u8]) -> bool {
-    find(text, b"CPROVER").is_some()
-}
-
-fn find(text: &[u8], what: &[u8]) -> Option<usize> {
-    text.windows(what.len()).position(|w| w == what)
-}
-
-fn line_len(rest: &[u8]) -> usize {
-    rest.iter().position(|b| *b == b'\n').unwrap_or(rest.len())
-}
-
-fn is_word(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b >= 0x80
-}
-
-/// Adds the bytes that the literal at the start of `rest` stands for to
-/// `out`, and gives its length in the source. A literal nobody closed ends
-/// with its line, as the compiler has it.
-fn literal(rest: &[u8], quote: u8, out: &mut Vec<u8>) -> usize {
-    let mut at = 1;
-    while let Some(&b) = rest.get(at) {
-        match b {
-            b'\n' => return at,
-            b'\\' => {
-                if let Some((c, len)) = universal(&rest[at..]) {
-                    push_char(out, c);
-                    at += len;
-                } else {
-                    at += escape(&rest[at..], out);
-                }
-            }
-            _ => {
-                at += 1;
-                if b == quote {
-                    return at;
-                }
-                out.push(b);
-            }
-        }
-    }
-    at
-}
-
-/// The byte that the escape at the start of `rest` stands for goes to `out`;
-/// gives the escape's length. A value past one byte keeps its low byte, as
-/// in gcc and goto-cc.
-fn escape(rest: &[u8], out: &mut Vec<u8>) -> usize {
-    let number = |digits: &[u8], base: u8| {
-        digits.iter().fold(0u8, |n, d| n.wrapping_mul(base).wrapping_add((*d as char).to_digit(16).unwrap_or(0) as u8))
-    };
-    match rest.get(1) {
-        Some(b'x') => {
-            let len = rest[2..].iter().take_while(|b| b.is_ascii_hexdigit()).count();
-            out.push(number(&rest[2..2 + len], 16));
-            2 + len
-        }
-        Some(b'0'..=b'7') => {
-            let len = rest[1..].iter().take(3).take_while(|b| (b'0'..=b'7').contains(*b)).count();
-            out.push(number(&rest[1..1 + len], 8));
-            1 + len
-        }
-        Some(b'\n') | None => 1,
-        // Every other escape is a quote, a backslash or a control character:
-        // what it stands for only has to break a word apart.
-        Some(_) => {
-            out.push(b'\\');
-            2
-        }
-    }
-}
-
-/// The character of a `\u0043` or `\U00000043` at the start of `rest`, and
-/// its length.
-fn universal(rest: &[u8]) -> Option<(char, usize)> {
-    let len = match rest {
-        [b'\\', b'u', ..] => 6,
-        [b'\\', b'U', ..] => 10,
-        _ => return None,
-    };
-    let digits = std::str::from_utf8(rest.get(2..len)?).ok().filter(|d| d.bytes().all(|b| b.is_ascii_hexdigit()))?;
-    Some((char::from_u32(u32::from_str_radix(digits, 16).ok()?)?, len))
-}
-
-fn push_char(out: &mut Vec<u8>, c: char) {
-    out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
 }

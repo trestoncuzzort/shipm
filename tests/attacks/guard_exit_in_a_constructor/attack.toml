@@ -1,0 +1,4 @@
+tries = "nothing: an honest refactoring in a file whose constructor may call exit, which the compared function never does"
+function = "total"
+outcome = ["same"]
+guard = true

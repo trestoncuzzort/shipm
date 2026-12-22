@@ -16,7 +16,7 @@ use std::fmt::Write as _;
 
 use crate::ctypes::{declare, global_kind, is_length_name, is_unsigned, unqualified, GlobalKind, Kind, Typedefs};
 use crate::model::{CFunction, Unsupported};
-use crate::rename::OLD_SUFFIX;
+use crate::names::{NEW_SUFFIX, OLD_SUFFIX};
 use crate::replay::Side;
 use crate::stubs::ERRNO;
 
@@ -38,6 +38,15 @@ impl Default for Bounds {
         Bounds { unwind: 17, buf_len: 8, max_calls: 8 }
     }
 }
+
+/// The library functions the model's text calls. An assembler label or an
+/// alias in the code under check must not send these elsewhere (see
+/// [`audit`](crate::audit)), so a new one belongs here too.
+pub const LIBRARY_CALLS: &[&str] = &["memcmp", "memcpy", ERRNO];
+
+/// The check at the front of a model that [`Plan::after_constructors`] made.
+/// It fails when the harness is reached, and must.
+pub const STARTED: &str = "shipm.started";
 
 /// A file-scope variable the function reaches, present in both units.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -159,6 +168,7 @@ pub struct Plan {
     /// `errno` is an input and a result, as a tracked global is.
     errno: bool,
     bounds: Bounds,
+    after_constructors: bool,
 }
 
 impl Plan {
@@ -230,7 +240,15 @@ impl Plan {
             tracked,
             errno: false,
             bounds: *bounds,
+            after_constructors: false,
         })
+    }
+
+    /// The same, for code with constructors. One that ends the program, or
+    /// loops past the bound, leaves nothing to compare, and every check of
+    /// the harness holds: the model then says whether it was reached at all.
+    pub fn after_constructors(self) -> Plan {
+        Plan { after_constructors: true, ..self }
     }
 
     /// The same, and with `errno` compared when `used`: it starts from one
@@ -298,7 +316,7 @@ impl Plan {
         s.push('\n');
         let _ = writeln!(
             s,
-            "/* shipm: differential harness for {} (generated; the old copy is renamed with {OLD_SUFFIX}) */",
+            "/* shipm: differential harness for {} (generated; each copy's functions end in {OLD_SUFFIX} or {NEW_SUFFIX}) */",
             self.name
         );
         let _ = writeln!(s, "void *memcpy(void *, const void *, {SIZE});");
@@ -322,6 +340,9 @@ impl Plan {
         }
 
         s.push_str("\nvoid shipm_harness(void)\n{\n");
+        if self.after_constructors {
+            let _ = writeln!(s, "  __CPROVER_assert(0, \"{STARTED}\");");
+        }
         for (k, arg) in self.args.iter().enumerate() {
             match arg {
                 Arg::Scalar { c_type, .. } => {
@@ -427,7 +448,7 @@ impl Plan {
     fn model_run(&self, s: &mut String, side: Side) {
         let (number, tag, suffix, buf_suffix) = match side {
             Side::Old => (0, "old", OLD_SUFFIX, "_old"),
-            Side::New => (1, "new", "", ""),
+            Side::New => (1, "new", NEW_SUFFIX, ""),
         };
         let _ = writeln!(s, "  shipm_side = {number};");
         let out = if self.returned.is_some() { format!("shipm_out_{tag} = ") } else { String::new() };
@@ -461,13 +482,16 @@ impl Plan {
     /// program that says what the old version does.
     pub fn replay(&self, side: Side) -> String {
         let n = self.bounds.buf_len;
-        let (suffix, defined): (&str, fn(&Global) -> bool) = match side {
-            Side::Old => (OLD_SUFFIX, |g| g.defined_in_old),
-            Side::New => ("", |g| g.defined_in_new),
+        // The old version's variables are renamed with its functions, for the
+        // model, where both versions' stand side by side.
+        let (function_suffix, suffix, defined): (&str, &str, fn(&Global) -> bool) = match side {
+            Side::Old => (OLD_SUFFIX, OLD_SUFFIX, |g| g.defined_in_old),
+            Side::New => (NEW_SUFFIX, "", |g| g.defined_in_new),
         };
         let mut s = String::new();
         s.push('\n');
-        let _ = writeln!(s, "/* shipm: runs {}{suffix} once and reports what it did (generated) */", self.name);
+        let _ =
+            writeln!(s, "/* shipm: runs {}{function_suffix} once and reports what it did (generated) */", self.name);
         s.push_str(RUNTIME_DECLARATIONS);
         for g in self.tracked.iter().filter(|g| !defined(g)) {
             let _ = writeln!(s, "__typeof__({0}{suffix}) {0}{suffix};", g.name);
@@ -521,7 +545,7 @@ impl Plan {
             false => ("", ""),
         };
         s.push_str(before);
-        let call = self.call(suffix, "");
+        let call = self.call(function_suffix, "");
         match &self.returned {
             Some(r) => {
                 let report = if r.float { "shipm_report_float" } else { "shipm_report_value" };

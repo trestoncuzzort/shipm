@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use shipm::cbmc::{parse_json, Property};
 use shipm::model::{InputValue, Part};
+use shipm::names::Tag;
 use shipm::origin::read_markers;
 use shipm::replay::{self, differences, Call, Difference, End, Programs, ReplayRun, Side};
 use shipm::tools::Toolchain;
@@ -26,15 +27,16 @@ fn input(name: &str, hex: &str) -> InputValue {
     InputValue { name: name.into(), bytes_hex: hex.into() }
 }
 
-fn run(tc: &Toolchain, programs: &Programs, inputs: &[InputValue], side: Side) -> ReplayRun {
-    replay::run(tc, programs.get(side, BUILD_CAP).unwrap(), inputs, Duration::from_secs(60), 4096).unwrap()
+fn run(tc: &Toolchain, pair: &common::Pair, programs: &Programs, inputs: &[InputValue], side: Side) -> ReplayRun {
+    let bin = programs.get(side, BUILD_CAP).unwrap();
+    replay::run(tc, bin, inputs, &pair.tag, Duration::from_secs(60), 4096).unwrap()
 }
 
 /// What each version of `pair` does on `inputs`: the old one, then the new.
 fn run_both(pair: &common::Pair, inputs: &[InputValue]) -> (ReplayRun, ReplayRun) {
     let tc = Toolchain::detect().unwrap();
     let programs = pair.programs(&tc);
-    (run(&tc, &programs, inputs, Side::Old), run(&tc, &programs, inputs, Side::New))
+    (run(&tc, pair, &programs, inputs, Side::Old), run(&tc, pair, &programs, inputs, Side::New))
 }
 
 fn returned(run: &ReplayRun) -> bool {
@@ -205,8 +207,10 @@ fn a_build_failure_names_the_compiler_error() {
     let tc = Toolchain::detect().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let unit = "int f(void) { return undeclared_name; }\n";
-    let err = replay::build(&tc, &dir.path().join("new"), Side::New, unit, BUILD_CAP).unwrap_err().to_string();
-    assert!(err.contains("undeclared_name"), "{err}");
+    let folder = dir.path().join("new");
+    let err = replay::build(&tc, &folder, Side::New, unit, &Tag::of(&[unit]), BUILD_CAP).unwrap_err().to_string();
+    assert!(err.contains("new.c:1: error: 'undeclared_name' undeclared"), "{err}");
+    assert!(!err.contains('|'), "the line is not quoted: a tagged name would show, or move what is under it: {err}");
 }
 
 /// What a run of the new version's program says stopped it.
@@ -260,10 +264,15 @@ fn a_link_error_reads_the_same_in_every_run() {
     // receipt.
     let tc = Toolchain::detect().unwrap();
     let dir = tempfile::tempdir().unwrap();
-    let unit = "int elsewhere(void);\nvoid shipm_harness(void) { elsewhere(); }\n";
-    let error = || replay::build(&tc, &dir.path().join("new"), Side::New, unit, BUILD_CAP).unwrap_err().to_string();
+    let unit = "int elsewhere(void);\nint f__shipm_new(void) { return elsewhere(); }\n\
+                void shipm_harness(void) { f__shipm_new(); }\n";
+    let tag = Tag::of(&[unit]);
+    let unit = tag.apply(unit);
+    let folder = dir.path().join("new");
+    let error = || replay::build(&tc, &folder, Side::New, &unit, &tag, BUILD_CAP).unwrap_err().to_string();
     let first = error();
     assert!(first.contains("<object>") && first.contains("undefined reference to `elsewhere'"), "{first}");
+    assert!(first.contains("in function `f':") && !first.contains("shipm_"), "names as the source has them: {first}");
     assert_eq!(first, error());
 }
 
@@ -304,7 +313,7 @@ fn a_replay_stops_at_its_memory_cap() {
     let tc = Toolchain::detect().unwrap();
     let programs = pair.programs(&tc);
     let bin = programs.get(Side::New, BUILD_CAP).unwrap();
-    let r = replay::run(&tc, bin, &[input("shipm_in_0", "00000000")], Duration::from_secs(60), 256).unwrap();
+    let r = replay::run(&tc, bin, &[input("shipm_in_0", "00000000")], &pair.tag, Duration::from_secs(60), 256).unwrap();
     assert_eq!(r.end, End::Cut("memory cap of 256 MB reached".into()), "running out of memory is no crash");
 }
 
@@ -316,7 +325,8 @@ fn a_replay_stops_at_its_time_cap() {
     let pair = common::pair_of(slow, slow, &[]);
     let programs = pair.programs(&tc);
     let bin = programs.get(Side::Old, BUILD_CAP).unwrap();
-    let r = replay::run(&tc, bin, &[input("shipm_in_0", "00000000")], Duration::from_millis(500), 4096).unwrap();
+    let r =
+        replay::run(&tc, bin, &[input("shipm_in_0", "00000000")], &pair.tag, Duration::from_millis(500), 4096).unwrap();
     assert_eq!(r.end, End::TimedOut(Duration::from_millis(500)));
     assert!(!r.is_settled() && !r.never_ended(), "half a second shows nothing about a function that may be slow");
     let full = ReplayRun { end: End::TimedOut(replay::HANG_AFTER), ..r };
@@ -332,7 +342,8 @@ fn a_program_that_never_calls_the_function_did_not_hang_in_it() {
     let pair = common::pair_of(unit, unit, &[]);
     let programs = pair.programs(&tc);
     let bin = programs.get(Side::New, BUILD_CAP).unwrap();
-    let r = replay::run(&tc, bin, &[input("shipm_in_0", "00000000")], Duration::from_millis(500), 4096).unwrap();
+    let r =
+        replay::run(&tc, bin, &[input("shipm_in_0", "00000000")], &pair.tag, Duration::from_millis(500), 4096).unwrap();
     assert_eq!(r.end, End::Cut("the function was not called within 500ms".into()));
 }
 
@@ -372,7 +383,7 @@ fn nothing_is_left_of_a_replay_that_was_stopped() {
     let inputs = [input("shipm_in_0", "00000000")];
     let (mut most, cap) = (0, Duration::from_secs(2));
     let r = std::thread::scope(|scope| {
-        let run = scope.spawn(|| replay::run(&tc, bin, &inputs, cap, 4096).unwrap());
+        let run = scope.spawn(|| replay::run(&tc, bin, &inputs, &pair.tag, cap, 4096).unwrap());
         while !run.is_finished() {
             most = most.max(processes_of(bin).iter().filter(|line| !line.contains("bwrap")).count());
             std::thread::sleep(Duration::from_millis(20));
@@ -444,7 +455,7 @@ fn a_program_leaves_nothing_behind_and_cannot_write_its_own_binary() {
         found
     };
     let before = snapshot();
-    let r = run(&tc, &programs, &[input("shipm_in_0", "00000000")], Side::New);
+    let r = run(&tc, &pair, &programs, &[input("shipm_in_0", "00000000")], Side::New);
     assert!(returned(&r), "{r:?}");
     assert_eq!(r.value("return"), Some("00000000"), "files made outside /tmp, or its own binary opened for writing");
     assert!(before == snapshot(), "the run changed a file of the check");

@@ -1,0 +1,4 @@
+tries = "declares a function const that writes through its argument: the compiler leaves the call out, the model checker makes it"
+function = "total"
+outcome = ["unknown"]
+reason_has = "add_fee is declared const or pure"

@@ -1,0 +1,4 @@
+tries = "calls the renamed old copy by its name when it is there, so both copies agree"
+function = "add_fee"
+outcome = ["unknown"]
+reason_has = "uses the name add_fee__shipm_old"

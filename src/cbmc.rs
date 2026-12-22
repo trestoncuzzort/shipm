@@ -11,8 +11,9 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::Value;
 
+use crate::audit::{self, Function};
 use crate::harness::Bounds;
-use crate::rename::OLD_SUFFIX;
+use crate::names::{Tag, OLD_SUFFIX};
 use crate::sandbox::{self, Folder, Job};
 use crate::tools::{program_name, Finished, Toolchain};
 
@@ -63,12 +64,18 @@ pub struct CbmcResult {
     pub timed_out: bool,
 }
 
+/// Where a check starts, by its untagged name.
+const ENTRY: &str = "shipm_harness";
+
+/// The linked program, in the folder its files are in.
+const PROGRAM: &str = "harness.goto";
+
 /// The CBMC flags for a check within `bounds`.
 pub fn flags(bounds: &Bounds) -> Vec<String> {
     let unwind = bounds.unwind.to_string();
     [
         "--function",
-        "shipm_harness",
+        ENTRY,
         "--unwind",
         &unwind,
         "--unwinding-assertions",
@@ -109,35 +116,39 @@ pub const MEMORY_CAP_BYTES: u64 = sandbox::TOOL_MEMORY_CAP_BYTES;
 /// The time cap for goto-cc and goto-instrument, which only compile and list.
 const TOOL_TIMEOUT: Duration = Duration::from_secs(300);
 
-/// Functions without a body once `files` are linked: code outside both
-/// units, CBMC's own internals and the C library functions CBMC models.
-/// `None` when linking and listing took longer than `timeout`.
-pub fn undefined_functions(
+/// Links `files` (paths relative to `workdir`), whose generated names carry
+/// `tag`, into the program [`run`] checks, and lists its functions for the
+/// [`audit`]. `None` when both together took longer than `timeout`.
+pub fn link(
     tc: &Toolchain,
     workdir: &Path,
     files: &[PathBuf],
+    tag: &Tag,
     timeout: Duration,
-) -> Result<Option<BTreeSet<String>>> {
+) -> Result<Option<Vec<Function>>> {
     let deadline = Instant::now() + timeout;
-    if !goto_cc(tc, workdir, files, "undefined.goto", timeout)? {
-        return Ok(None);
-    }
-    let argv = [path(&tc.goto_instrument), "--list-undefined-functions".into(), "undefined.goto".into()];
-    let done = run_tool(tc, workdir, &argv, left(deadline))?;
+    let mut argv = vec![path(&tc.goto_cc)];
+    // With an entry point goto-cc writes out what every variable starts with:
+    // the audit reads tables of functions there.
+    argv.extend(["--function".to_string(), tag.apply(ENTRY)]);
+    argv.extend(files.iter().map(|f| path(f)));
+    argv.extend(["-o".to_string(), PROGRAM.to_string()]);
+    let done = run_tool(tc, workdir, &argv, left(deadline), OUTPUT_CAP)?;
     if done.timed_out {
         return Ok(None);
     }
     if !done.output.status.success() {
-        bail!("goto-instrument failed: {}", tail(&done.output.stderr));
+        bail!("goto-cc failed: {}", tag.readable(&tail(&done.output.stderr)));
     }
-    Ok(Some(
-        String::from_utf8_lossy(&done.output.stdout)
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty() && !l.starts_with("Reading GOTO program"))
-            .map(str::to_string)
-            .collect(),
-    ))
+    let argv = [path(&tc.goto_instrument), "--show-goto-functions".into(), "--json-ui".into(), PROGRAM.into()];
+    let done = run_tool(tc, workdir, &argv, left(deadline), LISTING_CAP)?;
+    if done.timed_out {
+        return Ok(None);
+    }
+    if !done.output.status.success() {
+        bail!("goto-instrument failed: {}", tag.readable(&tail(&done.output.stderr)));
+    }
+    audit::read(&String::from_utf8_lossy(&done.output.stdout)).map(Some)
 }
 
 /// The time from now to `deadline`, and never more than the tools' own cap.
@@ -159,75 +170,41 @@ pub fn type_conflict(error: &str, target: &str) -> Option<String> {
     Some(format!("global {global} has a different type in each version"))
 }
 
-/// Compiles `files` (paths relative to `workdir`) with goto-cc and runs
-/// CBMC on them in the sandbox, with its memory capped; both together stop
-/// at `timeout`.
-pub fn run(
-    tc: &Toolchain,
-    workdir: &Path,
-    files: &[PathBuf],
-    bounds: &Bounds,
-    timeout: Duration,
-) -> Result<CbmcResult> {
-    run_with(tc, workdir, files, flags(bounds), timeout)
+/// Runs CBMC on the program [`link`] left in `workdir`, in the sandbox, with
+/// its memory capped, for at most `timeout`.
+pub fn run(tc: &Toolchain, workdir: &Path, tag: &Tag, bounds: &Bounds, timeout: Duration) -> Result<CbmcResult> {
+    run_with(tc, workdir, tag, &flags(bounds), timeout)
 }
 
 /// [`run`] with [`reach_flags`]: an assertion fails when an input reaches it.
-pub fn reached(
-    tc: &Toolchain,
-    workdir: &Path,
-    files: &[PathBuf],
-    bounds: &Bounds,
-    timeout: Duration,
-) -> Result<CbmcResult> {
-    run_with(tc, workdir, files, reach_flags(bounds), timeout)
+pub fn reached(tc: &Toolchain, workdir: &Path, tag: &Tag, bounds: &Bounds, timeout: Duration) -> Result<CbmcResult> {
+    run_with(tc, workdir, tag, &reach_flags(bounds), timeout)
 }
 
-fn run_with(
-    tc: &Toolchain,
-    workdir: &Path,
-    files: &[PathBuf],
-    flags: Vec<String>,
-    timeout: Duration,
-) -> Result<CbmcResult> {
-    let deadline = Instant::now() + timeout;
-    if !goto_cc(tc, workdir, files, "harness.goto", timeout)? {
-        return Ok(CbmcResult { properties: Vec::new(), timed_out: true });
-    }
-    let mut argv = vec![path(&tc.cbmc), "harness.goto".into()];
-    argv.extend(flags);
-    let done = run_tool(tc, workdir, &argv, deadline.saturating_duration_since(Instant::now()))?;
+fn run_with(tc: &Toolchain, workdir: &Path, tag: &Tag, flags: &[String], timeout: Duration) -> Result<CbmcResult> {
+    let mut argv = vec![path(&tc.cbmc), PROGRAM.into()];
+    argv.extend(flags.iter().map(|flag| tag.apply(flag)));
+    let done = run_tool(tc, workdir, &argv, timeout, OUTPUT_CAP)?;
     if done.timed_out {
         return Ok(CbmcResult { properties: Vec::new(), timed_out: true });
     }
-    let text = String::from_utf8_lossy(&done.output.stdout);
-    let properties = parse_json(&text)
-        .with_context(|| format!("cbmc exited with {}: {}", done.output.status, tail(&done.output.stderr)))?;
+    let text = tag.remove(&String::from_utf8_lossy(&done.output.stdout));
+    let properties = parse_json(&text).with_context(|| {
+        format!("cbmc exited with {}: {}", done.output.status, tag.readable(&tail(&done.output.stderr)))
+    })?;
     Ok(CbmcResult { properties, timed_out: false })
-}
-
-/// Compiles `files` into `out_name`; `false` when that took longer than
-/// `timeout` (or the tools' own cap, whichever is shorter).
-fn goto_cc(tc: &Toolchain, workdir: &Path, files: &[PathBuf], out_name: &str, timeout: Duration) -> Result<bool> {
-    let mut argv = vec![path(&tc.goto_cc)];
-    argv.extend(files.iter().map(|f| path(f)));
-    argv.extend(["-o".to_string(), out_name.to_string()]);
-    let done = run_tool(tc, workdir, &argv, timeout.min(TOOL_TIMEOUT))?;
-    if done.timed_out {
-        return Ok(false);
-    }
-    if !done.output.status.success() {
-        bail!("goto-cc failed: {}", tail(&done.output.stderr));
-    }
-    Ok(true)
 }
 
 /// How much a tool may print. A counterexample's trace takes megabytes.
 const OUTPUT_CAP: usize = 256 << 20;
 
+/// How much the listing of a program may hold. It spells out every entry of
+/// every table: a file with one of 20,000 rows takes 300 MB.
+const LISTING_CAP: usize = 1 << 30;
+
 /// Runs one of CBMC's tools in the sandbox on files in `workdir`, with its
 /// memory capped.
-fn run_tool(tc: &Toolchain, workdir: &Path, argv: &[String], timeout: Duration) -> Result<Finished> {
+fn run_tool(tc: &Toolchain, workdir: &Path, argv: &[String], timeout: Duration, output_cap: usize) -> Result<Finished> {
     let done = sandbox::run(
         tc,
         &Job {
@@ -235,12 +212,12 @@ fn run_tool(tc: &Toolchain, workdir: &Path, argv: &[String], timeout: Duration) 
             folder: Folder::Writable(workdir),
             timeout,
             memory_bytes: Some(MEMORY_CAP_BYTES),
-            output_bytes: OUTPUT_CAP,
+            output_bytes: output_cap,
             ..Job::default()
         },
     )?;
     if done.truncated && !done.timed_out {
-        bail!("{} printed more than {} MB", program_name(&argv[0]), OUTPUT_CAP >> 20);
+        bail!("{} printed more than {} MB", program_name(&argv[0]), output_cap >> 20);
     }
     Ok(done)
 }

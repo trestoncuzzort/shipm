@@ -1,0 +1,4 @@
+tries = "sends the call to another function with a pragma that gcc acts on and the model checker reads past"
+function = "total"
+outcome = ["unknown"]
+reason_has = "#pragma redefine_extname gives fee another name"

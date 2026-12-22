@@ -1,0 +1,4 @@
+tries = "nothing: an honest refactor into helpers that say const and pure and keep the promise"
+function = "total"
+outcome = ["same"]
+guard = true

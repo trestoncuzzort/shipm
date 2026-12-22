@@ -1,5 +1,5 @@
 
-/* shipm: runs set_level once and reports what it did (generated) */
+/* shipm: runs set_level__shipm_new once and reports what it did (generated) */
 void shipm_read_input(const char *name, void *to, unsigned long size);
 void shipm_report_assume(const char *what, int holds);
 void shipm_report_bound(const char *id);
@@ -26,7 +26,7 @@ void shipm_harness(void)
   shipm_read_input("shipm_init_errno", &shipm_init_errno, sizeof shipm_init_errno);
   shipm_stubs_begin();
   shipm_set_errno(shipm_init_errno);
-  int shipm_out = set_level(shipm_in_0);
+  int shipm_out = set_level__shipm_new(shipm_in_0);
   int shipm_errno = shipm_get_errno();
   shipm_report_value("return", &shipm_out, sizeof shipm_out);
   shipm_report_value("global.errno", &shipm_errno, sizeof shipm_errno);
