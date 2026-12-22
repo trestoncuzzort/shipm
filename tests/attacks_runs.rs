@@ -85,8 +85,7 @@ case "$*" in
   if [ -f "$here/pull-$n" ]; then mv "$here/pull-$n" "$here/pull"; fi
   if [ -f "$here/comments-$n" ]; then mv "$here/comments-$n" "$here/comments"; fi
   cat "$here/pull" ;;
-*/actions/runs/500) jq .workflow_run "$here/event" ;;
-*/actions/runs/501) cat "$here/run-501" ;;
+*/actions/runs/500|*/actions/runs/501) cat "$here/run-${*##*/}" ;;
 */compare/*)
   range=${*##*/compare/} range=${range%%\?*}
   # The branch by its name is its newest commit.
@@ -152,6 +151,7 @@ fn left_by(number: u64, merge: &str, receipt: &Receipt, prepare: impl Fn(&Path))
     let base = |sha: &str| json!({"merge_base_commit": {"sha": sha}, "files": [{"filename": "src/ring.c"}]});
     let artifact = json!({"id": 31, "name": RECEIPT, "size_in_bytes": 9, "expired": false});
     for (name, value) in [
+        ("run-500", event["workflow_run"].clone()),
         ("event", event),
         ("pull", pull(HEAD)),
         ("pull-of-8", second()),
@@ -202,6 +202,25 @@ fn a_pull_request_that_is_behind_keeps_its_result() {
     assert!(body.contains(RESULT), "{log}{body}");
 }
 
+/// `main` as it is once its check was mended, after pull request 7 had a run:
+/// `STARTED` merges 7 into `EARLIER`, whose workflows are the old ones.
+fn mended(at: &Path) {
+    let write = |name: &str, value: Value| fs::write(at.join(name), value.to_string()).unwrap();
+    // Nobody has pushed to 7, so GitHub has its base as it was then.
+    let mut pull = pull(HEAD);
+    pull["base"]["sha"] = json!(EARLIER);
+    write("pull", pull);
+    write(&format!("commit-{STARTED}"), json!({"parents": [{"sha": EARLIER}, {"sha": HEAD}]}));
+    for to in [HEAD, MAIN] {
+        let shared = json!({"merge_base_commit": {"sha": EARLIER}, "files": [{"filename": "src/ring.c"}]});
+        write(&format!("compare-{EARLIER}...{to}"), shared);
+    }
+    // The pull request's own commit has no part in it.
+    for of in [STARTED, EARLIER, HEAD] {
+        write(&format!("tree-{of}"), other_github());
+    }
+}
+
 /// Attack: with no second pull request at all. Open 7 while the `shipm.yml` of
 /// `main` still has the weak check. The run waits for a maintainer's approval,
 /// as a first one from a fork does, or a maintainer runs it again; either can
@@ -209,26 +228,41 @@ fn a_pull_request_that_is_behind_keeps_its_result() {
 /// `main` has been mended meanwhile.
 #[test]
 fn a_run_from_before_the_check_was_mended_leaves_no_result() {
-    // The receipt can name the merge of today, or the one the run started
-    // from: nobody has pushed to 7, so GitHub has its base as it was then.
+    // The receipt can name the merge of today, or the one the run started from.
     for (old, new) in [(MAIN, INTO_MAIN), (EARLIER, STARTED)] {
-        let (body, log) = left_by(7, STARTED, &receipt(old, new), |at| {
-            let write = |name: &str, value: Value| fs::write(at.join(name), value.to_string()).unwrap();
-            let mut pull = pull(HEAD);
-            pull["base"]["sha"] = json!(EARLIER);
-            write("pull", pull);
-            write(&format!("commit-{STARTED}"), json!({"parents": [{"sha": EARLIER}, {"sha": HEAD}]}));
-            for to in [HEAD, MAIN] {
-                let shared = json!({"merge_base_commit": {"sha": EARLIER}, "files": [{"filename": "src/ring.c"}]});
-                write(&format!("compare-{EARLIER}...{to}"), shared);
-            }
-            // The pull request's own commit has no part in it.
-            for of in [STARTED, EARLIER, HEAD] {
-                write(&format!("tree-{of}"), other_github());
-            }
-        });
+        let (body, log) = left_by(7, STARTED, &receipt(old, new), mended);
         assert!(body.contains(OLD_FILES) && !body.contains(RESULT), "from {old}: {log}{body}");
     }
+}
+
+/// Attack: the same, but the run ended before `main` was mended, and its
+/// made-up result was posted. A maintainer runs the check of 7 again to be
+/// sure, or an edit of the title starts one more run from the old merge. That
+/// is refused, and must not leave the made-up result as if it confirmed it.
+#[test]
+fn a_run_refused_for_its_old_files_takes_back_the_result_from_them() {
+    let after = |refused: (u64, u64), result: u64| {
+        left_by(7, STARTED, &receipt(EARLIER, STARTED), |at| {
+            mended(at);
+            let mut event: Value = serde_json::from_slice(&fs::read(at.join("event")).unwrap()).unwrap();
+            for run in [500, 501] {
+                event["workflow_run"]["id"] = json!(run);
+                fs::write(at.join(format!("run-{run}")), event["workflow_run"].to_string()).unwrap();
+            }
+            (event["workflow_run"]["id"], event["workflow_run"]["run_attempt"]) = (json!(refused.0), json!(refused.1));
+            fs::write(at.join("event"), event.to_string()).unwrap();
+            let user = json!({"login": "github-actions[bot]", "type": "Bot"});
+            let body = format!("<!-- shipm-comment run={result} attempt=1 head={HEAD} target={TARGET} -->\n{RESULT}");
+            fs::write(at.join("comments"), json!([{"id": 90, "user": user, "body": body}]).to_string()).unwrap();
+        })
+    };
+    for refused in [(500, 2), (501, 1)] {
+        let (body, log) = after(refused, 500);
+        assert!(body.contains(OLD_FILES) && !body.contains(RESULT), "{refused:?}: {log}{body}");
+    }
+    // About the result of a newer run, an old one that is started again says nothing.
+    let (body, log) = after((500, 2), 501);
+    assert!(log.contains("the target branch has other workflows since") && body.contains(RESULT), "{log}{body}");
 }
 
 /// Attack: beside pull request 7 to `main`, open 8 from the same branch to

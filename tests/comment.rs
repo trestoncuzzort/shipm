@@ -1567,8 +1567,19 @@ fn a_run_from_older_workflows_than_the_target_branch_has_leaves_no_result() {
         assert_eq!((ran.code, ran.body), (2, Some(old_files_text())), "{}", ran.log);
         assert!(ran.log.contains("the target branch has other workflows since"), "{}", ran.log);
         assert!(!ran.calls.contains(&ARTIFACTS.to_string()), "{:?}", ran.calls);
-        // A result for the same commit is from a check that counted when it ended.
-        refused(&comment(&w.event, &answers, &json!([result_comment(90, 499, 1, HEAD)])), "the comment has the result");
+        // A result for the same commit goes too, of this run or an earlier
+        // one: it is from files that are no newer. That of a newer run stays.
+        for run in [499, 500] {
+            let ran = comment(&w.event, &answers, &json!([result_comment(90, run, 1, HEAD)]));
+            assert_eq!((ran.code, ran.body), (2, Some(old_files_text())), "{run}: {}", ran.log);
+        }
+        for (run, attempt) in [(500, 2), (501, 1)] {
+            let newer = json!([result_comment(90, run, attempt, HEAD)]);
+            refused(&comment(&w.event, &answers, &newer), &format!("the comment has the result of run {run}"));
+        }
+        // A notice that is there already is not written again.
+        let notice = json!([own_text(90, &old_files_text())]);
+        refused(&comment(&w.event, &answers, &notice), "the comment says already that there is no result");
     }
     silent(&look(&json!([own_text(90, &old_files_text())])).0, "the comment says already that there is no result");
 }

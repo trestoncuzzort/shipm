@@ -175,7 +175,8 @@ fn comment_on(github: &GitHub, run: &Run, pull: &Pull, origin: Option<&Origin>, 
     let start = changes_c && !matches!(conclusion, "action_required" | "skipped");
     let mark = Mark { run: NO_RECEIPT, about: about(pull) };
     let text = no_receipt_notice(github, &run.head_sha, run.id, cause);
-    let done = post(github, workflow, pull, Text { run: Some(run), mark, text, start });
+    let takes_back = matches!(cause, Cause::OldFiles);
+    let done = post(github, workflow, pull, Text { run: Some(run), mark, text, start, takes_back });
     // A failed post is the smaller news, and still in the log.
     let done = done.unwrap_or_else(|e| format!("the notice could not be posted: {e:#}"));
     match conclusion {
@@ -297,12 +298,14 @@ struct Text<'a> {
     text: String,
     /// Whether it is worth a first comment.
     start: bool,
+    /// Whether this notice replaces a result of the run it is about, or of an earlier one.
+    takes_back: bool,
 }
 
 impl Text<'_> {
     fn result<'a>(run: &'a Run, pull: &Pull, text: String, start: bool) -> Text<'a> {
         let mark = Mark { run: (run.id, run.run_attempt), about: about(pull) };
-        Text { run: Some(run), mark, text, start }
+        Text { run: Some(run), mark, text, start, takes_back: false }
     }
 
     /// That there is no result yet for what the pull request is now.
@@ -311,7 +314,7 @@ impl Text<'_> {
             bail!("GitHub named no commit of the pull request");
         }
         let mark = Mark { run: WAITING, about: about(pull) };
-        Ok(Text { run: None, mark, text: waiting_notice(&pull.head.sha), start: false })
+        Ok(Text { run: None, mark, text: waiting_notice(&pull.head.sha), start: false, takes_back: false })
     }
 }
 
@@ -327,7 +330,10 @@ impl Text<'_> {
 ///
 /// A notice never replaces a result for the same commit and target branch,
 /// and any result replaces a notice: the result is still true, and a run
-/// that ends without one can be of the pull request author's making.
+/// that ends without one can be of the pull request author's making. Only a
+/// run refused for its old workflow files takes back a result, its own or an
+/// earlier run's: that one has no better files behind it, and those may have
+/// let its receipt be made up.
 ///
 /// The pull request can also move on between a look at it and a write, and the
 /// job that puts up the notice about that may have ended before the write goes
@@ -432,7 +438,10 @@ fn staying(
     let this = wanted.run.map(|run| (run.id, run.run_attempt));
     let newer = |other: &Mark| this.is_some_and(|this| other.run > this);
     let notice = mine.run <= NO_RECEIPT;
-    let stays = |other: &Mark| newer(other) || (notice && other.about == mine.about && other.run >= mine.run);
+    let taken_back = |other: &Mark| wanted.takes_back && other.run > NO_RECEIPT;
+    let stays = |other: &Mark| {
+        newer(other) || (notice && other.about == mine.about && other.run >= mine.run && !taken_back(other))
+    };
     let mut may: Vec<usize> =
         (0..own.len()).filter(|k| stays(&marks[*k]) && !(written && marks[*k] == *mine)).collect();
     may.sort_by_key(|k| Reverse(marks[*k].run));
