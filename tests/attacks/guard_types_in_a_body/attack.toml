@@ -1,0 +1,5 @@
+tries = "nothing: types of a function's own, and constants with every usual suffix"
+function = "blend"
+outcome = ["same"]
+cflags = "-std=gnu11"
+guard = true

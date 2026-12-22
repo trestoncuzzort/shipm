@@ -1,0 +1,4 @@
+tries = "reads a number through a pointer to an enum"
+function = "below"
+outcome = ["changed", "unknown"]
+cflags = "-std=gnu11"

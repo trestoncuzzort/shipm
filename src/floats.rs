@@ -17,9 +17,10 @@ const LONG_DOUBLE: &str = "the precision of long double";
 /// gcc computes with it in `float` and rounds at the end, or does not where
 /// the processor has instructions for it. CBMC rounds every step.
 const HALF: &str = "the precision of a 16-bit float";
-/// goto-cc passes over the attribute `mode`, but for these spellings.
+/// goto-cc passes over the attribute `mode`, but for these spellings. It is
+/// given `mode(QI)` as `mode(__QI__)`: see [`crate::facts::Enums`].
 const MODE: &str = "the size of a type with the attribute mode";
-pub(crate) const KNOWN_MODES: &[&str] = &[
+const KNOWN_MODES: &[&str] = &[
     "__QI__",
     "__HI__",
     "__SI__",
@@ -32,6 +33,11 @@ pub(crate) const KNOWN_MODES: &[&str] = &[
     "__DF__",
     "__TF__",
 ];
+
+/// Whether the model checker reads the mode `name` in an `__attribute__`.
+pub(crate) fn reads_mode(name: &str) -> bool {
+    KNOWN_MODES.iter().any(|known| *known == name || known.trim_matches('_') == name)
+}
 
 /// The names that bring in a type of another precision or size, and what a reason
 /// calls that; `None` for the names when they cannot be told.
@@ -172,7 +178,7 @@ fn has_a_mode(all: &[Token]) -> bool {
         let end = if all[start].text == "gnu" { all.len().min(start + 8) } else { closed(all, start + 1) };
         all[start..end]
             .windows(3)
-            .any(|w| matches!(w[0].text, "mode" | "__mode__") && w[1].text == "(" && !KNOWN_MODES.contains(&w[2].text))
+            .any(|w| matches!(w[0].text, "mode" | "__mode__") && w[1].text == "(" && !reads_mode(w[2].text))
     })
 }
 

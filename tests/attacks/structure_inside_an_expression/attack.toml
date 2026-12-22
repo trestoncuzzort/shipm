@@ -1,0 +1,4 @@
+tries = "computes with a wide bit-field of a structure written in the middle of an expression"
+function = "twice"
+outcome = ["changed", "unknown"]
+cflags = "-std=gnu11"

@@ -1,0 +1,4 @@
+tries = "counts on the digits of a _Float16, which gcc computes with more of them"
+function = "round_trip"
+outcome = ["changed", "unknown"]
+cflags = "-std=gnu11"

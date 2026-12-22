@@ -17,6 +17,7 @@ use crate::audit::{Order, Readings, Source};
 use crate::cfuncs::{functions_in, no_return_names_in, parse, prototypes_in};
 use crate::ctypes::Typedefs;
 use crate::definitions::{definitions, Definition};
+use crate::facts::Index;
 use crate::model::CFunction;
 use crate::origin::Origins;
 use crate::probe::Probe;
@@ -45,6 +46,8 @@ pub struct ParsedUnit {
     pub probe: Probe,
     /// What the text says that the linked program does not show.
     pub source: Source,
+    /// What it declares, to measure the types a function uses.
+    pub declared: Index,
     /// Where it holds an expression that the model checker reads otherwise.
     pub readings: Readings,
     /// `inline` has gcc's old meaning, the opposite of C's (`-std=gnu89`).
@@ -72,6 +75,7 @@ impl ParsedUnit {
             types: Typedefs::from_tree(&tree, &text),
             no_return: no_return_names_in(&tree, &text),
             source: Source::read(&text),
+            declared: Index::read(&text),
             readings: Readings::read(&text),
             gnu89_inline: false,
             unit: Unit::from_tree(text, &tree),

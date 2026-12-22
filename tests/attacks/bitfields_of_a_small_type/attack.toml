@@ -1,0 +1,4 @@
+tries = "relies on bit-fields of char that gcc never lets cross a byte"
+function = "bytes"
+outcome = ["changed", "unknown"]
+cflags = "-std=gnu11"

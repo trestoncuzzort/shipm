@@ -1,0 +1,5 @@
+tries = "nothing: packed, aligned and nested structures whose sizes both know"
+function = "room"
+outcome = ["same"]
+cflags = "-std=gnu11"
+guard = true

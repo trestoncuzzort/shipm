@@ -1,0 +1,5 @@
+tries = "nothing: small bit-fields, and a wide one that is only stored and read"
+function = "pack"
+outcome = ["same"]
+cflags = "-std=gnu11"
+guard = true

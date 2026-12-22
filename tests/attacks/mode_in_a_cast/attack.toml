@@ -1,0 +1,4 @@
+tries = "writes a machine mode inside a cast, where no declaration holds it"
+function = "low"
+outcome = ["changed", "unknown"]
+cflags = "-std=gnu11"

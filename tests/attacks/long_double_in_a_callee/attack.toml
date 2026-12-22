@@ -1,0 +1,4 @@
+tries = "rounds in a long double that only a helper names"
+function = "lost"
+outcome = ["changed", "unknown"]
+cflags = "-std=gnu11"

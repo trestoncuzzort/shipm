@@ -1,0 +1,4 @@
+tries = "takes the size of a va_list"
+function = "size"
+outcome = ["changed", "unknown"]
+cflags = "-std=gnu11"

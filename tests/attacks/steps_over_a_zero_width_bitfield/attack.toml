@@ -1,0 +1,4 @@
+tries = "steps through an array whose elements gcc and the model checker size differently"
+function = "stride"
+outcome = ["changed", "unknown"]
+cflags = "-std=gnu11"

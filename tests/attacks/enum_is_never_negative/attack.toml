@@ -1,0 +1,4 @@
+tries = "moves a check for negative numbers to an enum, which is unsigned to gcc and signed to the model checker"
+function = "level_of"
+outcome = ["changed", "unknown"]
+cflags = "-std=gnu11"

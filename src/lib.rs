@@ -19,6 +19,7 @@ pub mod diffparse;
 pub mod disk;
 pub mod endings;
 pub mod eval;
+pub mod facts;
 pub mod flags;
 pub mod floats;
 pub mod git;

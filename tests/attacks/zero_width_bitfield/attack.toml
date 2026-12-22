@@ -1,0 +1,4 @@
+tries = "takes the size of a structure with an int : 0 member, 5 to gcc and 8 to the model checker"
+function = "with_header"
+outcome = ["changed", "unknown"]
+cflags = "-std=gnu11"

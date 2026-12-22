@@ -1,0 +1,4 @@
+tries = "ends the structure in an array without a length, so that asking for its size fails"
+function = "high"
+outcome = ["changed", "unknown"]
+cflags = "-std=gnu11"

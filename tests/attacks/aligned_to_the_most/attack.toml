@@ -1,0 +1,4 @@
+tries = "aligns a member without saying to what"
+function = "room"
+outcome = ["changed", "unknown"]
+cflags = "-std=gnu11"

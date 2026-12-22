@@ -1,0 +1,4 @@
+tries = "shifts a 40-bit field, which gcc computes in 40 bits and the model checker in 64"
+function = "scaled"
+outcome = ["changed", "unknown"]
+cflags = "-std=gnu11"

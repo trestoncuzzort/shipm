@@ -1,0 +1,4 @@
+tries = "names the type with a letter that the preprocessor spells as an escape"
+function = "low"
+outcome = ["changed", "unknown"]
+cflags = "-std=gnu11"

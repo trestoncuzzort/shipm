@@ -33,6 +33,7 @@ use crate::ctypes::{global_kind, global_type, GlobalKind, Kind, Typedefs};
 use crate::diffparse::parse_unified_zero;
 use crate::disk;
 use crate::endings::{self, Ending, Version, ENDINGS};
+use crate::facts::{self, Enums};
 use crate::flags::{another_compiler, Flags};
 use crate::git::{ChangedFile, CheckoutFiles, Repo, Sources, TempWorktree};
 use crate::harness::{self, Bounds, Global, Plan};
@@ -69,6 +70,8 @@ const CHECKOUT_CAP_BYTES: u64 = 1 << 30;
 const NAMING_GRACE: Duration = Duration::from_secs(60);
 const PREPROCESS_CAP: Duration = Duration::from_secs(120);
 const REPLAY_BUILD_CAP: Duration = Duration::from_secs(120);
+/// For asking gcc and CBMC about the types a function uses.
+const TYPES_CAP: Duration = Duration::from_secs(60);
 /// Both versions of `main` are checked under other names.
 const MAIN_ENDS_OPEN: &str = "main may end without a return statement, which returns 0 from main only, and the check \
                               runs it under another name: end it with return 0;";
@@ -702,7 +705,9 @@ impl Run<'_> {
         // A finding is a difference between the versions as this gcc reads
         // them, in one of the builds; that there is none says nothing about
         // another compiler, or about another build of the same file. Behind a
-        // crash both versions share, "no other difference" says as much.
+        // crash both versions share, "no other difference" says as much. Nor
+        // does it say anything when the model checker took a type for
+        // something else than gcc does.
         if found_nothing(&compared.outcome) {
             let unseen = self.unseen_change(&change.path, name, &old, &new).map(|why| shorten(&why));
             let why = unseen.or_else(|| {
@@ -712,7 +717,8 @@ impl Run<'_> {
                     .read_otherwise(name)
                     .or_else(|| new.read_otherwise(name))
                     .or_else(|| self.another_compiler(change))
-                    .or_else(|| self.not_in_every_build(change, name, [&old, &new]));
+                    .or_else(|| self.not_in_every_build(change, name, [&old, &new]))
+                    .or_else(|| self.types_differ(name, [&old, &new], work.path()));
                 other.map(|why| format!("no difference found, but {why}"))
             });
             if let Some(why) = why {
@@ -721,6 +727,14 @@ impl Run<'_> {
             }
         }
         compared
+    }
+
+    /// The type `name` uses that the model checker takes for something else
+    /// than gcc does, in either version. `work` is the function's work folder.
+    fn types_differ(&self, name: &str, versions: [&ParsedUnit; 2], work: &Path) -> Option<String> {
+        let versions = versions.map(|v| facts::Version { unit: v.unit.text(), index: &v.declared });
+        let why = facts::differ(&self.tc, &work.join("types"), name, versions, self.opts.time_cap.min(TYPES_CAP))?;
+        Some(self.scrub(&why, work))
     }
 
     /// Why two versions that compare as the same may still differ: `name`
@@ -891,6 +905,11 @@ impl Run<'_> {
         };
         let (mut old_model, old_text) = texts(old_text, old_unit, &old_endings)?;
         let (mut new_model, new_text) = texts(new_text, new_unit, &new_endings)?;
+        // CBMC takes an enum for a signed number, and gcc for an unsigned one,
+        // so it is told in the texts it is given and nowhere else. What is
+        // generated for the model names the new version's types.
+        let enums = [&old_model, &new_model].map(|model| Enums::of(model));
+        let tell = |new: &str| enums[1].tell(new);
 
         // CBMC's tools get a folder that no program of either version is
         // given. The names end in .i: the units are preprocessed already, and
@@ -911,8 +930,8 @@ impl Run<'_> {
         // Links both versions' texts with this generated text and audits the
         // program that comes out: it, or why there is nothing to check.
         let link = |texts: [&str; 2], generated: &str, known: &Known| -> Result<Result<Vec<Function>, String>> {
-            fs::write(model_dir.join("old.i"), texts[0])?;
-            fs::write(model_dir.join("new.i"), format!("{}{}", texts[1], tag.apply(generated)))?;
+            fs::write(model_dir.join("old.i"), enums[0].tell(texts[0]))?;
+            fs::write(model_dir.join("new.i"), tell(&format!("{}{}", texts[1], tag.apply(generated))))?;
             let program = match cbmc::link(&self.tc, &model_dir, &files, &tag, left()) {
                 Ok(Some(program)) => program,
                 Ok(None) => return Ok(Err("time cap".into())),
@@ -1117,7 +1136,7 @@ impl Run<'_> {
             let harness = plan.reach(ends_runs, reach::COMPARED);
             let stand_ins = model_stand_ins.without_text().asking(reach::ENDED).model();
             let generated = tag.apply(&format!("{}{harness}{stand_ins}", questions.asks));
-            format!("{}{generated}", questions.unit)
+            tell(&format!("{}{generated}", questions.unit))
         };
         if let Outcome::BothMisbehave { .. } = outcome {
             let mut texts = vec![stand_in_text.clone()];
@@ -1125,12 +1144,12 @@ impl Run<'_> {
                 texts.push(model_stand_ins.model());
             }
             let questions = Questions::none(&new_model);
-            let model = |text: &String| format!("{new_model}{}", tag.apply(&format!("{harness_text}{text}")));
+            let model = |text: &String| tell(&format!("{new_model}{}", tag.apply(&format!("{harness_text}{text}"))));
             let behind = Behind {
                 tc: &self.tc,
                 dir: &model_dir,
                 known: &known,
-                old_model: &old_model,
+                old_model: &enums[0].tell(&old_model),
                 models: texts.iter().map(model).collect(),
                 asks: (asking(&questions), &questions),
                 has_constructors,

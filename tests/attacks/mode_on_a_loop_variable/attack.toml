@@ -1,0 +1,4 @@
+tries = "declares a narrow variable in the head of a loop"
+function = "laps"
+outcome = ["changed", "unknown"]
+cflags = "-std=gnu11"

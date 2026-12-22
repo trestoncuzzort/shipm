@@ -1,0 +1,4 @@
+tries = "computes in _Float32x, which is a double to gcc"
+function = "keeps"
+outcome = ["changed", "unknown"]
+cflags = "-std=gnu11"

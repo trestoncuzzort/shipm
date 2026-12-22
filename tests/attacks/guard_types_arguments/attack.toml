@@ -1,0 +1,5 @@
+tries = "nothing: a helper with a list of arguments"
+function = "three"
+outcome = ["same"]
+cflags = "-std=gnu11"
+guard = true

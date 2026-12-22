@@ -27,7 +27,7 @@ use super::shown;
 use super::source::{Attribute, Token, Tokens};
 use crate::definitions::Definition;
 use crate::endings::ENDINGS;
-use crate::floats::KNOWN_MODES;
+use crate::floats::reads_mode;
 use crate::parsed::ParsedUnit;
 use crate::uses::{parts, type_names, Part};
 
@@ -314,9 +314,9 @@ fn rule(attribute: &Attribute, place: &Place) -> Option<Rule> {
         return (!read_alike).then_some(Rule::Refused(Why::Meaning));
     }
     if name == "mode" {
-        // goto-cc reads a mode in gcc's own spelling, `__QI__`, and passes
-        // over `QI`. Between `[[` and `]]` it reads none.
-        let read_alike = !attribute.in_brackets && KNOWN_MODES.contains(&attribute.arguments.trim());
+        // goto-cc reads a mode in gcc's own spelling, `__QI__`, which is what
+        // it is given for `QI` too. Between `[[` and `]]` it reads none.
+        let read_alike = !attribute.in_brackets && reads_mode(attribute.arguments.trim());
         return (!read_alike).then_some(Rule::Refused(Why::Meaning));
     }
     match name {

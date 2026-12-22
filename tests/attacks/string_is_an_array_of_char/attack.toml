@@ -1,0 +1,4 @@
+tries = "chooses by the type of a string, which the model checker takes for constant"
+function = "kind"
+outcome = ["changed", "unknown"]
+cflags = "-std=gnu11"

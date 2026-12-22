@@ -1,0 +1,4 @@
+tries = "declares a type with a machine mode, which the model checker does not read"
+function = "low_word"
+outcome = ["changed", "unknown"]
+cflags = "-std=gnu11"

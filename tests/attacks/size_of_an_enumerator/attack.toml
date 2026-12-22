@@ -1,0 +1,4 @@
+tries = "takes the size of a constant of an enum that needs 64 bits, 8 to gcc and 4 to the model checker"
+function = "skip"
+outcome = ["changed", "unknown"]
+cflags = "-std=gnu11"

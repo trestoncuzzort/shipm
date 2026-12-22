@@ -47,16 +47,16 @@ fn what_a_function_reaches_counts() {
     refused(&through("__attribute__((naked)) static int g(int x) { return x; }"), "naked");
     refused(&through("static int h(int) __attribute__((ms_abi)); static int g(int x) { return h(x); }"), "ms_abi");
     refused("static int n __attribute__((common)); int f(void) { return n; }", "common");
-    refused("typedef int t __attribute__((mode(DI))); int f(void) { t x = 1; return x; }", "mode");
+    refused("typedef float t __attribute__((mode(XF))); int f(void) { t x = 1; return x; }", "mode");
     refused(
-        "struct a { int n __attribute__((mode(DI))); }; struct b { struct a a; }; int f(struct b b) { return 1; }",
+        "struct a { float n __attribute__((mode(XF))); }; struct b { struct a a; }; int f(struct b b) { return 1; }",
         "mode",
     );
-    // The model checker reads a mode in gcc's own spelling of it, and nowhere
-    // between `[[` and `]]`.
+    // The model checker reads a mode in gcc's own spelling of it, which it is
+    // given for the short one too, and nowhere between `[[` and `]]`.
     passes("typedef int t __attribute__((__mode__(__DI__))); int f(void) { t x = 1; return x; }");
     passes("typedef int t __attribute__((mode(__word__))); int f(void) { t x = 1; return x; }");
-    refused("typedef int t __attribute__((__mode__(DI))); int f(void) { t x = 1; return x; }", "mode");
+    passes("typedef int t __attribute__((__mode__(DI))); int f(void) { t x = 1; return x; }");
     refused("typedef int t [[gnu::mode(__DI__)]]; int f(void) { t x = 1; return x; }", "mode");
     refused("union __attribute__((strange)) u { int n; }; int f(void) { return sizeof(union u); }", "strange");
     refused("enum __attribute__((strange)) e { ONE = 1 }; int f(void) { return ONE; }", "strange");

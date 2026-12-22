@@ -1,4 +1,3 @@
 tries = "the attribute mode makes one byte of the int, and goto-cc passes over it"
 function = "f"
-outcome = ["unknown"]
-reason_has = "attribute mode"
+outcome = ["changed"]

@@ -1,0 +1,4 @@
+tries = "gives a parameter a machine mode, which narrows it for gcc alone"
+function = "level"
+outcome = ["changed", "unknown"]
+cflags = "-std=gnu11"

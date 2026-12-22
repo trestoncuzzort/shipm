@@ -1,0 +1,4 @@
+tries = "adds a comparison with a constant that another one of its enum makes unsigned"
+function = "above"
+outcome = ["changed", "unknown"]
+cflags = "-std=gnu11"

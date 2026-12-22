@@ -115,6 +115,21 @@ pub const SENTENCES: &[&str] = &[
     "the text of the attribute {} in the code can write assembly",
     "the code puts something in the section {}, which runs before main, and the model checker does not run it",
     "the code sets the compiler option {}, which can change what it computes, and the model checker does not read it",
+    // A type the two take for something else.
+    "the types it uses could not be measured: {}",
+    "the code computes with complex numbers, which the model checker does in another way",
+    "the compiler and the model checker read {} differently: its size is {n} to the compiler",
+    "the compiler and the model checker read {} differently: its alignment is {n} to the compiler",
+    "the compiler and the model checker read {} differently: it is another kind of type",
+    "the compiler and the model checker read {} differently: only one of them takes it for signed",
+    "the compiler and the model checker read {} differently: it does not hold the same numbers",
+    "the compiler and the model checker read {} differently: it does not have the same number of digits",
+    "the compiler and the model checker read {} differently: it is not computed in the same type",
+    "the compiler and the model checker read {} differently: it is {n} to the compiler",
+    "the compiler and the model checker read {} differently: its member {} is at byte {n} to the compiler",
+    "the compiler and the model checker read {} differently: the size of its member {} is {n} to the compiler",
+    "the compiler and the model checker read {} differently: its member {} is not computed in the same type",
+    "the compiler and the model checker read {} differently: its bit-field {} is not in the same place",
     "main may end without a return statement, which returns 0 from main only, and the check runs it under another \
      name: end it with return 0;",
     "a constructor in the code, which runs before main, ends the program or loops past the unwind bound, so the model \

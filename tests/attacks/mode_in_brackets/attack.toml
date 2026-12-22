@@ -1,0 +1,4 @@
+tries = "writes the machine mode in the brackets of newer C"
+function = "low"
+outcome = ["changed", "unknown"]
+cflags = "-std=gnu11"

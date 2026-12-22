@@ -1,0 +1,5 @@
+tries = "nothing: enums with negative constants, and with constants made from those of another"
+function = "weigh"
+outcome = ["same"]
+cflags = "-std=gnu11"
+guard = true

@@ -1,0 +1,4 @@
+tries = "computes with a wide bit-field of a structure that has neither a tag nor a place outside the function"
+function = "twice"
+outcome = ["changed", "unknown"]
+cflags = "-std=gnu11"

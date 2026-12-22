@@ -1,0 +1,4 @@
+tries = "counts on the 64 digits of a long double, which has 113 to the model checker"
+function = "round_trip"
+outcome = ["changed", "unknown"]
+cflags = "-std=gnu11"

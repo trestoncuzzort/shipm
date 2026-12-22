@@ -1,0 +1,4 @@
+tries = "widens the parameter of an outside function by a machine mode in its prototype"
+function = "send"
+outcome = ["changed", "unknown"]
+cflags = "-std=gnu11"

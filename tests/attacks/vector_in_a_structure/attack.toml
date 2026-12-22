@@ -1,0 +1,4 @@
+tries = "makes a member a vector by an attribute"
+function = "room"
+outcome = ["changed", "unknown"]
+cflags = "-std=gnu11"

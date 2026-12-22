@@ -1,0 +1,4 @@
+tries = "chooses by the type of an enum with _Generic, which the model checker does not take for unsigned"
+function = "width"
+outcome = ["changed", "unknown"]
+cflags = "-std=gnu11"

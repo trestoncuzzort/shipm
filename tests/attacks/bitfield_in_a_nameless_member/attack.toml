@@ -1,0 +1,4 @@
+tries = "reads a bit-field of a nameless structure through the word it shares a union with"
+function = "high"
+outcome = ["changed", "unknown"]
+cflags = "-std=gnu11"
