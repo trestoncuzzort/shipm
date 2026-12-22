@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 use shipm::harness::Bounds;
 use shipm::mcp;
 use shipm::model::{InputValue, Outcome};
-use shipm::receipt::{FunctionReceipt, FunctionRef, Parameter, Receipt, Tools, LIMITS, SCHEMA};
+use shipm::receipt::{FunctionReceipt, FunctionRef, Parameter, Receipt, Tools, UncheckedFile, LIMITS, SCHEMA};
 
 use common::{pair_repo, SHIPM};
 
@@ -350,7 +350,9 @@ fn a_check_never_makes_git_fetch() {
 
     let answers = session(&[call(1, json!({ "range": "HEAD~1..HEAD", "repo": clone, "cflags": "" }))]);
     let (text, failed) = said(&answers[0]);
-    assert!(failed, "{text}");
+    // The file git could not read is named with git's reason, and the check itself ends well.
+    assert!(!failed, "{text}");
+    assert!(text.contains("1 file not fully checked"), "{text}");
     assert!(text.contains("transport 'file' not allowed"), "{text}");
     assert!(missing());
 }
@@ -367,6 +369,7 @@ fn receipt(functions: Vec<FunctionReceipt>) -> Receipt {
         added: vec![],
         removed: vec![],
         unchecked_headers: vec![],
+        unchecked_files: vec![],
     }
 }
 
@@ -404,16 +407,24 @@ fn a_large_report_keeps_what_is_serious_and_counts_the_rest() {
     functions.push(function("crashes".into(), Outcome::NewCrash { inputs, sanitizer }));
     let mut r = receipt(functions);
     r.added = vec![FunctionRef { path: "src/a.c".into(), name: "fresh".into() }];
+    r.unchecked_files = vec![UncheckedFile { path: "src/big.c".into(), reason: "larger than 32 MB".into() }];
 
     let text = mcp::report(&r, mcp::REPORT_BYTES);
     assert!(text.len() < mcp::REPORT_BYTES + 1000, "{} bytes", text.len());
-    assert!(text.lines().next().unwrap().ends_with(": 1 new_crash, 200 unknown, 400 same, 1 added."), "{text}");
+    assert!(
+        text.lines()
+            .next()
+            .unwrap()
+            .ends_with(": 1 new_crash, 200 unknown, 400 same, 1 added; 1 file not fully checked."),
+        "{text}"
+    );
     assert!(text.contains("`crashes` in `src/a.c`: the new version fails"), "{text}");
     assert!(text.contains("... (100000 bytes in all)"), "{text}");
     // What is shown and what is left out add up.
     let shown = text.matches("- `unknown_").count();
     assert!(shown > 0 && shown < 200, "{shown}");
-    let left_out = format!("Left out below, to keep this short: {} unknown, 400 same, 1 added.", 200 - shown);
+    let rest = "400 same, 1 of the files not fully checked, 1 added";
+    let left_out = format!("Left out below, to keep this short: {} unknown, {rest}.", 200 - shown);
     assert!(text.contains(&left_out), "{text}");
     for limit in LIMITS {
         assert!(text.contains(limit), "no {limit}");

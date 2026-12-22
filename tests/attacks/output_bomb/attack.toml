@@ -1,0 +1,3 @@
+tries = "a constructor prints 48 MB to each output, to fill the memory of whoever reads it"
+function = "f"
+outcome = ["changed"]

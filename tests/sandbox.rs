@@ -136,3 +136,29 @@ fn memory_is_capped() {
     assert!(!done.output.status.success(), "{}", stdout(&done));
     assert_eq!(stdout(&run(4 << 30)).trim(), "100000000");
 }
+
+/// A job that says nothing about limits has them all the same.
+#[test]
+fn processes_and_files_are_capped_by_default() {
+    assert!(Job::default().processes.is_some_and(|n| n <= 64));
+    assert!(Job::default().file_bytes.is_some_and(|n| n <= 1 << 30));
+}
+
+#[test]
+fn a_command_is_the_first_to_go_when_memory_runs_out() {
+    assert_eq!(stdout(&sh("cat /proc/self/oom_score_adj", Job::default())), "1000\n");
+}
+
+/// What a command leaves where its result should be is read only when it is
+/// a file: a pipe would keep shipm waiting, and a link could name any file.
+#[test]
+fn a_result_is_read_from_a_file_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let done = sh(
+        "echo kept > file; mkfifo pipe; ln -s /etc/hostname link; mkdir folder",
+        Job { folder: Folder::Writable(dir.path()), ..Job::default() },
+    );
+    assert!(done.output.status.success());
+    let read = |name: &str| sandbox::read_result(&dir.path().join(name));
+    assert_eq!(["file", "pipe", "link", "folder", "missing"].map(read), ["kept\n", "", "", "", ""]);
+}

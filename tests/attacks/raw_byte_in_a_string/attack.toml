@@ -1,0 +1,3 @@
+tries = "the one byte that changes is not UTF-8, so both versions read the same once such bytes are replaced"
+function = "f"
+outcome = ["changed"]

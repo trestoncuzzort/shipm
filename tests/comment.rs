@@ -11,7 +11,9 @@ use std::process::Command;
 use serde_json::{json, Value};
 use shipm::harness::Bounds;
 use shipm::model::{InputValue, Outcome};
-use shipm::receipt::{from_untrusted, FunctionReceipt, FunctionRef, Parameter, Receipt, Tools, LIMITS, SCHEMA};
+use shipm::receipt::{
+    from_untrusted, FunctionReceipt, FunctionRef, Parameter, Receipt, Tools, UncheckedFile, LIMITS, SCHEMA,
+};
 
 const BASE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const HEAD: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -214,6 +216,7 @@ fn receipt(functions: Vec<FunctionReceipt>) -> Receipt {
         added: vec![],
         removed: vec![],
         unchecked_headers: vec![],
+        unchecked_files: vec![],
     }
 }
 
@@ -558,6 +561,7 @@ fn a_forged_receipt_stays_text() {
         r.added = vec![FunctionRef { path: evil.into(), name: evil.into() }];
         r.removed = r.added.clone();
         r.unchecked_headers = vec![evil.into()];
+        r.unchecked_files = vec![UncheckedFile { path: evil.into(), reason: evil.into() }];
         let ran = world(r.to_json().as_bytes()).run();
         stays_text(&ran.body.unwrap_or_else(|| panic!("{}", ran.log)));
     };

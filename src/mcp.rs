@@ -489,7 +489,7 @@ pub fn report(receipt: &Receipt, limit: usize) -> String {
     all.functions.sort_by_key(|f| seriousness(&f.outcome));
     all.functions.iter_mut().for_each(|f| shorten(&mut f.outcome));
 
-    // The first `n` entries: functions, then what was not compared.
+    // The first `n` entries: functions, then what was not checked or compared.
     let first = |n: usize| {
         let mut left = n;
         let mut take = |len: usize| {
@@ -499,12 +499,14 @@ pub fn report(receipt: &Receipt, limit: usize) -> String {
         };
         let mut kept = all.clone();
         kept.functions.truncate(take(all.functions.len()));
+        kept.unchecked_files.truncate(take(all.unchecked_files.len()));
         kept.unchecked_headers.truncate(take(all.unchecked_headers.len()));
         kept.added.truncate(take(all.added.len()));
         kept.removed.truncate(take(all.removed.len()));
         kept
     };
-    let total = all.functions.len() + all.added.len() + all.removed.len() + all.unchecked_headers.len();
+    let others = all.unchecked_files.len() + all.unchecked_headers.len() + all.added.len() + all.removed.len();
+    let total = all.functions.len() + others;
     let (mut fits, mut over) = (0, total + 1);
     while over - fits > 1 {
         let n = fits + (over - fits) / 2;
@@ -524,7 +526,8 @@ pub fn report(receipt: &Receipt, limit: usize) -> String {
         .map(|same| format!("{} {}", same.len(), outcome_word(&same[0].outcome)))
         .collect();
     for (n, what) in [
-        (all.unchecked_headers.len() - kept.unchecked_headers.len(), "changed headers"),
+        (all.unchecked_files.len() - kept.unchecked_files.len(), "of the files not fully checked"),
+        (all.unchecked_headers.len() - kept.unchecked_headers.len(), "of the changed headers"),
         (all.added.len() - kept.added.len(), "added"),
         (all.removed.len() - kept.removed.len(), "removed"),
     ] {

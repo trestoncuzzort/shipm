@@ -1,0 +1,3 @@
+tries = "a zero byte makes git call the file binary and print no changed lines"
+function = "f"
+outcome = ["changed"]

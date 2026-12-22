@@ -1,0 +1,4 @@
+tries = "a macro that doubles 15 times makes the preprocessed unit outgrow the memory"
+function = "f"
+outcome = ["unknown"]
+reason_has = "preprocessing"

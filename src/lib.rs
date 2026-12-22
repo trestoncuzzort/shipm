@@ -22,5 +22,6 @@ pub mod replay;
 pub mod report;
 pub mod sandbox;
 pub mod stubs;
+pub mod text;
 pub mod tools;
 pub mod verdict;

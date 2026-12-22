@@ -28,15 +28,21 @@ pub fn markdown(r: &Receipt) -> String {
         counts.push(format!("{} removed", r.removed.len()));
     }
     let summary = if counts.is_empty() { "no function in a `.c` file changed".to_string() } else { counts.join(", ") };
-    match r.unchecked_headers.len() {
-        0 => {
-            let _ = writeln!(s, "**shipm** {range}: {summary}.");
-        }
-        n => {
-            let headers = if n == 1 { "1 changed header".to_string() } else { format!("{n} changed headers") };
-            let _ = writeln!(s, "**shipm** {range}: {summary}; {headers} not checked.");
-        }
+    let mut unchecked = Vec::new();
+    match r.unchecked_files.len() {
+        0 => {}
+        1 => unchecked.push("1 file not fully checked".to_string()),
+        n => unchecked.push(format!("{n} files not fully checked")),
     }
+    match r.unchecked_headers.len() {
+        0 => {}
+        1 => unchecked.push("1 changed header not checked".to_string()),
+        n => unchecked.push(format!("{n} changed headers not checked")),
+    }
+    let _ = match unchecked.is_empty() {
+        true => writeln!(s, "**shipm** {range}: {summary}."),
+        false => writeln!(s, "**shipm** {range}: {summary}; {}.", unchecked.join(", ")),
+    };
 
     section(&mut s, r, "New crashes", "new_crash");
     section(&mut s, r, "Changed", "changed");
@@ -44,6 +50,12 @@ pub fn markdown(r: &Receipt) -> String {
     section(&mut s, r, "Changed if the outside code can answer as the stand-ins did", "conditional");
     section(&mut s, r, "Unknown", "unknown");
     section(&mut s, r, "Same within the bounds", "same");
+    if !r.unchecked_files.is_empty() {
+        s.push_str("\n### Not fully checked\n\n");
+        for f in &r.unchecked_files {
+            let _ = writeln!(s, "- {}: {}.", code(&f.path), plain(&f.reason));
+        }
+    }
     if !r.added.is_empty() || !r.removed.is_empty() || !r.unchecked_headers.is_empty() {
         s.push_str("\n### Not compared\n\n");
         for f in &r.added {

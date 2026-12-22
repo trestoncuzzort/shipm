@@ -6,6 +6,7 @@
 //! worth sending.
 
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -58,8 +59,8 @@ impl Default for Job<'_> {
             env: &[],
             timeout: Duration::from_secs(60),
             memory_bytes: None,
-            file_bytes: None,
-            processes: None,
+            file_bytes: Some(FILE_BYTES),
+            processes: Some(PROCESSES),
             output_bytes: 16 << 20,
         }
     }
@@ -116,6 +117,35 @@ const TMP_BYTES: u64 = 1 << 30;
 /// the function's outcome is `unknown`, instead of the machine running out
 /// of memory.
 pub const TOOL_MEMORY_CAP_BYTES: u64 = 4 << 30;
+
+/// What a job may start and write unless it says otherwise. A compiler run
+/// is a handful of processes, and the largest file any tool writes here is
+/// an object file of some tens of megabytes; a fork bomb or a program that
+/// fills the disk ends at these.
+const PROCESSES: u64 = 64;
+const FILE_BYTES: u64 = 1 << 30;
+
+/// Runs the command after it as the first the kernel stops when the machine
+/// is out of memory. The replay has no hard memory cap (see
+/// [`Job::memory_bytes`]), and without this shipm could be stopped instead.
+const FIRST_TO_GO: [&str; 4] = ["/bin/sh", "-c", "echo 1000 2>/dev/null >/proc/self/oom_score_adj; exec \"$@\"", "sh"];
+
+/// The most of a file a command wrote that is read back.
+const RESULT_BYTES: u64 = 64 << 20;
+
+/// The text of a file that a command in the sandbox was to write at `path`,
+/// up to its first 64 MB; nothing when it is no ordinary file. The command
+/// can leave anything there: a pipe that never ends or a link to a file of
+/// this machine is not followed.
+pub fn read_result(path: &Path) -> String {
+    let mut bytes = Vec::new();
+    if fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) {
+        if let Ok(file) = fs::File::open(path) {
+            let _ = file.take(RESULT_BYTES).read_to_end(&mut bytes);
+        }
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
 
 /// Runs `job` inside the sandbox and stops it at its time cap.
 pub fn run(tc: &Toolchain, job: &Job) -> Result<Finished> {
@@ -174,7 +204,7 @@ pub fn run(tc: &Toolchain, job: &Job) -> Result<Finished> {
             cmd.arg(format!("--{limit}={value}"));
         }
     }
-    cmd.arg("--").args(job.argv);
+    cmd.arg("--").args(FIRST_TO_GO).args(job.argv);
     run_with_timeout(&mut cmd, job.timeout, job.output_bytes)
         .with_context(|| format!("running {} in the sandbox", job.argv.first().map_or("nothing", String::as_str)))
 }

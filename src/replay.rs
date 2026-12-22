@@ -151,13 +151,17 @@ pub fn run(
         tc,
         &Job { argv: &argv, folder: Folder::Writable(workdir), env: &env, timeout, ..Job::default() },
     )?;
-    let lines = fs::read_to_string(&out_file).unwrap_or_default();
+    let lines = sandbox::read_result(&out_file);
     let _ = fs::remove_file(&out_file);
     let mut report = String::new();
     for entry in fs::read_dir(workdir)?.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         if name.strip_prefix(&log_prefix).is_some_and(|rest| rest.starts_with('.')) {
-            report.push_str(&fs::read_to_string(entry.path()).unwrap_or_default());
+            // One process stopped by a sanitizer writes one log; the code
+            // under check can write any number of files named like one.
+            if report.is_empty() {
+                report = sandbox::read_result(&entry.path());
+            }
             let _ = fs::remove_file(entry.path());
         }
     }

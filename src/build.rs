@@ -17,6 +17,7 @@ use serde::Deserialize;
 use crate::git::CheckoutFiles;
 use crate::origin::{read_markers, Origins};
 use crate::sandbox::{self, Folder, Job};
+use crate::text;
 use crate::tools::Toolchain;
 
 /// How a file is compiled, as far as a check needs to know.
@@ -249,7 +250,8 @@ pub fn preprocess(
     if done.truncated {
         bail!("preprocessing {file} gave more than {} MB", PREPROCESSED_CAP >> 20);
     }
-    let (text, origins) = read_markers(&String::from_utf8_lossy(&done.output.stdout));
+    let (text, origins) =
+        read_markers(&text::unit(&done.output.stdout).with_context(|| format!("preprocessing {file}"))?);
     Ok(Preprocessed { text, origins })
 }
 
@@ -311,7 +313,9 @@ pub fn preprocess_args(worktree: &Path, file: &str, flags: &[String], fallback_r
             args.push(root.join(dir).display().to_string());
         }
     }
-    args.push(file.to_string());
+    // gcc reads `-Dx.c` as an option and `@x.c` as a file of options, and a
+    // pull request names its files.
+    args.push(if file.starts_with(['-', '@']) { format!("./{file}") } else { file.to_string() });
     args
 }
 

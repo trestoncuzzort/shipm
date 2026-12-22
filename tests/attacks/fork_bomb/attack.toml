@@ -1,0 +1,3 @@
+tries = "a constructor starts 300 processes; past 100 it ends the replay, so a finding shows that the cap held"
+function = "f"
+outcome = ["changed"]

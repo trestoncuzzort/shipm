@@ -8,32 +8,40 @@
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use sha2::{Digest, Sha256};
 
 use crate::build::{self, BuildInfo, CompileDb, Preprocessed};
 use crate::cbmc::{self, Property};
-use crate::cfuncs::functions;
+use crate::cfuncs::{functions, unread_lines};
 use crate::changed::changed_functions;
 use crate::ctypes::{global_kind, GlobalKind, Kind};
 use crate::diffparse::parse_unified_zero;
-use crate::git::{CheckoutFiles, Repo, TempWorktree};
+use crate::git::{ChangedFile, CheckoutFiles, Repo, TempWorktree};
 use crate::harness::{self, Bounds, Global, RUNTIME_H};
-use crate::model::{CFunction, ChangeStatus, FunctionChange, Outcome};
+use crate::model::{CFunction, ChangeStatus, ChangedFunction, FileChange, FunctionChange, LineRange, Outcome};
 use crate::parsed::ParsedUnit;
-use crate::receipt::{FunctionReceipt, FunctionRef, Parameter, Receipt, Tools, LIMITS, SCHEMA};
+use crate::receipt::{FunctionReceipt, FunctionRef, Parameter, Receipt, Tools, UncheckedFile, LIMITS, SCHEMA};
 use crate::rename::{Unit, OLD_SUFFIX};
 use crate::replay::{self, ReplayRun, Side};
 use crate::report::outcome_word;
 use crate::stubs;
+use crate::text::{self, log_line, shorten, without_temp_names};
 use crate::tools::{Toolchain, PINNED_CBMC};
 use crate::verdict::{decide, deepen, unwind_schedule, Replay};
 
+/// The largest source file that is read. The largest hand-kept C files are
+/// a few megabytes, and SQLite's single-file build is about nine.
+const SOURCE_CAP_BYTES: u64 = 32 << 20;
+/// How long after the run cap files are still read, to name the functions
+/// that were not compared. Reading an ordinary file takes milliseconds.
+const NAMING_GRACE: Duration = Duration::from_secs(60);
 const PREPROCESS_CAP: Duration = Duration::from_secs(120);
 const REPLAY_BUILD_CAP: Duration = Duration::from_secs(120);
 const REPLAY_RUN_CAP: Duration = Duration::from_secs(60);
@@ -112,17 +120,31 @@ pub fn check(opts: &Options, progress: &mut dyn FnMut(&str)) -> Result<Checked> 
     let mut added = Vec::new();
     let mut removed = Vec::new();
     let mut harnesses = Vec::new();
-    for fc in parse_unified_zero(&repo.diff_u0(&base, &head)?) {
-        let old_src = match fc.status {
-            ChangeStatus::Added => None,
-            _ => Some(repo.show(&base, &fc.old_path)?),
+    let mut unchecked_files = Vec::new();
+    for file in repo.changed_c_files(&base, &head)? {
+        if opts.only.as_ref().is_some_and(|only| only.path != file.new.path && only.path != file.old.path) {
+            continue;
+        }
+        let mut unchecked = |reason: String, progress: &mut dyn FnMut(&str)| {
+            progress(&log_line(&format!("{}: not checked: {reason}", file.new.path)));
+            unchecked_files.push(UncheckedFile { path: file.new.path.clone(), reason });
         };
-        let new_src = match fc.status {
-            ChangeStatus::Deleted => None,
-            _ => Some(repo.show(&head, &fc.path)?),
+        // Only this file's functions need its units, and a large one takes
+        // hundreds of megabytes.
+        run.units.clear();
+        let late = run.started.elapsed() > opts.run_cap + NAMING_GRACE;
+        let read = if late { Err("run cap".into()) } else { guarded(|| read_file(&repo, &file)) };
+        let ReadFile { change: fc, changed, written, unread } = match read {
+            Ok(read) => read,
+            Err(reason) => {
+                unchecked(shorten(&reason), progress);
+                continue;
+            }
         };
-        let written: Vec<CFunction> = new_src.as_deref().map(functions).transpose()?.unwrap_or_default();
-        for cf in changed_functions(&fc, old_src.as_deref(), new_src.as_deref())? {
+        if let Some(reason) = unread {
+            unchecked(reason, progress);
+        }
+        for cf in changed {
             let fref = FunctionRef { path: cf.path.clone(), name: cf.name.clone() };
             if opts.only.as_ref().is_some_and(|only| *only != fref) {
                 continue;
@@ -140,9 +162,10 @@ pub fn check(opts: &Options, progress: &mut dyn FnMut(&str)) -> Result<Checked> 
                     Compared::outcome(Outcome::Same { bounded: false, reason: Some("no token change".into()) })
                 }
                 FunctionChange::Modified if run.started.elapsed() > opts.run_cap => Compared::unknown("run cap"),
-                FunctionChange::Modified => run.compare(&fc.path, &fc.old_path, &cf.name),
+                FunctionChange::Modified => guarded(|| Ok(run.compare(&fc.path, &fc.old_path, &cf.name)))
+                    .unwrap_or_else(|why| Compared::unknown(shorten(&why))),
             };
-            progress(&format!("{}: {}: {}", cf.path, cf.name, outcome_word(&compared.outcome)));
+            progress(&log_line(&format!("{}: {}: {}", cf.path, cf.name, outcome_word(&compared.outcome))));
             let signature = written.iter().find(|f| f.name == cf.name);
             if let Some(text) = &compared.harness {
                 harnesses.push((fref.clone(), text.clone()));
@@ -176,6 +199,7 @@ pub fn check(opts: &Options, progress: &mut dyn FnMut(&str)) -> Result<Checked> 
     added.sort_by(|a, b| (&a.path, &a.name).cmp(&(&b.path, &b.name)));
     removed.sort_by(|a, b| (&a.path, &a.name).cmp(&(&b.path, &b.name)));
     harnesses.sort_by(|a, b| (&a.0.path, &a.0.name).cmp(&(&b.0.path, &b.0.name)));
+    unchecked_files.sort_by(|a, b| (&a.path, &a.reason).cmp(&(&b.path, &b.reason)));
     let unchecked_headers: Vec<String> =
         repo.changed_files(&base, &head)?.into_iter().filter(|p| build::is_header(p)).collect();
 
@@ -190,8 +214,95 @@ pub fn check(opts: &Options, progress: &mut dyn FnMut(&str)) -> Result<Checked> 
         added,
         removed,
         unchecked_headers,
+        unchecked_files,
     };
     Ok(Checked { receipt, harnesses })
+}
+
+/// Runs `work` on something a pull request holds. An error, or a panic (a
+/// bug in shipm that this input finds), is the reason that one thing was not
+/// checked, never the end of the run.
+fn guarded<T>(work: impl FnOnce() -> Result<T>) -> Result<T, String> {
+    match catch_unwind(AssertUnwindSafe(work)) {
+        Ok(done) => done.map_err(|e| format!("{e:#}")),
+        Err(_) => Err("shipm failed on it (a bug in shipm)".into()),
+    }
+}
+
+/// What the source text of a changed file says, before any preprocessing.
+struct ReadFile {
+    change: FileChange,
+    changed: Vec<ChangedFunction>,
+    /// The functions the head revision defines.
+    written: Vec<CFunction>,
+    /// Why the functions above may not be all that changed.
+    unread: Option<String>,
+}
+
+/// The first line of a Git LFS pointer: the file's contents are elsewhere.
+const LFS_POINTER: &[u8] = b"version https://git-lfs.github.com/spec/";
+
+fn read_file(repo: &Repo, file: &ChangedFile) -> Result<ReadFile> {
+    let (has_old, has_new) = (file.status != ChangeStatus::Added, file.status != ChangeStatus::Deleted);
+    let sides = [(has_old, &file.old, "base"), (has_new, &file.new, "head")];
+    let mut sources = [None, None];
+    for (source, (_, side, revision)) in sources.iter_mut().zip(sides).filter(|(_, (there, _, _))| *there) {
+        if let Some(what) = side.special() {
+            bail!("{what} in the {revision} revision, not a file of C code");
+        }
+        if !side.utf8_path {
+            bail!("its name is not UTF-8");
+        }
+        let bytes =
+            repo.blob(&side.id, SOURCE_CAP_BYTES).with_context(|| format!("reading the {revision} revision"))?;
+        if bytes.starts_with(LFS_POINTER) {
+            bail!("a Git LFS pointer in the {revision} revision, not C code");
+        }
+        *source = Some(text::source(&bytes));
+    }
+    let [old_src, new_src] = &sources;
+    let mut change = FileChange {
+        path: file.new.path.clone(),
+        old_path: file.old.path.clone(),
+        old_ranges: Vec::new(),
+        new_ranges: Vec::new(),
+        status: file.status,
+    };
+    let mut unread = None;
+    if let (Some(old_src), Some(new_src)) = (old_src, new_src) {
+        if file.old.id != file.new.id {
+            if let Some(diff) = parse_unified_zero(&repo.diff_blobs(&file.old.id, &file.new.id)?).pop() {
+                (change.old_ranges, change.new_ranges) = (diff.old_ranges, diff.new_ranges);
+            }
+        }
+        unread = unread_change(new_src, &change.new_ranges, "head")?;
+        if unread.is_none() {
+            unread = unread_change(old_src, &change.old_ranges, "base")?;
+        }
+    }
+    Ok(ReadFile {
+        changed: changed_functions(&change, old_src.as_deref(), new_src.as_deref())?,
+        written: new_src.as_deref().map(functions).transpose()?.unwrap_or_default(),
+        change,
+        unread,
+    })
+}
+
+/// Says so when a change touches lines at file scope that do not read as C:
+/// a function changed there would otherwise go unmentioned.
+fn unread_change(src: &str, changed: &[LineRange], revision: &str) -> Result<Option<String>> {
+    let unread = unread_lines(src)?;
+    let first = unread.iter().find(|lines| {
+        let next = changed.partition_point(|r| r.end < lines.start);
+        changed.get(next).is_some_and(|r| r.start <= lines.end)
+    });
+    Ok(first.map(|lines| {
+        let which = match lines.start == lines.end {
+            true => format!("line {} of the {revision} revision does", lines.start),
+            false => format!("lines {} to {} of the {revision} revision do", lines.start, lines.end),
+        };
+        format!("{which} not read as C, so a function changed there is not listed")
+    }))
 }
 
 /// One function's result.
@@ -486,7 +597,7 @@ impl Run<'_> {
     /// `text` without the machine's folders in it, so receipts match across
     /// machines and runs, and shortened to its first lines.
     fn scrub(&self, text: &str, work: &Path) -> String {
-        let mut out = text.to_string();
+        let mut out = without_temp_names(text);
         let mut dirs: Vec<(String, &str)> = vec![(work.display().to_string(), "<work>")];
         if let Some(t) = &self.base_tree {
             dirs.push((t.path().display().to_string(), "<base>"));
@@ -501,7 +612,7 @@ impl Run<'_> {
             }
         }
         let lines: Vec<&str> = out.lines().take(6).collect();
-        lines.join("\n")
+        shorten(&lines.join("\n"))
     }
 }
 

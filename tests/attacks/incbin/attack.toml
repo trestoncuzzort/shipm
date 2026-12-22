@@ -1,0 +1,3 @@
+tries = "the assembler reads a file of the machine into the program"
+function = "f"
+outcome = ["unknown"]

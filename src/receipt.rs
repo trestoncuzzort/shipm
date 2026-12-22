@@ -59,6 +59,17 @@ pub struct Receipt {
     /// that changes nothing.
     #[serde(default)]
     pub unchecked_headers: Vec<String>,
+    /// `.c` files the range changes that could not be read, in whole or in
+    /// part, sorted: a function changed in one may be missing from
+    /// `functions`.
+    #[serde(default)]
+    pub unchecked_files: Vec<UncheckedFile>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UncheckedFile {
+    pub path: String,
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

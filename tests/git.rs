@@ -3,6 +3,7 @@ use std::path::Path;
 use std::process::Command;
 
 use shipm::git::Repo;
+use shipm::model::ChangeStatus;
 
 fn git(dir: &Path, args: &[&str]) {
     let status = Command::new("git")
@@ -80,21 +81,36 @@ fn open_rejects_a_directory_that_is_not_a_repository() {
 }
 
 #[test]
-fn diff_u0_covers_only_c_files() {
+fn changed_c_files_covers_only_c_files() {
     let dir = two_commit_repo();
     let repo = Repo::open(dir.path()).unwrap();
-    let diff = repo.diff_u0("HEAD~1", "HEAD").unwrap();
-    assert!(diff.contains("a.c"));
-    assert!(!diff.contains("notes.txt"));
+    let files = repo.changed_c_files("HEAD~1", "HEAD").unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!((files[0].status, files[0].new.path.as_str()), (ChangeStatus::Modified, "a.c"));
+    let diff = repo.diff_blobs(&files[0].old.id, &files[0].new.id).unwrap();
     assert!(diff.contains("@@ -2 +2 @@"));
 }
 
 #[test]
-fn show_reads_a_file_at_a_revision() {
+fn a_renamed_file_keeps_both_names() {
+    let dir = two_commit_repo();
+    git(dir.path(), &["mv", "a.c", "b \"b.c"]);
+    git(dir.path(), &["commit", "-q", "-m", "third"]);
+    let files = Repo::open(dir.path()).unwrap().changed_c_files("HEAD~1", "HEAD").unwrap();
+    assert_eq!(files.len(), 1);
+    let names = (files[0].old.path.as_str(), files[0].new.path.as_str());
+    assert_eq!((files[0].status, names), (ChangeStatus::Renamed, ("a.c", "b \"b.c")));
+}
+
+#[test]
+fn blob_reads_a_file_at_each_revision() {
     let dir = two_commit_repo();
     let repo = Repo::open(dir.path()).unwrap();
-    assert!(repo.show("HEAD~1", "a.c").unwrap().contains("return 1;"));
-    assert!(repo.show("HEAD", "a.c").unwrap().contains("return 2;"));
+    let file = repo.changed_c_files("HEAD~1", "HEAD").unwrap().remove(0);
+    let text = |id: &str| String::from_utf8(repo.blob(id, 1 << 20).unwrap()).unwrap();
+    assert!(text(&file.old.id).contains("return 1;"));
+    assert!(text(&file.new.id).contains("return 2;"));
+    assert!(repo.blob(&file.new.id, 8).is_err());
 }
 
 #[test]

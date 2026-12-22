@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet};
 use anyhow::Result;
 use tree_sitter::{Node, Tree};
 
-use crate::cfuncs::parse;
+use crate::cfuncs::{file_scope_items, next_node, parse};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Kind {
@@ -132,9 +132,9 @@ impl Typedefs {
     /// [`Typedefs::from_unit`], read from `tree`, the parse of `src`.
     pub fn from_tree(tree: &Tree, src: &str) -> Typedefs {
         let mut map = HashMap::new();
-        collect_typedefs(tree.root_node(), src.as_bytes(), &mut map);
+        collect_typedefs(tree, src.as_bytes(), &mut map);
         let mut holds = HashMap::new();
-        collect_holds(tree.root_node(), src.as_bytes(), &mut holds);
+        collect_holds(tree, src.as_bytes(), &mut holds);
         Typedefs { map, holds }
     }
 
@@ -143,17 +143,21 @@ impl Typedefs {
     /// a member's member, behind a typedef. A type the unit does not define
     /// counts as holding one, the safe answer for what this is used for.
     pub fn holds_pointer(&self, c_type: &str) -> bool {
-        self.holds_pointer_in(&unqualified(c_type), &mut HashSet::new())
-    }
-
-    fn holds_pointer_in(&self, key: &str, seen: &mut HashSet<String>) -> bool {
-        if !seen.insert(key.to_string()) {
-            return false;
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut open = vec![unqualified(c_type)];
+        while let Some(key) = open.pop() {
+            if seen.contains(&key) {
+                continue;
+            }
+            match self.holds.get(&key) {
+                Some(held) if held.pointer => return true,
+                Some(held) => open.extend(held.inner.iter().cloned()),
+                None if !(KNOWN_INT_NAMES.contains(&key.as_str()) || is_stdint(&key)) => return true,
+                None => {}
+            }
+            seen.insert(key);
         }
-        match self.holds.get(key) {
-            Some(held) => held.pointer || held.inner.iter().any(|inner| self.holds_pointer_in(inner, seen)),
-            None => !(KNOWN_INT_NAMES.contains(&key) || is_stdint(key)),
-        }
+        false
     }
 
     pub fn classify(&self, type_text: &str) -> Kind {
@@ -364,64 +368,56 @@ fn is_stdint(word: &str) -> bool {
     matches!(rest, "8_t" | "16_t" | "32_t" | "64_t")
 }
 
-const PREPROC_CONTAINERS: &[&str] = &["preproc_if", "preproc_ifdef", "preproc_else", "preproc_elif", "preproc_elifdef"];
-
-fn collect_typedefs(parent: Node, src: &[u8], map: &mut HashMap<String, Option<(Vec<String>, usize)>>) {
-    let mut cursor = parent.walk();
-    for item in parent.children(&mut cursor) {
-        match item.kind() {
-            "type_definition" => {
-                let Some(ty) = item.child_by_field_name("type") else { continue };
-                let base = match ty.kind() {
-                    "enum_specifier" => Some(vec!["enum".to_string()]),
-                    "struct_specifier" | "union_specifier" => Some(vec!["struct".to_string()]),
-                    _ => split_type(node_text(ty, src)).filter(|(_, s)| *s == 0).map(|(w, _)| w),
+fn collect_typedefs(tree: &Tree, src: &[u8], map: &mut HashMap<String, Option<(Vec<String>, usize)>>) {
+    for item in file_scope_items(tree).into_iter().filter(|n| n.kind() == "type_definition") {
+        let Some(ty) = item.child_by_field_name("type") else { continue };
+        let base = match ty.kind() {
+            "enum_specifier" => Some(vec!["enum".to_string()]),
+            "struct_specifier" | "union_specifier" => Some(vec!["struct".to_string()]),
+            _ => split_type(node_text(ty, src)).filter(|(_, s)| *s == 0).map(|(w, _)| w),
+        };
+        let mut c = item.walk();
+        for d in item.children_by_field_name("declarator", &mut c) {
+            if let Some((name, stars)) = typedef_declarator(d, src) {
+                let value = match (&base, stars) {
+                    (Some(words), Some(stars)) => Some((words.clone(), stars)),
+                    _ => None,
                 };
-                let mut c = item.walk();
-                for d in item.children_by_field_name("declarator", &mut c) {
-                    if let Some((name, stars)) = typedef_declarator(d, src) {
-                        let value = match (&base, stars) {
-                            (Some(words), Some(stars)) => Some((words.clone(), stars)),
-                            _ => None,
-                        };
-                        map.entry(name).or_insert(value);
-                    }
-                }
+                map.entry(name).or_insert(value);
             }
-            k if PREPROC_CONTAINERS.contains(&k) => collect_typedefs(item, src, map),
-            _ => {}
         }
     }
 }
 
 /// Records what every named structure, union and typedef in `node` holds.
 /// Function bodies are skipped: a type defined there is no parameter's.
-fn collect_holds(node: Node, src: &[u8], out: &mut HashMap<String, Holds>) {
-    match node.kind() {
-        "compound_statement" => return,
-        "struct_specifier" | "union_specifier" => {
-            if let (Some(name), Some(body)) = (node.child_by_field_name("name"), node.child_by_field_name("body")) {
-                let key = format!("{} {}", record_word(node), node_text(name, src));
-                out.entry(key).or_insert_with(|| body_holds(body, src));
+fn collect_holds(tree: &Tree, src: &[u8], out: &mut HashMap<String, Holds>) {
+    let mut cursor = tree.walk();
+    let mut skip = false;
+    while next_node(&mut cursor, skip) {
+        let node = cursor.node();
+        skip = node.kind() == "compound_statement";
+        match node.kind() {
+            "struct_specifier" | "union_specifier" => {
+                if let (Some(name), Some(body)) = (node.child_by_field_name("name"), node.child_by_field_name("body")) {
+                    let key = format!("{} {}", record_word(node), node_text(name, src));
+                    out.entry(key).or_insert_with(|| body_holds(body, src));
+                }
             }
-        }
-        "type_definition" => {
-            if let Some(ty) = node.child_by_field_name("type") {
-                let base = type_holds(ty, src);
-                let mut cursor = node.walk();
-                for d in node.children_by_field_name("declarator", &mut cursor) {
-                    if let Some((name, _)) = typedef_declarator(d, src) {
-                        let held = Holds { pointer: base.pointer || has_pointer(d), inner: base.inner.clone() };
-                        out.entry(name).or_insert(held);
+            "type_definition" => {
+                if let Some(ty) = node.child_by_field_name("type") {
+                    let base = type_holds(ty, src);
+                    let mut c = node.walk();
+                    for d in node.children_by_field_name("declarator", &mut c) {
+                        if let Some((name, _)) = typedef_declarator(d, src) {
+                            let held = Holds { pointer: base.pointer || has_pointer(d), inner: base.inner.clone() };
+                            out.entry(name).or_insert(held);
+                        }
                     }
                 }
             }
+            _ => {}
         }
-        _ => {}
-    }
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        collect_holds(child, src, out);
     }
 }
 
@@ -434,19 +430,24 @@ fn record_word(node: Node) -> &'static str {
     }
 }
 
-/// What the members listed in a structure or union body hold.
+/// What the members listed in a structure or union body hold, those of a
+/// structure or union written out in place among them.
 fn body_holds(body: Node, src: &[u8]) -> Holds {
     let mut held = Holds::default();
-    let mut cursor = body.walk();
-    for field in body.named_children(&mut cursor).filter(|n| n.kind() == "field_declaration") {
-        if let Some(ty) = field.child_by_field_name("type") {
-            let member = type_holds(ty, src);
-            held.pointer |= member.pointer;
-            held.inner.extend(member.inner);
-        }
-        let mut c = field.walk();
-        for d in field.children_by_field_name("declarator", &mut c) {
-            held.pointer |= has_pointer(d);
+    let mut open = vec![body];
+    while let Some(body) = open.pop() {
+        let mut cursor = body.walk();
+        for field in body.named_children(&mut cursor).filter(|n| n.kind() == "field_declaration") {
+            if let Some(ty) = field.child_by_field_name("type") {
+                match written_out(ty) {
+                    Some(inner) => open.push(inner),
+                    None => held.inner.extend(named_type(ty, src)),
+                }
+            }
+            let mut c = field.walk();
+            for d in field.children_by_field_name("declarator", &mut c) {
+                held.pointer |= has_pointer(d);
+            }
         }
     }
     held
@@ -455,28 +456,41 @@ fn body_holds(body: Node, src: &[u8]) -> Holds {
 /// What a value of the type a type node names holds: a structure or union
 /// written out in place is read on the spot, a named one is looked up later.
 fn type_holds(ty: Node, src: &[u8]) -> Holds {
+    match written_out(ty) {
+        Some(body) => body_holds(body, src),
+        None => Holds { pointer: false, inner: named_type(ty, src).into_iter().collect() },
+    }
+}
+
+/// The member list of a structure or union type written out in place.
+fn written_out(ty: Node) -> Option<Node> {
+    matches!(ty.kind(), "struct_specifier" | "union_specifier").then(|| ty.child_by_field_name("body")).flatten()
+}
+
+/// The name a type node looks a type up by; `None` for a built-in type.
+fn named_type(ty: Node, src: &[u8]) -> Option<String> {
     match ty.kind() {
-        "struct_specifier" | "union_specifier" => match ty.child_by_field_name("body") {
-            Some(body) => body_holds(body, src),
-            None => {
-                let name = ty.child_by_field_name("name").map_or("", |n| node_text(n, src));
-                Holds { pointer: false, inner: vec![format!("{} {name}", record_word(ty))] }
-            }
-        },
-        "type_identifier" => Holds { pointer: false, inner: vec![node_text(ty, src).to_string()] },
-        _ => Holds::default(),
+        "struct_specifier" | "union_specifier" => {
+            let name = ty.child_by_field_name("name").map_or("", |n| node_text(n, src));
+            Some(format!("{} {name}", record_word(ty)))
+        }
+        "type_identifier" => Some(node_text(ty, src).to_string()),
+        _ => None,
     }
 }
 
 /// Whether a declarator makes a pointer anywhere: `*p`, `*names[4]`,
 /// `(*fn)(int)`.
 fn has_pointer(node: Node) -> bool {
-    if node.kind() == "pointer_declarator" {
-        return true;
-    }
     let mut cursor = node.walk();
-    let found = node.children(&mut cursor).any(has_pointer);
-    found
+    loop {
+        if cursor.node().kind() == "pointer_declarator" {
+            return true;
+        }
+        if !next_node(&mut cursor, false) {
+            return false;
+        }
+    }
 }
 
 /// The name a typedef declarator defines, and its pointer levels (`None`

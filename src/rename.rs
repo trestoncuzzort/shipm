@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use anyhow::Result;
 use tree_sitter::{Node, Tree};
 
-use crate::cfuncs::{function_name, parse};
+use crate::cfuncs::{file_scope_items, function_name, next_node, parse};
 
 pub const OLD_SUFFIX: &str = "__shipm_old";
 
@@ -68,31 +68,19 @@ impl Unit {
 
     /// [`Unit::parse`], read from `tree`, the parse of `text`.
     pub fn from_tree(text: String, tree: &Tree) -> Unit {
-        let root = tree.root_node();
         let src = text.as_bytes();
 
         let mut idents = Vec::new();
-        let mut cursor = root.walk();
-        'walk: loop {
+        let mut cursor = tree.walk();
+        while next_node(&mut cursor, false) {
             let node = cursor.node();
             if node.kind() == "identifier" {
                 idents.push(Span { start: node.start_byte(), end: node.end_byte() });
             }
-            if cursor.goto_first_child() {
-                continue;
-            }
-            loop {
-                if cursor.goto_next_sibling() {
-                    continue 'walk;
-                }
-                if !cursor.goto_parent() {
-                    break 'walk;
-                }
-            }
         }
 
         let mut index = Index::default();
-        index.items(root, src);
+        index.items(tree, src);
         let defined = index.definitions.keys().cloned().collect();
         let mut variables = index.externs;
         variables.extend(index.definitions);
@@ -232,14 +220,9 @@ struct Index {
     linkage: HashMap<String, Vec<Span>>,
 }
 
-/// Kinds that hold file-scope items inside preprocessor conditionals (only
-/// in unpreprocessed text, as in tests).
-const PREPROC_CONTAINERS: &[&str] = &["preproc_if", "preproc_ifdef", "preproc_else", "preproc_elif", "preproc_elifdef"];
-
 impl Index {
-    fn items(&mut self, parent: Node, src: &[u8]) {
-        let mut cursor = parent.walk();
-        for item in parent.children(&mut cursor) {
+    fn items(&mut self, tree: &Tree, src: &[u8]) {
+        for item in file_scope_items(tree) {
             match item.kind() {
                 "function_definition" => {
                     if let Some(name) = function_name(item, src) {
@@ -249,7 +232,6 @@ impl Index {
                     }
                 }
                 "declaration" => self.declaration(item, src),
-                k if PREPROC_CONTAINERS.contains(&k) => self.items(item, src),
                 _ => {}
             }
         }

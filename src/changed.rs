@@ -61,10 +61,12 @@ fn by_name(fns: Vec<CFunction>) -> BTreeMap<String, Vec<CFunction>> {
     map
 }
 
+/// Whether a range falls inside a definition. The ranges are a diff's, in
+/// order and apart, so the first one not before the definition decides.
 fn touches(defs: &[CFunction], ranges: &[LineRange]) -> bool {
     defs.iter().any(|f| {
-        let span = LineRange { start: f.start_line, end: f.end_line };
-        ranges.iter().any(|r| r.intersects(&span))
+        let next = ranges.partition_point(|r| r.end < f.start_line);
+        ranges.get(next).is_some_and(|r| r.start <= f.end_line)
     })
 }
 

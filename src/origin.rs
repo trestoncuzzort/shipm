@@ -11,6 +11,8 @@
 //! to `#`), so a position is something to show and never something to decide
 //! by.
 
+use std::collections::HashMap;
+
 /// The source file and line of every line of a preprocessed unit.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Origins {
@@ -39,14 +41,17 @@ impl Origins {
 pub fn read_markers(raw: &str) -> (String, Origins) {
     let mut text = String::with_capacity(raw.len());
     let mut origins = Origins::default();
+    // By name, not by a search: `#line` lets a file name as many others as
+    // it has lines.
+    let mut numbers: HashMap<String, usize> = HashMap::new();
     for line in raw.split_inclusive('\n') {
         let Some((source, file)) = marker(line) else {
             text.push_str(line);
             origins.lines += 1;
             continue;
         };
-        let file = origins.files.iter().position(|f| *f == file).unwrap_or_else(|| {
-            origins.files.push(file);
+        let file = *numbers.entry(file).or_insert_with_key(|name| {
+            origins.files.push(name.clone());
             origins.files.len() - 1
         });
         let first = origins.lines + 1;

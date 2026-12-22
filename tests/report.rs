@@ -1,6 +1,6 @@
 use shipm::harness::Bounds;
 use shipm::model::{InputValue, Outcome};
-use shipm::receipt::{FunctionReceipt, FunctionRef, Parameter, Receipt, Tools, LIMITS, SCHEMA};
+use shipm::receipt::{FunctionReceipt, FunctionRef, Parameter, Receipt, Tools, UncheckedFile, LIMITS, SCHEMA};
 use shipm::report::{decode, markdown};
 
 fn receipt(functions: Vec<FunctionReceipt>) -> Receipt {
@@ -15,6 +15,7 @@ fn receipt(functions: Vec<FunctionReceipt>) -> Receipt {
         added: vec![FunctionRef { path: "src/a.c".into(), name: "fresh".into() }],
         removed: vec![],
         unchecked_headers: vec![],
+        unchecked_files: vec![],
     }
 }
 
@@ -43,6 +44,27 @@ fn changed_headers_are_named_not_passed_over() {
         markdown(&r).lines().next().unwrap(),
         "**shipm** `aaaaaaaaaaaa..bbbbbbbbbbbb`: 1 same, 1 added; 2 changed headers not checked."
     );
+}
+
+#[test]
+fn unchecked_files_are_named_with_their_reason() {
+    let mut r = receipt(vec![function("f", Outcome::Same { bounded: false, reason: None })]);
+    r.unchecked_files =
+        vec![UncheckedFile { path: "src/a\n# b.c".into(), reason: "a symbolic link\n<!-- @someone".into() }];
+    r.unchecked_headers = vec!["a.h".into()];
+    let text = markdown(&r);
+    assert_eq!(
+        text.lines().next().unwrap(),
+        "**shipm** `aaaaaaaaaaaa..bbbbbbbbbbbb`: 1 same, 1 added; 1 file not fully checked, 1 changed header not checked."
+    );
+    assert!(text.contains("\n- `src/a / # b.c`: a symbolic link / \\<!-- `@someone`.\n"), "{text}");
+}
+
+#[test]
+fn a_receipt_from_before_unchecked_files_still_reads() {
+    let mut old = serde_json::to_value(receipt(vec![])).unwrap();
+    old.as_object_mut().unwrap().remove("unchecked_files");
+    assert_eq!(serde_json::from_value::<Receipt>(old).unwrap(), receipt(vec![]));
 }
 
 fn function(name: &str, outcome: Outcome) -> FunctionReceipt {

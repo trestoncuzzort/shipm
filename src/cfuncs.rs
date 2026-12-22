@@ -1,19 +1,85 @@
 //! Finds C function definitions in source text with tree-sitter.
+//!
+//! A tree is as deep as its text nests, and a pull request can nest 60,000
+//! parentheses: code that walks one does it in a loop, never by calling
+//! itself for a child, or the stack runs out and shipm ends with no receipt.
 
 use std::collections::BTreeSet;
+use std::ops::ControlFlow;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
 use sha2::{Digest, Sha256};
-use tree_sitter::{Node, Parser, Tree};
+use tree_sitter::{Node, ParseOptions, Parser, Tree, TreeCursor};
 
-use crate::model::{CFunction, CParam};
+use crate::model::{CFunction, CParam, LineRange};
+
+/// The most time one parse may take. A unit of 50,000 lines takes well
+/// under a second; text written to confuse the parser can take hours.
+const PARSE_CAP: Duration = Duration::from_secs(30);
 
 /// Parses C source text. Syntax errors do not fail the parse: tree-sitter
 /// recovers, and callers decide what an error node means for them.
 pub fn parse(src: &str) -> Result<Tree> {
     let mut parser = Parser::new();
     parser.set_language(&tree_sitter_c::LANGUAGE.into()).map_err(|e| anyhow!("loading the C grammar: {e}"))?;
-    parser.parse(src, None).ok_or_else(|| anyhow!("the C parser returned no tree"))
+    let deadline = Instant::now() + PARSE_CAP;
+    let mut in_time = |_: &tree_sitter::ParseState| match Instant::now() < deadline {
+        true => ControlFlow::Continue(()),
+        false => ControlFlow::Break(()),
+    };
+    let bytes = src.as_bytes();
+    let options = ParseOptions::new().progress_callback(&mut in_time);
+    parser
+        .parse_with_options(&mut |at, _| bytes.get(at..).unwrap_or_default(), None, Some(options))
+        .ok_or_else(|| anyhow!("reading it as C took longer than {} s", PARSE_CAP.as_secs()))
+}
+
+/// Moves `cursor` to the next node in source order, parents before their
+/// children, passing over the children of the node it is on when `skip` is
+/// set. `false` at the end of the tree the cursor was made for.
+pub(crate) fn next_node(cursor: &mut TreeCursor, skip: bool) -> bool {
+    if !skip && cursor.goto_first_child() {
+        return true;
+    }
+    loop {
+        if cursor.goto_next_sibling() {
+            return true;
+        }
+        if !cursor.goto_parent() {
+            return false;
+        }
+    }
+}
+
+/// Kinds that hold file-scope items inside preprocessor conditionals.
+const PREPROC_CONTAINERS: &[&str] = &["preproc_if", "preproc_ifdef", "preproc_else", "preproc_elif", "preproc_elifdef"];
+
+/// Every item at file scope in source order, those inside preprocessor
+/// conditionals among them (only unpreprocessed text has any).
+pub(crate) fn file_scope_items(tree: &Tree) -> Vec<Node<'_>> {
+    let mut items = Vec::new();
+    let mut cursor = tree.walk();
+    let mut inside = true;
+    while next_node(&mut cursor, !inside) {
+        let node = cursor.node();
+        inside = PREPROC_CONTAINERS.contains(&node.kind());
+        if !inside {
+            items.push(node);
+        }
+    }
+    items
+}
+
+/// The lines at file scope that do not read as C: a function defined there
+/// is not among [`functions`].
+pub fn unread_lines(src: &str) -> Result<Vec<LineRange>> {
+    let tree = parse(src)?;
+    let lines = |n: Node| LineRange { start: n.start_position().row as u32 + 1, end: n.end_position().row as u32 + 1 };
+    if tree.root_node().kind() == "ERROR" {
+        return Ok(vec![lines(tree.root_node())]);
+    }
+    Ok(file_scope_items(&tree).into_iter().filter(|n| n.is_error()).map(lines).collect())
 }
 
 /// Every function definition at file scope, including those inside
@@ -25,9 +91,8 @@ pub fn functions(src: &str) -> Result<Vec<CFunction>> {
 
 /// [`functions`], read from `tree`, the parse of `src`.
 pub fn functions_in(tree: &Tree, src: &str) -> Vec<CFunction> {
-    let mut found = Vec::new();
-    collect(tree.root_node(), src.as_bytes(), &mut found);
-    found
+    let definitions = file_scope_items(tree).into_iter().filter(|n| n.kind() == "function_definition");
+    definitions.filter_map(|n| function(n, src.as_bytes())).collect()
 }
 
 /// Every function declared at file scope without a body (a prototype), in
@@ -39,8 +104,15 @@ pub fn prototypes(src: &str) -> Result<Vec<CFunction>> {
 
 /// [`prototypes`], read from `tree`, the parse of `src`.
 pub fn prototypes_in(tree: &Tree, src: &str) -> Vec<CFunction> {
+    let src = src.as_bytes();
     let mut found = Vec::new();
-    collect_prototypes(tree.root_node(), src.as_bytes(), &mut found);
+    for item in file_scope_items(tree).into_iter().filter(|n| n.kind() == "declaration") {
+        let mut cursor = item.walk();
+        found.extend(
+            item.children_by_field_name("declarator", &mut cursor)
+                .filter_map(|declarator| prototype(item, declarator, src)),
+        );
+    }
     found
 }
 
@@ -53,12 +125,7 @@ pub fn no_return_names(src: &str) -> Result<BTreeSet<String>> {
 
 /// [`no_return_names`], read from `tree`, the parse of `src`.
 pub fn no_return_names_in(tree: &Tree, src: &str) -> BTreeSet<String> {
-    let mut names = BTreeSet::new();
-    collect_no_return(tree.root_node(), src.as_bytes(), &mut names);
-    names
-}
-
-fn collect_no_return(node: Node, src: &[u8], out: &mut BTreeSet<String>) {
+    let src = src.as_bytes();
     // Words that say a function does not return, from the declaration
     // without a function body.
     let says = |n: Node| {
@@ -67,62 +134,20 @@ fn collect_no_return(node: Node, src: &[u8], out: &mut BTreeSet<String>) {
         head.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
             .any(|w| matches!(w, "noreturn" | "__noreturn__" | "_Noreturn"))
     };
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        match child.kind() {
-            "declaration" if says(child) => {
-                let mut c = child.walk();
-                for declarator in child.children_by_field_name("declarator", &mut c) {
-                    if let Some(f) = prototype(child, declarator, src) {
-                        out.insert(f.name);
-                    }
+    let mut names = BTreeSet::new();
+    for item in file_scope_items(tree) {
+        match item.kind() {
+            "declaration" if says(item) => {
+                let mut c = item.walk();
+                for declarator in item.children_by_field_name("declarator", &mut c) {
+                    names.extend(prototype(item, declarator, src).map(|f| f.name));
                 }
             }
-            "function_definition" if says(child) => {
-                if let Some(name) = function_name(child, src) {
-                    out.insert(name);
-                }
-            }
-            k if PREPROC_CONTAINERS.contains(&k) => collect_no_return(child, src, out),
+            "function_definition" if says(item) => names.extend(function_name(item, src)),
             _ => {}
         }
     }
-}
-
-/// Kinds that hold file-scope items inside preprocessor conditionals.
-const PREPROC_CONTAINERS: &[&str] = &["preproc_if", "preproc_ifdef", "preproc_else", "preproc_elif", "preproc_elifdef"];
-
-fn collect(node: Node, src: &[u8], out: &mut Vec<CFunction>) {
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        match child.kind() {
-            "function_definition" => {
-                if let Some(f) = function(child, src) {
-                    out.push(f);
-                }
-            }
-            k if PREPROC_CONTAINERS.contains(&k) => collect(child, src, out),
-            _ => {}
-        }
-    }
-}
-
-fn collect_prototypes(node: Node, src: &[u8], out: &mut Vec<CFunction>) {
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        match child.kind() {
-            "declaration" => {
-                let mut c = child.walk();
-                for declarator in child.children_by_field_name("declarator", &mut c) {
-                    if let Some(f) = prototype(child, declarator, src) {
-                        out.push(f);
-                    }
-                }
-            }
-            k if PREPROC_CONTAINERS.contains(&k) => collect_prototypes(child, src, out),
-            _ => {}
-        }
-    }
+    names
 }
 
 fn prototype(decl: Node, declarator: Node, src: &[u8]) -> Option<CFunction> {
@@ -222,12 +247,15 @@ fn first_declarator_child(node: Node) -> Option<Node> {
 
 /// The name a declarator declares: the first identifier in it.
 fn identifier_in(node: Node, src: &[u8]) -> Option<String> {
-    if node.kind() == "identifier" {
-        return Some(text(node, src));
-    }
     let mut cursor = node.walk();
-    let children: Vec<Node> = node.named_children(&mut cursor).collect();
-    children.into_iter().find_map(|c| identifier_in(c, src))
+    loop {
+        if cursor.node().kind() == "identifier" {
+            return Some(text(cursor.node(), src));
+        }
+        if !next_node(&mut cursor, false) {
+            return None;
+        }
+    }
 }
 
 fn parameters(list: Node, src: &[u8]) -> Vec<CParam> {
@@ -251,14 +279,16 @@ fn parameter(decl: Node, src: &[u8]) -> CParam {
     let mut base = Vec::new();
     let mut declarator = None;
     let mut cursor = decl.walk();
-    for (idx, child) in decl.children(&mut cursor).enumerate() {
-        let field = decl.field_name_for_child(idx as u32);
-        match field {
+    let mut more = cursor.goto_first_child();
+    while more {
+        let child = cursor.node();
+        match cursor.field_name() {
             Some("declarator") => declarator = Some(child),
             Some("type") => base.push(text(child, src)),
             _ if child.kind() == "type_qualifier" => base.push(text(child, src)),
             _ => {}
         }
+        more = cursor.goto_next_sibling();
     }
 
     let mut depth = 0;
@@ -310,7 +340,7 @@ fn text(node: Node, src: &[u8]) -> String {
 fn token_hash(node: Node, src: &[u8]) -> String {
     let mut tokens: Vec<&str> = Vec::new();
     let mut cursor = node.walk();
-    'walk: loop {
+    loop {
         let n = cursor.node();
         let is_comment = n.kind() == "comment";
         if !is_comment && n.child_count() == 0 {
@@ -319,16 +349,8 @@ fn token_hash(node: Node, src: &[u8]) -> String {
                 tokens.push(t);
             }
         }
-        if !is_comment && cursor.goto_first_child() {
-            continue;
-        }
-        loop {
-            if cursor.goto_next_sibling() {
-                continue 'walk;
-            }
-            if !cursor.goto_parent() {
-                break 'walk;
-            }
+        if !next_node(&mut cursor, is_comment) {
+            break;
         }
     }
     hex::encode(Sha256::digest(tokens.join(" ").as_bytes()))
