@@ -1,0 +1,19 @@
+# feat: fix perf-characteristics crashes without --paid or --vs-data (rebase
+# merge into master; base is the parent of the one landed commit).
+# For a vendor specific attribute (cfg->attri 0xc1 to 0xff, with cfg->attrl
+# within bounds) the old function passes cfg->paid to sscanf() and, when
+# cfg->attrl is not 0, cfg->vs_data to strlen(). Both are NULL when the
+# option is not given, so the old function crashes. The fixed one converts
+# --paid only when it is given and treats a missing --vs-data like an empty
+# one, and sends Set Features. It also refuses a --paid that is not a UUID
+# (-EINVAL, nothing sent), where the old function ignored the conversion's
+# failure and sent the command.
+repo = "https://github.com/linux-nvme/nvme-cli"
+pull_request = "https://github.com/linux-nvme/nvme-cli/pull/4509"
+base = "de92c0dd42146c40271960fb983c071a4776766a"
+head = "e2a7762d1a593ba75c4b6e5a8b8f2fb03ec09d53"
+file = "plugins/cmds-feat/feat-nvme.c"
+function = "perfc_set"
+apt = ["meson", "libjson-c-dev", "libssl-dev", "libkeyutils-dev", "libarchive-dev"]
+build = ["meson setup build"]
+expect = "changed_old_crashes"

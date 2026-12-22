@@ -1,0 +1,20 @@
+# ipops: refuse a malformed netmask (one commit on master).
+# The old code reads the netmask after the '/' with atoi(). For a suffix
+# that is not all digits it takes what atoi() makes of it: "10.0.0.0/x" and
+# "10.0.0.0/" give /0, which holds every IPv4 address (returns 1), and
+# "10.0.0.0/8x" is read as /8. The fix returns -1 for any suffix that is
+# empty, has a non-digit or is above 128. Well-formed netmasks keep their
+# result. No crash on a NUL-terminated string. (atoi() also ignores str.len,
+# so on a string that is not terminated the old code can read past it; the
+# pull request does not claim that as the defect.)
+# The function compared is the module API's copy of the check, the first
+# changed function in the diff. No caller in the tree uses it.
+repo = "https://github.com/kamailio/kamailio"
+pull_request = "https://github.com/kamailio/kamailio/pull/5265"
+base = "6da0c035f46f82bc0ae8c1a24508ff83e404c649"
+head = "a5a3d18d2ea164775d27c416c114eaecbcb850e6"
+file = "src/modules/ipops/api.c"
+function = "ipopsapi_ip_is_in_subnet"
+build = ["cmake -S . -B build -DCMAKE_EXPORT_COMPILE_COMMANDS=ON"]
+apt = ["bison", "flex"]
+expect = "changed"

@@ -1,0 +1,20 @@
+# Fix the uvarint encoding of the value 128 (squash merge into master).
+# The loop ran while val > 0x80, so a value that is, or that leaves after
+# whole 7-bit groups, exactly 0x80 (128, 16384, 16511, 2097152) was written
+# with 0x80 as its last byte: for 128 the old version writes `80` and returns
+# 1, the fixed one writes `80 01` and returns 2. With size 1 the old version
+# returns 1 and the fixed one -1. No crash on either side.
+# The function is the one the pull request's title and description name.
+# The build takes the command for this file from the project's host target
+# (SITL), printed by make without building anything.
+repo = "https://github.com/betaflight/betaflight"
+pull_request = "https://github.com/betaflight/betaflight/pull/15979"
+base = "a12049c58c4d9542dab18a803dad4608d2c1cc46"
+head = "c93b8b7162a760868025380c6e27608831571bea"
+file = "src/main/common/uvarint.c"
+function = "uvarintEncode"
+build = [
+  '''cmd=$(make -n TARGET=SITL obj/main/SITL/common/uvarint.o | sed -n 's/^.*&&  *\(gcc -c .*\/uvarint\.c\) *$/\1/p' | sed 's/\\/\\\\/g; s/"/\\"/g') && test -n "$cmd" && printf '[{"directory":"%s","file":"src/main/common/uvarint.c","command":"%s"}]\n' "$PWD" "$cmd" > compile_commands.json''',
+]
+compile_commands = "compile_commands.json"
+expect = "changed"

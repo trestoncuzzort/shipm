@@ -1,0 +1,20 @@
+# mruby-bin-mrbc: append .mrb to an input name that has no dot (merge commit
+# into master; base is its first parent).
+# The pull request names get_outfilename().
+# With a non-empty ext (".mrb" or ".c"), the old function replaces from the
+# last dot of the whole input name and appends nothing when there is no dot:
+# "prog" gives "prog", so mrbc writes over its source; "a.d/prog" gives
+# "a.mrb", "./prog" and ".profile" give ".mrb". The fix looks for the dot in
+# the file name only and appends the extension when there is none:
+# "prog.mrb", "a.d/prog.mrb", "./prog.mrb", ".profile.mrb". "-" stays "-" in
+# both. No crash on either side.
+repo = "https://github.com/mruby/mruby"
+pull_request = "https://github.com/mruby/mruby/pull/8026"
+base = "f07b5dc07a851e2c98aa33b3dcce8183fb6f66b9"
+head = "196ac8111362edef8e0dde1b140e431371a01965"
+file = "mrbgems/mruby-bin-mrbc/tools/mrbc/mrbc.c"
+function = "get_outfilename"
+apt = ["ruby", "rake"]
+build = ["rake -m"]
+compile_commands = "build/host/compile_commands.json"
+expect = "changed"

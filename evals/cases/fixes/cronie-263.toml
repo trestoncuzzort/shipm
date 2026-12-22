@@ -1,0 +1,25 @@
+# crond: do not load an orphaned crontab a second time (one commit rebased onto
+# master; base is its parent).
+# check_orphans() retries the crontabs whose owner could not be looked up. The
+# old function calls process_crontab() with no old database (NULL), so a copy
+# that a reload has loaded in the meantime is not looked for and the crontab is
+# linked into db a second time; every job of that user then starts twice. The
+# fix passes db as the old database too. The difference needs an orphan whose
+# owner getpwnam() now finds: the old and the new version then differ in the
+# last argument of process_crontab(), and in what db holds when it already held
+# that crontab. With no orphan, or an owner still unknown, both do the same.
+# No crash on either side.
+repo = "https://github.com/cronie-crond/cronie"
+pull_request = "https://github.com/cronie-crond/cronie/pull/263"
+base = "eac3e3dddab58a3ac1fbb95c1db265091e38c1a2"
+head = "e082df2a1bf06baae8100fc641da14a4403b4a40"
+file = "src/database.c"
+function = "check_orphans"
+build = [
+  "./autogen.sh",
+  "./configure",
+  "make cron-paths.h",
+  '''make -n src/database.o | python3 -I -c 'import json,os,re; c=re.search(r"^gcc .* src/database\.c", open(0).read(), re.M).group(0); print(json.dumps([{"directory":os.getcwd(),"file":"src/database.c","command":c}]))' > compile_commands.json''',
+]
+compile_commands = "compile_commands.json"
+expect = "changed"

@@ -1,0 +1,43 @@
+pull request	kept	case	function	function chosen by	expect	why left out
+https://github.com/linux-audit/audit-userspace/pull/576	kept	audit-userspace-576	audit_rule_fieldpair_data	named	changed	
+https://github.com/betaflight/betaflight/pull/15979	kept	betaflight-15979	uvarintEncode	named	changed	
+https://github.com/kdave/btrfs-progs/pull/1239	kept	btrfs-progs-1239	parse_u64	named	changed	
+https://github.com/kdave/btrfs-progs/pull/1242	kept	btrfs-progs-1242	cmd_filesystem_defrag	named	changed	
+https://github.com/kdave/btrfs-progs/pull/1243	kept	btrfs-progs-1243	parse_compression	named	changed	
+https://github.com/c-ares/c-ares/pull/1482	kept	c-ares-1482	ares_getaddrinfo_int	first changed	changed	
+https://github.com/containers/conmon/pull/738	kept	conmon-738	read_from_ctrl_buffer	named	changed	
+https://github.com/cronie-crond/cronie/pull/261	kept	cronie-261	get_range	named	changed_old_crashes	
+https://github.com/cronie-crond/cronie/pull/262	kept	cronie-262	set_time	named	changed	
+https://github.com/cronie-crond/cronie/pull/263	kept	cronie-263	check_orphans	first changed	changed	
+https://github.com/cyrusimap/cyrus-sasl/pull/1019	kept	cyrus-sasl-1019	parse_mechlist_file	named	changed	
+https://github.com/cyrusimap/cyrus-sasl/pull/1021	kept	cyrus-sasl-1021	cache_set_table_size	first changed	changed	
+https://github.com/fwupd/fwupd/pull/11580	kept	fwupd-11580	fu_kernel_parse_cmdline	named	changed	
+https://github.com/fwupd/fwupd/pull/11582	kept	fwupd-11582	fu_ihex_firmware_parse	first changed	changed	
+https://github.com/iNavFlight/inav/pull/12206	kept	inav-12206	uvarintEncode	named	changed	
+https://github.com/json-c/json-c/pull/1035	kept	json-c-1035	json_parse_uint64	named	changed	
+https://github.com/kamailio/kamailio/pull/5264	kept	kamailio-5264	ul_ka_parse_reply_codes	named	changed	
+https://github.com/kamailio/kamailio/pull/5265	kept	kamailio-5265	ipopsapi_ip_is_in_subnet	first changed	changed	
+https://github.com/kamailio/kamailio/pull/5290	kept	kamailio-5290	tr_eval_string	named	changed	
+https://github.com/acassen/keepalived/pull/2782	kept	keepalived-2782	vrrp_vscript_weight_handler	named	changed	
+https://github.com/acassen/keepalived/pull/2783	kept	keepalived-2783	inet_proto_a2n	named	changed	
+https://github.com/storaged-project/libblockdev/pull/1235	kept	libblockdev-1235	bd_swap_swapstatus	named	changed	
+https://github.com/obgm/libcoap/pull/2230	kept	libcoap-2230	coap_opt_parse	named	changed	
+https://github.com/libuv/libuv/pull/5529	kept	libuv-5529	uv_cpu_info	named	changed	
+https://github.com/lldpd/lldpd/pull/839	kept	lldpd-839	fp_strtofp	first changed	changed	
+https://github.com/lldpd/lldpd/pull/841	kept	lldpd-841	_lldpctl_atom_set_int_config	named	changed	
+https://github.com/mruby/mruby/pull/8026	kept	mruby-8026	get_outfilename	named	changed	
+https://github.com/mruby/mruby/pull/8030	kept	mruby-8030	ary_fill_parse_arg	first changed	changed	
+https://github.com/mruby/mruby/pull/8031	kept	mruby-8031	mrb_str_format	first changed	changed	
+https://github.com/nanopb/nanopb/pull/1207	left out					changes no function in a non-test .c file: generator/nanopb_generator.py and tests/regression/issue_453/{test.c,test.proto} only
+https://github.com/net-snmp/net-snmp/pull/1197	kept	net-snmp-1197	netsnmp_parse_ep_str	named	changed	
+https://github.com/linux-nvme/nvme-cli/pull/4509	kept	nvme-cli-4509	perfc_set	named	changed_old_crashes	
+https://github.com/linux-nvme/nvme-cli/pull/4514	kept	nvme-cli-4514	format_cmd	first changed	changed	
+https://github.com/linux-nvme/nvme-cli/pull/4557	kept	nvme-cli-4557	uint128_to_str	first changed	changed_old_crashes	
+https://github.com/open62541/open62541/pull/8686	kept	open62541-8686	UA_DateTime_parse	named	changed	
+https://github.com/OpenSC/OpenSC/pull/4009	kept	opensc-4009	sc_format_oid	named	changed	
+https://github.com/ostreedev/ostree/pull/3718	kept	ostree-3718	ot_admin_builtin_pin	first changed	changed	
+https://github.com/ostreedev/ostree/pull/3719	kept	ostree-3719	ostree_bootconfig_parser_clone	named	changed	
+https://github.com/p11-glue/p11-kit/pull/812	kept	p11-kit-812	parse_oid	named	changed	
+https://github.com/RsyncProject/rsync/pull/1237	kept	rsync-1237	id_parse	named	changed	
+https://github.com/sysstat/sysstat/pull/479	kept	sysstat-479	parse_valstr	named	changed	
+https://github.com/zephyrproject-rtos/zephyr/pull/123506	kept	zephyr-123506	sys_bitarray_popcount_region	first changed	changed_old_crashes	

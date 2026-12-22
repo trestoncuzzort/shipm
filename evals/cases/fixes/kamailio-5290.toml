@@ -1,0 +1,17 @@
+# pv: refuse an empty search string in s.replace (one commit on master).
+# With an empty literal search string, $(var(x){s.replace,,y}), st.len is 0,
+# so strncmp() matches wherever the value holds st.s[0] (the comma that ends
+# the empty parameter in the configuration) and the position does not move.
+# The old function returns the value unchanged when it has no comma, returns
+# -1 ("replacing result is too long") when it has one, and loops forever
+# when the replacement is empty too. The fix returns -1 at once. Neither
+# version crashes; the old one can hang.
+repo = "https://github.com/kamailio/kamailio"
+pull_request = "https://github.com/kamailio/kamailio/pull/5290"
+base = "042e36febd2e32062f817ada438ab41fdb775d2e"
+head = "08385fe67e90cce7dc85182afa0e5c23ad1ae001"
+file = "src/modules/pv/pv_trans.c"
+function = "tr_eval_string"
+build = ["cmake -S . -B build -DCMAKE_EXPORT_COMPILE_COMMANDS=ON"]
+apt = ["bison", "flex"]
+expect = "changed"

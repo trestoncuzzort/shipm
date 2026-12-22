@@ -1,0 +1,20 @@
+# ctrl: drop a rejected line instead of retrying it (one commit squashed onto
+# main; base is its parent).
+# read_from_ctrl_buffer() reads from the ctl or winsz fifo and hands each
+# complete line to line_process_func. When the handler returns FALSE the old
+# function returns at once and leaves the line at the start of the buffer, with
+# cbuf->len still counting it: the next read appends to it, the same line is
+# rejected again, and no later line is ever processed (once the buffer is full
+# the read asks for 0 bytes and conmon spins). The fix drops the rejected line
+# and goes on. The difference needs a read() that completes a line which the
+# handler rejects. Accepted lines are handled as before. No crash and no
+# out-of-bounds access on either side.
+repo = "https://github.com/containers/conmon"
+pull_request = "https://github.com/containers/conmon/pull/738"
+base = "4ceae7092e55445c37663e6e69cb544999588b7b"
+head = "accc03a0d5ae64b6a1695eb672f0f03790d3bb0f"
+file = "src/ctrl.c"
+function = "read_from_ctrl_buffer"
+apt = ["libglib2.0-dev", "libsystemd-dev", "meson", "ninja-build", "pkg-config"]
+build = ["meson setup build"]
+expect = "changed"

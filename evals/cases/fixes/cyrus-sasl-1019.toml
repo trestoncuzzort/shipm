@@ -1,0 +1,28 @@
+# lib: stop parse_mechlist_file looping on a line that ends early (three
+# commits, rebase merge into master; base is the parent of the first).
+# The plugin_list file named to sasl_server_init() holds one mechanism per
+# line. The old flag loop ran `while (*ptr != '\n')`, and grab_field() skips
+# the newline as white space, so on a line that ends in white space, a blank
+# line, or a last line without a newline ("a b" and end of file) the old
+# version never leaves the loop and never returns. The fix ends the loop at
+# the newline or the end of the string and skips blank lines. It also skips
+# a line with no mechanism name and a line longer than 1023 characters, and
+# returns SASL_NOMEM when the file or mechanism name cannot be allocated.
+# No crash on the hanging inputs: the old version loops, it does not fault,
+# so `changed`, not `changed_old_crashes`.
+# The function is the one the pull request's title and description name.
+repo = "https://github.com/cyrusimap/cyrus-sasl"
+pull_request = "https://github.com/cyrusimap/cyrus-sasl/pull/1019"
+base = "ee5d5552a008fe03583104466b38f34dc253c9b8"
+head = "2e8afc28b447db38652b1c0ba070ffa26ed2d408"
+file = "lib/server.c"
+function = "parse_mechlist_file"
+apt = ["autoconf", "automake", "libtool", "pkg-config", "libssl-dev"]
+build = [
+  "NOCONFIGURE=1 ./autogen.sh",
+  "./configure --disable-dependency-tracking",
+  "make -C include",
+  '''cmd=$(make -C lib server.lo V=1 | sed -n 's/^libtool: compile:  //p' | head -n 1 | sed 's/\\/\\\\/g; s/"/\\"/g') && test -n "$cmd" && printf '[{"directory":"%s","file":"server.c","command":"%s"}]\n' "$PWD/lib" "$cmd" > compile_commands.json''',
+]
+compile_commands = "compile_commands.json"
+expect = "changed"

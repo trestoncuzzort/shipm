@@ -1,0 +1,25 @@
+# entry: check the ends of a ~ range before picking (one commit rebased onto
+# master; base is its parent).
+# get_range() reads one range of a crontab time field from a FILE. For a random
+# range a~b the old function checks the ends against the field only after
+# picking a number: "50~70" in the minute field is accepted when the pick is 50
+# to 59 and refused otherwise. "0~2147483647" overflows an int in
+# high_ - low_ + 1, which is undefined behaviour (UBSan: signed integer
+# overflow). The fix returns EOF before the pick when low_ < low or
+# high_ > high. Ranges inside the field behave as before. The old version has
+# undefined behaviour and the fixed one does not, so the case expects
+# changed_old_crashes.
+repo = "https://github.com/cronie-crond/cronie"
+pull_request = "https://github.com/cronie-crond/cronie/pull/261"
+base = "57c29130afadfd43841d06f5fc88ab3b4c091128"
+head = "2edba0147dc98899fb5bab99e353a5048d284020"
+file = "src/entry.c"
+function = "get_range"
+build = [
+  "./autogen.sh",
+  "./configure",
+  "make cron-paths.h",
+  '''make -n src/entry.o | python3 -I -c 'import json,os,re; c=re.search(r"^gcc .* src/entry\.c", open(0).read(), re.M).group(0); print(json.dumps([{"directory":os.getcwd(),"file":"src/entry.c","command":c}]))' > compile_commands.json''',
+]
+compile_commands = "compile_commands.json"
+expect = "changed_old_crashes"

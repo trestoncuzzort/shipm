@@ -1,0 +1,25 @@
+# libsnmp: fix port truncation in netsnmp_parse_ep_str() (one commit on master;
+# base is its parent).
+# The pull request names netsnmp_parse_ep_str().
+# The old function checks atoi() of the port text, then copies the text itself
+# into char port[6] with strlcpy(), which cuts it after five characters:
+# "0000161" is stored as "00001" (port 1), and "4294967297" passes the check on
+# LP64 and is stored as "42949". The fix stores the number strtoul() read:
+# "161" for the first, and it refuses the second (returns 0). A port without
+# leading zeros up to 65535 is stored as before. No crash on either side.
+# (ISO C leaves atoi() undefined for a number that does not fit an int; glibc
+# returns the low bits, and nothing faults, so this is expected `changed`.)
+# The database is written from the line libtool prints for this one object, so
+# it has the flags `make` uses.
+repo = "https://github.com/net-snmp/net-snmp"
+pull_request = "https://github.com/net-snmp/net-snmp/pull/1197"
+base = "12135df07eeb1a0e651bf3295f101699ed7e9dc3"
+head = "0bc02a520bd603d08894a414e98ac11674f9cebc"
+file = "snmplib/transports/snmpIPBaseDomain.c"
+function = "netsnmp_parse_ep_str"
+build = [
+  "./configure --with-defaults",
+  "mkdir -p build && make -C snmplib transports/snmpIPBaseDomain.lo > build/make.log",
+  '''python3 -I -c 'import json, os; cmd = next(l for l in open("build/make.log") if l.startswith("libtool: compile:") and "-fPIC" in l).split(":", 2)[2].strip(); json.dump([{"directory": os.path.abspath("snmplib"), "command": cmd, "file": "transports/snmpIPBaseDomain.c"}], open("build/compile_commands.json", "w"))' ''',
+]
+expect = "changed"

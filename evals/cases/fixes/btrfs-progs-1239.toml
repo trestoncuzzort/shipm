@@ -1,0 +1,23 @@
+# parse_u64: reject an empty string (two commits on devel: the fix, then
+# quotes around the value in two error messages of common/string-utils.c).
+# For "", strtoull() converts nothing and *endptr is the terminating NUL, so
+# the old function stores 0 and returns 0. The fix returns -EINVAL and
+# leaves *result alone. The empty string is the only input that changes. No
+# crash on either side.
+repo = "https://github.com/kdave/btrfs-progs"
+pull_request = "https://github.com/kdave/btrfs-progs/pull/1239"
+base = "9525e3973cd18f715967a367bec73416da01e0af"
+head = "ddfdb673dc1dff20ff8f72030e2693195ede404e"
+file = "common/parse-utils.c"
+function = "parse_u64"
+# btrfs-progs builds with autotools and make: configure writes
+# include/config.h, and the database is the one command make would run for
+# this file.
+build = [
+  "./autogen.sh",
+  "./configure --disable-documentation --disable-python",
+  '''make -n V=1 common/parse-utils.o | grep -- ' -c common/parse-utils.c ' | sed 's/ *\\$//' | jq -R --arg dir "$PWD" '[{directory: $dir, file: "common/parse-utils.c", command: .}]' > compile_commands.json''',
+]
+compile_commands = "compile_commands.json"
+apt = ["autoconf", "automake", "pkg-config", "liblzo2-dev", "libzstd-dev", "libblkid-dev", "uuid-dev", "zlib1g-dev", "libext2fs-dev", "libudev-dev"]
+expect = "changed"

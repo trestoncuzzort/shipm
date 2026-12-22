@@ -1,0 +1,17 @@
+# json_parse_uint64: set errno to EINVAL when refusing a negative number
+# (squash merge into master).
+# For a string whose first character after white space is '-' ("-5",
+# "\t-5", "-"), the old version returns 1 and leaves errno as the caller had
+# it (0 from the `errno = 0` at the top of the function). The fixed version
+# returns 1 and sets errno to EINVAL. The return value and *retval are the
+# same on both sides: the only difference is errno. No crash on either side.
+# The function is the one the pull request's title and description name.
+repo = "https://github.com/json-c/json-c"
+pull_request = "https://github.com/json-c/json-c/pull/1035"
+base = "c35996e42442db41bc340c26723160baa03eedf7"
+head = "0b01ae5f5df3c1ff966ed41f3d993cf23b719f7e"
+file = "json_util.c"
+function = "json_parse_uint64"
+apt = ["cmake"]
+build = ["cmake -S . -B build -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DBUILD_TESTING=OFF -DBUILD_APPS=OFF"]
+expect = "changed"

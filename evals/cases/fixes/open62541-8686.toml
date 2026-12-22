@@ -1,0 +1,20 @@
+# fix(core): do not truncate the year in UA_DateTime_parse to 16 bit (squash
+# merge into master).
+# The pull request names UA_DateTime_parse.
+# The old function casts a year of up to five digits to UA_Int16 before the
+# range check, so a year outside the DateTime range is accepted when its lower
+# 16 bits are a year inside it: "67560-01-15T12:30:45Z" is parsed as 2024 and
+# returns UA_STATUSCODE_GOOD. The fix keeps the year as an int and returns
+# UA_STATUSCODE_BADDECODINGERROR. No crash on either side: the narrowing
+# conversion is implementation-defined, not undefined.
+repo = "https://github.com/open62541/open62541"
+pull_request = "https://github.com/open62541/open62541/pull/8686"
+base = "cf58d6666a6f9a32211ec39a7da2717e2464d9db"
+head = "e21f8d46cd46c2f8adcd38029b560c1a84006124"
+file = "src/ua_types.c"
+function = "UA_DateTime_parse"
+build = [
+  "cmake -S . -B build -DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
+  "cmake --build build --target open62541-code-generation",
+]
+expect = "changed"

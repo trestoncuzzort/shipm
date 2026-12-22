@@ -1,0 +1,26 @@
+# ihex: Do not allow data that overlaps the previous record by one byte
+# (rebase merge into main).
+# addr_last is the address of the last byte written, but the overlap check
+# was `addr < addr_last`. A data record that starts exactly on that byte,
+# such as ":01000000AA55" then ":01000000BB44", was accepted by the old
+# version and its bytes appended, giving AA BB although both are at address
+# 0. The fixed version returns FALSE with "invalid address 0x0, last was 0x0
+# on line 2" once a data record has been read. No crash on either side.
+# The description names no function, so this is the first changed function,
+# in diff order, in a .c file that is not a test.
+repo = "https://github.com/fwupd/fwupd"
+pull_request = "https://github.com/fwupd/fwupd/pull/11582"
+base = "aff4b40b8ba27d99b09d1f78c07de90bcf441006"
+head = "bb7f7a355c3703e6fbac28165ce921d400381035"
+file = "libfwupdplugin/fu-ihex-firmware.c"
+function = "fu_ihex_firmware_parse"
+apt = ["meson", "ninja-build", "pkg-config", "gettext", "cargo", "python3-jinja2", "hwdata", "libglib2.0-dev", "libusb-1.0-0-dev", "libsqlite3-dev", "libcurl4-openssl-dev", "zlib1g-dev", "liblzma-dev"]
+# The switches of the project's own library CI job
+# (contrib/ci/ubuntu-library-build.sh) with -Dbuild=standalone, which has
+# libfwupdplugin. Ubuntu 24.04's libxmlb is too old, so Meson builds the
+# project's wrap of it. The second command generates the struct headers.
+build = [
+  "meson setup build -Dbuild=standalone -Ddocs=disabled -Dman=false -Dauto_features=disabled -Dtests=false -Dplugin_uefi_capsule_splash=false -Dlibxmlb:introspection=false -Dlibxmlb:gtkdoc=false -Dlibxmlb:tests=false",
+  '''ninja -C build $(ninja -C build -t targets all | sed -n 's/^\(libfwupd[a-z]*\/[a-z0-9-]*-struct\.h\):.*/\1/p')''',
+]
+expect = "changed"

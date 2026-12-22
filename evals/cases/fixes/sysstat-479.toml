@@ -1,0 +1,22 @@
+# common: Refuse a number too large for an int in parse_valstr() (merge
+# commit into master; base is its first parent).
+# For a string of digits too large for an int, the old function reads it with
+# atoi(), which glibc cuts to 32 bits: "4294967297" with max_val 8 returns 0
+# (success) with *val = 1. The fixed one reads it with strtol() and returns 1
+# (refused). The versions also differ for any number that is refused: the old
+# one has already stored it in *val, the new one leaves *val alone. ISO C
+# leaves atoi() undefined for a value that does not fit; glibc defines it,
+# and nothing crashes on either side, so this is "changed".
+repo = "https://github.com/sysstat/sysstat"
+pull_request = "https://github.com/sysstat/sysstat/pull/479"
+base = "c240eeb6b2dc141a8ee64db4e41d3aa76a23be45"
+head = "fd06f8ac1312046f9a8c4beeddbec6d72eb6250a"
+file = "common.c"
+function = "parse_valstr"
+apt = ["gettext"]
+build = [
+  "./configure",
+  '''python3 -I -c 'import json, os, subprocess; out = subprocess.check_output(["make", "-s", "-n", "common.o"], text=True); cmd = [l for l in out.splitlines() if l.endswith(" common.c")][-1]; json.dump([{"directory": os.getcwd(), "file": "common.c", "command": cmd}], open("compile_commands.json", "w"))' ''',
+]
+compile_commands = "compile_commands.json"
+expect = "changed"

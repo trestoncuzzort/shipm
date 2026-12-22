@@ -1,0 +1,18 @@
+# cmds-admin: refuse format --block-size for all namespaces (rebase merge
+# into master; base is the parent of the one landed commit).
+# When the format goes to all namespaces (--namespace-id=0xffffffff, or
+# Identify Controller FNA bit 0 set), no namespace is identified, so a
+# --block-size cannot be turned into an LBA format. The old function drops
+# it, sends Format NVM with LBAF 0 and returns what that command returns (0
+# on success). The fixed one returns -EINVAL before sending anything. Without
+# --block-size, or for one namespace, nothing changes. No crash on either
+# side.
+repo = "https://github.com/linux-nvme/nvme-cli"
+pull_request = "https://github.com/linux-nvme/nvme-cli/pull/4514"
+base = "e2a7762d1a593ba75c4b6e5a8b8f2fb03ec09d53"
+head = "e39559dd7dda548e68514dbbc8db01e07e1e0dfc"
+file = "plugins/cmds-admin/cmds-admin-plugin.c"
+function = "format_cmd"
+apt = ["meson", "libjson-c-dev", "libssl-dev", "libkeyutils-dev", "libarchive-dev"]
+build = ["meson setup build"]
+expect = "changed"

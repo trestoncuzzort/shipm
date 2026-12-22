@@ -1,0 +1,17 @@
+# Fix uvarintEncode() for the value 128 (FrSky OSD frame length) (merge
+# commit into maintenance-10.x; base is its first parent).
+# The loop ran while val > 0x80, so a value that is, or that leaves after
+# whole 7-bit groups, exactly 0x80 (128, 16384, 16511, 2097152) was written
+# with 0x80 as its last byte: for 128 the old version writes `80` and returns
+# 1, the fixed one writes `80 01` and returns 2. With size 1 the old version
+# returns 1 and the fixed one -1. No crash on either side.
+# The function is the one the pull request's title and description name.
+repo = "https://github.com/iNavFlight/inav"
+pull_request = "https://github.com/iNavFlight/inav/pull/12206"
+base = "39e79200cc826d8bcb0e2205ac99d32132507ae5"
+head = "dbcd086444f6eb3a1eb2adfac64f3f624aeb3a03"
+file = "src/main/common/uvarint.c"
+function = "uvarintEncode"
+apt = ["cmake", "ruby"]
+build = ["cmake -S . -B build -DSITL=ON -DCMAKE_EXPORT_COMPILE_COMMANDS=ON"]
+expect = "changed"

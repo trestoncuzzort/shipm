@@ -1,0 +1,23 @@
+# mruby-array-ext: tell a nil argument of Array#fill from a missing one (merge
+# commit into master; base is its first parent).
+# The pull request names ary_fill_parse_arg (__fill_parse_arg in Ruby) as the
+# function that now uses argc. It is also the first changed function in diff
+# order.
+# It returns [start, length] for Array#fill. The old function reads a nil that
+# was passed as an argument that was not: without a block, a nil value gives
+# [0, 0], so does a nil start with a length, where the fix gives the start 0
+# and the given length, or the whole array. A negative length (given, or left
+# by a start past the end) is turned into 0 by the old function and passed on
+# by the fix. The fix also returns values with mrb_int_value() instead of
+# mrb_fixnum_value(), which in a word-boxed build cuts a length of 2**63 - 1.
+# No crash on either side.
+repo = "https://github.com/mruby/mruby"
+pull_request = "https://github.com/mruby/mruby/pull/8030"
+base = "a9750e061cf429df9440a88264a3c844b13ea206"
+head = "91063d301eb5db12d3a6a87b821db5448787f58a"
+file = "mrbgems/mruby-array-ext/src/array.c"
+function = "ary_fill_parse_arg"
+apt = ["ruby", "rake"]
+build = ["rake -m"]
+compile_commands = "build/host/compile_commands.json"
+expect = "changed"

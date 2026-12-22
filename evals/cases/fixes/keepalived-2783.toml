@@ -1,0 +1,24 @@
+# vrrp: accept numeric ipproto values up to 255 (merge commit into master;
+# base is its first parent).
+# inet_proto_a2n() turns the ipproto word of a rule in static_rules or
+# virtual_rules into a protocol number. The old function refuses a number above
+# INT8_MAX: after optional white space, a decimal number from 128 to 255 and
+# nothing else ("132", "200", "255", "00249") returns -1, so the rule is
+# installed without the selector and matches every protocol. The fix compares
+# with UINT8_MAX and returns the number. 0 to 127, numbers above 255, a leading
+# '-' and protocol names give the same result in both ("200x" is refused by
+# both). No crash and no undefined behaviour on either side.
+repo = "https://github.com/acassen/keepalived"
+pull_request = "https://github.com/acassen/keepalived/pull/2783"
+base = "f2983ef3e85f4365d53e0bfb3ab54798a3b8999d"
+head = "48acfd755b1563388188f9074d4e07b8b6fc0305"
+file = "keepalived/vrrp/vrrp_iprule.c"
+function = "inet_proto_a2n"
+apt = ["libglib2.0-dev", "libip4tc-dev", "libip6tc-dev", "libipset-dev", "libmagic-dev", "libmnl-dev", "libnfnetlink-dev", "libnftnl-dev", "libnl-3-dev", "libnl-genl-3-dev", "libnl-route-3-dev", "libpcre2-dev", "libsnmp-dev", "libssl-dev", "libsystemd-dev", "libxtables-dev"]
+build = [
+  "./autogen.sh",
+  "./configure",
+  '''make V=1 --no-print-directory -C keepalived/vrrp -n vrrp_iprule.o | python3 -I -c 'import json,os,re; c=re.search(r"^gcc .* vrrp_iprule\.c", open(0).read(), re.M).group(0); print(json.dumps([{"directory":os.path.abspath("keepalived/vrrp"),"file":"vrrp_iprule.c","command":c}]))' > compile_commands.json''',
+]
+compile_commands = "compile_commands.json"
+expect = "changed"

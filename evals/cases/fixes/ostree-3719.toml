@@ -1,0 +1,39 @@
+# bootconfig: keep the boot counters when cloning (merge commit; base is its
+# first parent).
+# For a parser whose entry carries boot counters (read from a file name such
+# as ostree-1+3.conf or ostree-1+2-1.conf, so tries_left or tries_done is not
+# 0), the old clone leaves both counters 0. The fixed clone copies them. For a
+# parser with both counters 0 the two give the same clone. No crash on either
+# side.
+# Function: the one the pull request names.
+repo = "https://github.com/ostreedev/ostree"
+pull_request = "https://github.com/ostreedev/ostree/pull/3719"
+base = "a19f6e169852587bb206a6a4665939075d607af0"
+head = "e79bfd131db51f334b3e074257898cc96721b6d5"
+file = "src/libostree/ostree-bootconfig-parser.c"
+function = "ostree_bootconfig_parser_clone"
+apt = ["autoconf", "automake", "bison", "libtool", "pkg-config", "systemd-dev", "e2fslibs-dev", "libarchive-dev", "libattr1-dev", "libavahi-client-dev", "libavahi-glib-dev", "libcap-dev", "libcurl4-openssl-dev", "libfuse3-dev", "libglib2.0-dev", "libgpgme-dev", "liblzma-dev", "libmount-dev", "libselinux1-dev", "libsoup-3.0-dev", "libsystemd-dev", "zlib1g-dev"]
+build = [
+    "env NOCONFIGURE=1 ./autogen.sh",
+    "./configure",
+    'mkdir -p build && printf "shipm-headers: \$(BUILT_SOURCES)\n" > build/headers.mk',
+    "make -f Makefile -f build/headers.mk shipm-headers",
+    # make is given this as its compiler for the one object: it writes down the
+    # command for ostree-bootconfig-parser.c, then runs gcc with it.
+    '''mkdir -p build && cat > build/record-cc <<'EOF'
+#!/usr/bin/env python3
+import json, os, sys
+
+args = sys.argv[1:]
+source = [a for a in args if os.path.basename(a) == "ostree-bootconfig-parser.c"]
+database = os.path.join(os.path.dirname(os.path.abspath(__file__)), "compile_commands.json")
+if source and "-c" in args and not os.path.exists(database):
+    with open(database, "w") as out:
+        json.dump([{"directory": os.getcwd(), "file": source[0], "arguments": ["gcc", *args]}], out, indent=1)
+os.execvp("gcc", ["gcc", *args])
+EOF
+chmod +x build/record-cc''',
+    'make CC="$PWD/build/record-cc" src/libostree/libostree_1_la-ostree-bootconfig-parser.lo',
+    "test -s build/compile_commands.json",
+]
+expect = "changed"

@@ -1,0 +1,28 @@
+# saslauthd: reject a negative or too large -t and -s value (rebase merge
+# into master).
+# cache_set_table_size() stored strtol()'s result in an unsigned int before
+# its `<= 0` check, so -s "-1" became 4294967295 KB. The old version then
+# does not return in practice: it looks for a prime whose table size, cut to
+# 32 bits, reaches the byte count, and the first one is over ten million
+# primes on, each found by a fresh sieve. The fix checks the long first, logs
+# an error and calls exit(1). It also refuses, the same way, trailing
+# characters ("5x", which the old version took as 5 KB) and values over
+# 2096127 KB. No crash and no undefined behaviour in the old version of this
+# function: it hangs, so `changed`, not `changed_old_crashes`.
+# The pull request names two functions, cache_set_timeout() and
+# cache_set_table_size(); this is the first one the diff changes.
+repo = "https://github.com/cyrusimap/cyrus-sasl"
+pull_request = "https://github.com/cyrusimap/cyrus-sasl/pull/1021"
+base = "2e8afc28b447db38652b1c0ba070ffa26ed2d408"
+head = "640edb41fc8aff580dc8f09f60a1847e25a6321a"
+file = "saslauthd/cache.c"
+function = "cache_set_table_size"
+apt = ["autoconf", "automake", "libtool", "pkg-config", "libssl-dev"]
+build = [
+  "NOCONFIGURE=1 ./autogen.sh",
+  "./configure --disable-dependency-tracking",
+  "make -C include",
+  '''cmd=$(make -C saslauthd cache.o V=1 | grep ' -c -o cache.o ' | sed 's/\\/\\\\/g; s/"/\\"/g') && test -n "$cmd" && printf '[{"directory":"%s","file":"cache.c","command":"%s"}]\n' "$PWD/saslauthd" "$cmd" > compile_commands.json''',
+]
+compile_commands = "compile_commands.json"
+expect = "changed"

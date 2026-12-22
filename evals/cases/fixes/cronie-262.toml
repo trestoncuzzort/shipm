@@ -1,0 +1,25 @@
+# crond: follow a timezone change that keeps the DST flag (one commit rebased
+# onto master; base is its parent).
+# set_time() reads the clock into StartTime and derives clockTime, the local
+# minute, with the offset GMToff. The old function refreshes GMToff only when
+# tm_isdst differs from the flag it kept in a static variable, so a change of
+# the UTC offset with the same flag (UTC to Asia/Tokyo, tm_gmtoff 0 to 32400)
+# leaves GMToff and clockTime on the old local time. The fix compares the offset
+# itself. The two differ when initialize is 0, the offset differs from GMToff
+# and tm_isdst equals the remembered flag. The inputs are what time() and
+# localtime() return, and the globals. The function returns nothing. No crash on
+# either side.
+repo = "https://github.com/cronie-crond/cronie"
+pull_request = "https://github.com/cronie-crond/cronie/pull/262"
+base = "ebf1ddf22bf23f5bc47dc26ec8fe16bfce994a8f"
+head = "eac3e3dddab58a3ac1fbb95c1db265091e38c1a2"
+file = "src/cron.c"
+function = "set_time"
+build = [
+  "./autogen.sh",
+  "./configure",
+  "make cron-paths.h",
+  '''make -n src/cron.o | python3 -I -c 'import json,os,re; c=re.search(r"^gcc .* src/cron\.c", open(0).read(), re.M).group(0); print(json.dumps([{"directory":os.getcwd(),"file":"src/cron.c","command":c}]))' > compile_commands.json''',
+]
+compile_commands = "compile_commands.json"
+expect = "changed"

@@ -1,0 +1,24 @@
+# mruby-sprintf: count characters, not bytes, in %s, %p and %c (merge commit
+# into master; base is its first parent).
+# The pull request names no C function, so the function is the first changed
+# one in diff order: mrb_str_format.
+# Under MRB_UTF8_STRING the old function takes the precision and width of %s
+# and %p in bytes and asks a %c string to be one byte long. "%.2s" of "héllo"
+# gives "h\xC3" (the é cut in two) where the fix gives "hé"; "%5s|" of "é"
+# pads with three spaces instead of four; "%c" of "é" raises ArgumentError
+# where the fix writes é. Strings read as bytes, and builds without
+# MRB_UTF8_STRING, get the same result from both. No crash on either side.
+# mruby's default config does not carry mruby-encoding, which defines
+# MRB_UTF8_STRING, so the build is the project's CI config (ci/gcc-clang) and
+# the database is that of its `bintest` target, which has full-core. The two
+# MRUBY_CI_* switches are the config's own and only drop other targets.
+repo = "https://github.com/mruby/mruby"
+pull_request = "https://github.com/mruby/mruby/pull/8031"
+base = "91063d301eb5db12d3a6a87b821db5448787f58a"
+head = "fb2f2a78954005d642d6b1b358812e60d9eb20ef"
+file = "mrbgems/mruby-sprintf/src/sprintf.c"
+function = "mrb_str_format"
+apt = ["ruby", "rake"]
+build = ["MRUBY_CONFIG=ci/gcc-clang MRUBY_CI_ABI_ONLY=1 MRUBY_CI_EMULATED=1 rake -m"]
+compile_commands = "build/bintest/compile_commands.json"
+expect = "changed"

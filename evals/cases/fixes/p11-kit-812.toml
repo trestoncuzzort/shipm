@@ -1,0 +1,20 @@
+# persist: accept an object-id with the digit 8 (one commit on master; base is
+# its parent).
+# The old function checks an object-id value with
+# strspn(value, "0123456790."), a set with no 8, so it returns false for any
+# value holding an 8, such as "1.2.840.113549.1.9.1". The fixed function goes
+# on to encode it and returns true with the DER in attr. A value with no 8
+# gives the same result. No crash on either side.
+# Function: the one the pull request names.
+# The project builds with Meson into _build (its tree already has a folder
+# named build); persist.c includes basic.asn.h, which the build generates.
+repo = "https://github.com/p11-glue/p11-kit"
+pull_request = "https://github.com/p11-glue/p11-kit/pull/812"
+base = "8ac80dfa60aff07f80311de91b6cc79774fbbbe3"
+head = "1a9b1b0fb6e6c79533be15b167223908acb0f1a2"
+file = "common/persist.c"
+function = "parse_oid"
+apt = ["gettext", "libffi-dev", "libtasn1-6-dev", "libtasn1-bin", "meson", "ninja-build", "pkg-config"]
+build = ["meson setup _build", "ninja -C _build common/basic.asn.h"]
+compile_commands = "_build/compile_commands.json"
+expect = "changed"

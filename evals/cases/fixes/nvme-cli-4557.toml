@@ -1,0 +1,20 @@
+# shared: fix l10n grouping with a multi-byte thousands separator (rebase
+# merge into master; base is the parent of the one landed commit).
+# With l10n on, the old function decides where a separator goes from the
+# number of bytes written so far and counts the separator as one byte. With
+# a longer one (U+202F, three bytes, in fr_FR.UTF-8) every digit after the
+# third gets a separator of its own: 24499797 comes back as "2 4 4 9 9 797",
+# the fix returns "24 499 797". From 18 digits on, the old function also
+# writes in front of its 60 byte buffer (undefined behaviour), so the fix
+# removes that too. The fixed version counts digits and does not write out
+# of bounds. With an empty or one byte separator, or with l10n off, both
+# versions return the same string.
+repo = "https://github.com/linux-nvme/nvme-cli"
+pull_request = "https://github.com/linux-nvme/nvme-cli/pull/4557"
+base = "fdbd7dc9de32ab241f8e63e795da2d45d1842496"
+head = "e2ad5688bc2a9ffb02c5247231ce2ca67ad0c140"
+file = "shared/uint128-util.c"
+function = "uint128_to_str"
+apt = ["meson", "libjson-c-dev", "libssl-dev", "libkeyutils-dev", "libarchive-dev"]
+build = ["meson setup build"]
+expect = "changed_old_crashes"

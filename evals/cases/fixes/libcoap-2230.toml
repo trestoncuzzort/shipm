@@ -1,0 +1,19 @@
+# coap_option.c: reject option delta > 65535 (one commit on develop; base is
+# its parent).
+# The pull request names coap_opt_parse().
+# For a delta nibble of 14, the old function adds the second extended byte to
+# the 16-bit result->delta without a check. With a first extended byte of 0xFE
+# and a second of 0xF3 or more the delta (65536 to 65548) wraps to 0 to 12 and
+# the option is accepted: E0 FE F3 returns 3 with delta 0. The fix adds in 32
+# bits and returns 0 above 65535. Every other input keeps its result. No crash
+# on either side.
+# DTLS and the documentation are off, as in one of the project's own CI builds:
+# without a TLS library installed the default needs the tinydtls submodule.
+repo = "https://github.com/obgm/libcoap"
+pull_request = "https://github.com/obgm/libcoap/pull/2230"
+base = "45ace062bf5cbe60ef9e4e4883fc844228c5f8ca"
+head = "fcba07401177913a7fcc6a88b8b931d95ab51eb3"
+file = "src/coap_option.c"
+function = "coap_opt_parse"
+build = ["cmake -S . -B build -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DENABLE_DTLS=OFF -DENABLE_DOCS=OFF"]
+expect = "changed"

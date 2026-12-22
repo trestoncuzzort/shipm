@@ -1,0 +1,24 @@
+# mkfs: match the --compress type by its whole name (one commit on devel).
+# The old code compares with strncmp(str, "zlib", type_size), where
+# type_size is the length up to ':', so any prefix of a name matches, the
+# empty one too: "", ":3" and "z" give zlib, "l" gives lzo, "zs" gives zstd
+# (each returns 0). The fix returns 1 for them. Whole names, with or without
+# a level, and "no" keep their result. Types that were already refused are
+# still refused, now with a message. No crash on either side.
+repo = "https://github.com/kdave/btrfs-progs"
+pull_request = "https://github.com/kdave/btrfs-progs/pull/1243"
+base = "293db7965c640781b77366103ee65067667a1e00"
+head = "31143c25f276b77dc87c36c5757d64f79b0fe9b7"
+file = "mkfs/main.c"
+function = "parse_compression"
+# btrfs-progs builds with autotools and make: configure writes
+# include/config.h, and the database is the one command make would run for
+# this file.
+build = [
+  "./autogen.sh",
+  "./configure --disable-documentation --disable-python",
+  '''make -n V=1 mkfs/main.o | grep -- ' -c mkfs/main.c ' | sed 's/ *\\$//' | jq -R --arg dir "$PWD" '[{directory: $dir, file: "mkfs/main.c", command: .}]' > compile_commands.json''',
+]
+compile_commands = "compile_commands.json"
+apt = ["autoconf", "automake", "pkg-config", "liblzo2-dev", "libzstd-dev", "libblkid-dev", "uuid-dev", "zlib1g-dev", "libext2fs-dev", "libudev-dev"]
+expect = "changed"

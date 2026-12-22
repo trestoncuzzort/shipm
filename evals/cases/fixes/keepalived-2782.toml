@@ -1,0 +1,26 @@
+# vrrp: ignore an invalid vrrp_script weight (merge commit into master; base
+# is its first parent).
+# vrrp_vscript_weight_handler() reads the weight of a vrrp_script block.
+# read_int_strvec() refuses a value outside [-253, 253] but has already written
+# it, cut down to int, into the local variable. The old handler reports the
+# error and stores it in current_vscr->weight all the same ("weight 300" is
+# used as 300, "weight 4294967297" as 1). The fixed handler returns after the
+# report, so current_vscr->weight and current_vscr->weight_reverse stay as they
+# were. An accepted value is stored as before. The function returns nothing:
+# the difference is in the structure current_vscr points to. No crash on either
+# side, and the variable is never read uninitialised (the reader always writes
+# it).
+repo = "https://github.com/acassen/keepalived"
+pull_request = "https://github.com/acassen/keepalived/pull/2782"
+base = "e58beda104da53eb04790dcfe04ef77c58201cb8"
+head = "ee6c07be5a1b0e86f1a6e44f2b0d4d51bb1a5290"
+file = "keepalived/vrrp/vrrp_parser.c"
+function = "vrrp_vscript_weight_handler"
+apt = ["libglib2.0-dev", "libip4tc-dev", "libip6tc-dev", "libipset-dev", "libmagic-dev", "libmnl-dev", "libnfnetlink-dev", "libnftnl-dev", "libnl-3-dev", "libnl-genl-3-dev", "libnl-route-3-dev", "libpcre2-dev", "libsnmp-dev", "libssl-dev", "libsystemd-dev", "libxtables-dev"]
+build = [
+  "./autogen.sh",
+  "./configure",
+  '''make V=1 --no-print-directory -C keepalived/vrrp -n vrrp_parser.o | python3 -I -c 'import json,os,re; c=re.search(r"^gcc .* vrrp_parser\.c", open(0).read(), re.M).group(0); print(json.dumps([{"directory":os.path.abspath("keepalived/vrrp"),"file":"vrrp_parser.c","command":c}]))' > compile_commands.json''',
+]
+compile_commands = "compile_commands.json"
+expect = "changed"

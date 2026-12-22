@@ -1,0 +1,22 @@
+# lib: refuse out-of-range tx-hold, fast-start interval and max-neighbors
+# (rebase merge into master; base is the parent of the one landed commit).
+# For these three keys the old function checks the range only before updating
+# its own copy of the configuration, and sends any value to the daemon, cut
+# to an int: tx-hold outside 1 to 100, a fast-start interval outside 1 to
+# 3600, max-neighbors of 0 or less or above INT_MAX (4294967297 is sent as
+# 1). The fixed one sets LLDPCTL_ERR_BAD_VALUE, returns NULL and sends
+# nothing. Values in range, and every other key, behave as before. No crash
+# on either side.
+repo = "https://github.com/lldpd/lldpd"
+pull_request = "https://github.com/lldpd/lldpd/pull/841"
+base = "e7a451a9d599a62ee3d285198dbaf60fd92cb6ab"
+head = "a79b28d93fbd5243d74ba3818301fb93feec4ec1"
+file = "src/lib/atoms/config.c"
+function = "_lldpctl_atom_set_int_config"
+apt = ["autoconf", "automake", "libtool", "pkg-config", "libevent-dev"]
+build = [
+  "./autogen.sh",
+  "mkdir build && cd build && ../configure",
+  '''cd build && make -s -C src/lib --eval='shipm-db: ; $(file >$(abs_top_builddir)/compile_commands.json,[{"directory": "$(CURDIR)", "file": "$(srcdir)/atoms/config.c", "command": "$(COMPILE) -c $(srcdir)/atoms/config.c"}])' shipm-db''',
+]
+expect = "changed"

@@ -1,0 +1,24 @@
+# ares_getaddrinfo: look up a service name in the requested protocol (squash
+# merge into main).
+# The old code looks a service name up in the "tcp" services database only,
+# whatever ai_socktype and ai_protocol ask for: "ntp" (udp only) with
+# SOCK_DGRAM fails with ARES_ESERVICE, and a name with different tcp and udp
+# ports gets the tcp port. The fix asks "udp" first for SOCK_DGRAM or
+# IPPROTO_UDP, tries "udp" after "tcp" when both are 0, and parses a port
+# number before any database lookup (a string of digits too large for a port
+# now fails without a lookup). The difference that shows in the port or the
+# status needs a service name that the services database (getservbyname)
+# answers differently for "tcp" and "udp". With a database that lists no string
+# of digits, port numbers, and names "tcp" lists asked for as a stream, come
+# out as before. No crash on either side.
+# The pull request describes ares_getaddrinfo(), whose text it does not change:
+# it only calls ares_getaddrinfo_int(), the first changed function of the diff
+# (lookup_service_hints, above it, is new).
+repo = "https://github.com/c-ares/c-ares"
+pull_request = "https://github.com/c-ares/c-ares/pull/1482"
+base = "6a4206f50a0c95af86fb87ec5779459bfcf9d1ec"
+head = "ad81ae422d8d6d59acd1651bc03cf8414e709ab4"
+file = "src/lib/ares_getaddrinfo.c"
+function = "ares_getaddrinfo_int"
+build = ["cmake -S . -B build -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DCARES_BUILD_TESTS=OFF -DCARES_BUILD_TOOLS=OFF"]
+expect = "changed"

@@ -1,0 +1,22 @@
+# libaudit: reject non-numeric sessionid and saddr_fam values (rebase merge
+# into master; base is the parent of the one landed commit).
+# For a sessionid value that is not digits, "-" and digits, or "unset" (such
+# as "abc"), the old function stores nothing and succeeds, so the rule keeps
+# the value 0. For a saddr_fam value that does not start with a digit (such
+# as "inet"), strtoul() gives 0 and the old function accepts it; "-1" gives
+# -EAU_FIELDVALTOOBIG. The fixed one returns -EAU_FIELDVALNUM for all of
+# these. Other fields and valid values behave as before. No crash on either
+# side.
+repo = "https://github.com/linux-audit/audit-userspace"
+pull_request = "https://github.com/linux-audit/audit-userspace/pull/576"
+base = "31fb9ae5392f4f5a61784fc684f99eabc66d719e"
+head = "1aeca5ee7feaabaae0a9c7cc0705bfddf1fbc582"
+file = "lib/libaudit.c"
+function = "audit_rule_fieldpair_data"
+apt = ["autoconf", "automake", "libtool", "libcap-ng-dev"]
+build = [
+  "autoreconf -f --install",
+  "mkdir build && cd build && ../configure --with-python3=no --without-golang",
+  '''cd build && make -s -C lib --eval='shipm-db: ; $(file >$(abs_top_builddir)/compile_commands.json,[{"directory": "$(CURDIR)", "file": "$(srcdir)/libaudit.c", "command": "$(COMPILE) -c $(srcdir)/libaudit.c"}])' shipm-db''',
+]
+expect = "changed"

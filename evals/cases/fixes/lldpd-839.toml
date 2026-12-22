@@ -1,0 +1,21 @@
+# lib: keep the sign of LLDP-MED coordinates between -1 and 1 (rebase merge
+# into master; base is the parent of the one landed commit).
+# A fixed point number keeps its sign in the integer part, which is 0 for a
+# value between -1 and 1. For a string such as "-0.5" the old fp_strtofp()
+# returns integer 0 and a positive fraction, the same as for "0.5". The fixed
+# one returns integer 0 and a negative fraction. Every other input gives the
+# same result. No crash is added or removed. The pull request names several
+# functions, so this is the first changed one in diff order.
+repo = "https://github.com/lldpd/lldpd"
+pull_request = "https://github.com/lldpd/lldpd/pull/839"
+base = "3f73ef91e4686e5b70a86657014dc260271699f4"
+head = "bb44bfb105a3892844bdfa5b1791206d8c0c481a"
+file = "src/lib/fixedpoint.c"
+function = "fp_strtofp"
+apt = ["autoconf", "automake", "libtool", "pkg-config", "libevent-dev"]
+build = [
+  "./autogen.sh",
+  "mkdir build && cd build && ../configure",
+  '''cd build && make -s -C src/lib --eval='shipm-db: ; $(file >$(abs_top_builddir)/compile_commands.json,[{"directory": "$(CURDIR)", "file": "$(srcdir)/fixedpoint.c", "command": "$(COMPILE) -c $(srcdir)/fixedpoint.c"}])' shipm-db''',
+]
+expect = "changed"

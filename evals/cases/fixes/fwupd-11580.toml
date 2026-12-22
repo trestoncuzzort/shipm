@@ -1,0 +1,24 @@
+# libfwupdplugin: Skip repeated separators in fu_kernel_parse_cmdline()
+# (rebase merge into main).
+# A space or newline that arrives while no token is open (a doubled space, a
+# leading space, a space before the final newline) was appended by the old
+# version to the next token, so "a  b" gave the keys "a" and " b". The fixed
+# version skips it and gives "a" and "b". Command lines with single
+# separators parse the same. No crash on either side.
+# The function is the one the pull request's title and description name.
+repo = "https://github.com/fwupd/fwupd"
+pull_request = "https://github.com/fwupd/fwupd/pull/11580"
+base = "431535381cff37e597c68c7ec369e44e75f9466d"
+head = "673e158c54ab1f49eb79bf5e7102441e19a6a153"
+file = "libfwupdplugin/fu-kernel.c"
+function = "fu_kernel_parse_cmdline"
+apt = ["meson", "ninja-build", "pkg-config", "gettext", "cargo", "python3-jinja2", "hwdata", "libglib2.0-dev", "libusb-1.0-0-dev", "libsqlite3-dev", "libcurl4-openssl-dev", "zlib1g-dev", "liblzma-dev"]
+# The switches of the project's own library CI job
+# (contrib/ci/ubuntu-library-build.sh) with -Dbuild=standalone, which has
+# libfwupdplugin. Ubuntu 24.04's libxmlb is too old, so Meson builds the
+# project's wrap of it. The second command generates the struct headers.
+build = [
+  "meson setup build -Dbuild=standalone -Ddocs=disabled -Dman=false -Dauto_features=disabled -Dtests=false -Dplugin_uefi_capsule_splash=false -Dlibxmlb:introspection=false -Dlibxmlb:gtkdoc=false -Dlibxmlb:tests=false",
+  '''ninja -C build $(ninja -C build -t targets all | sed -n 's/^\(libfwupd[a-z]*\/[a-z0-9-]*-struct\.h\):.*/\1/p')''',
+]
+expect = "changed"

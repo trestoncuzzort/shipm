@@ -1,0 +1,16 @@
+# usrloc: refuse an invalid ka_reply_codes value (one commit on master).
+# When strtol() converts no digit, its end pointer stays at the start of the
+# item. The old loop only skips commas and spaces from there, so on "2xx",
+# "200;404" or "-" it never moves and never returns. The fix returns -1.
+# The same check also refuses a value with an item that has no digits but
+# that the old loop got past, such as ",200" or " ": old returns 0, new -1.
+# Neither version crashes; the old one can hang.
+repo = "https://github.com/kamailio/kamailio"
+pull_request = "https://github.com/kamailio/kamailio/pull/5264"
+base = "d9bfe2efcd49d9c444bac7ebeb8cac951cd76ad0"
+head = "24acc715767a49f71a246f2cedeef28ea3025711"
+file = "src/modules/usrloc/ul_keepalive.c"
+function = "ul_ka_parse_reply_codes"
+build = ["cmake -S . -B build -DCMAKE_EXPORT_COMPILE_COMMANDS=ON"]
+apt = ["bison", "flex"]
+expect = "changed"

@@ -1,0 +1,15 @@
+# linux: report every cpu model in uv_cpu_info (squash merge into v1.x).
+# The old search for a model's slot moves one past the slot it matched. The
+# first model lands in slot 2, slot 1 stays empty, and an empty slot matches
+# any name, so every later cpu is given slot 2: on four Cortex-A55 and four
+# Cortex-A76 cores, all eight are reported as Cortex-A55. The fix reports
+# each cpu's own model. No crash on either side. The inputs are the contents
+# of /proc/stat and /proc/cpuinfo, not the parameters.
+repo = "https://github.com/libuv/libuv"
+pull_request = "https://github.com/libuv/libuv/pull/5529"
+base = "6df6a9cb7c8aff8caa65252c69a854162d01708c"
+head = "65b121ac23ee56a8f1813d2332275895d19c311f"
+file = "src/unix/linux.c"
+function = "uv_cpu_info"
+build = ["cmake -S . -B build -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DLIBUV_BUILD_TESTS=OFF"]
+expect = "changed"

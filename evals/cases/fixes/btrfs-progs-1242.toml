@@ -1,0 +1,25 @@
+# fi defrag: check the compression type for --nocomp (one commit on devel).
+# The old --nocomp case tests compress_level, not compress_type. With
+# "-czstd --nocomp" (no -L) the level is 0, so the old function goes on and
+# sends the ioctl both the compress and the no-compress flags; the fix
+# prints an error and returns 1. The other way round, "-L 5 --nocomp" without
+# -c returned 1 and is now accepted. No crash on either side. The difference
+# lies behind getopt_long(), and what follows it opens files and calls
+# ioctl().
+repo = "https://github.com/kdave/btrfs-progs"
+pull_request = "https://github.com/kdave/btrfs-progs/pull/1242"
+base = "ddfdb673dc1dff20ff8f72030e2693195ede404e"
+head = "e2b5ac8a5e9cfba07de00d2d4a3821a4709ef1f7"
+file = "cmds/filesystem.c"
+function = "cmd_filesystem_defrag"
+# btrfs-progs builds with autotools and make: configure writes
+# include/config.h, and the database is the one command make would run for
+# this file.
+build = [
+  "./autogen.sh",
+  "./configure --disable-documentation --disable-python",
+  '''make -n V=1 cmds/filesystem.o | grep -- ' -c cmds/filesystem.c ' | sed 's/ *\\$//' | jq -R --arg dir "$PWD" '[{directory: $dir, file: "cmds/filesystem.c", command: .}]' > compile_commands.json''',
+]
+compile_commands = "compile_commands.json"
+apt = ["autoconf", "automake", "pkg-config", "liblzo2-dev", "libzstd-dev", "libblkid-dev", "uuid-dev", "zlib1g-dev", "libext2fs-dev", "libudev-dev"]
+expect = "changed"

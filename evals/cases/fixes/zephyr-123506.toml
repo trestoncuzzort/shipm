@@ -1,0 +1,27 @@
+# lib: utils: bitarray: fix overflow in region bounds checks (one commit on
+# main; base is its parent).
+# The old check offset + num_bits > bitarray->num_bits wraps around SIZE_MAX.
+# With num_bits = 1 and offset = SIZE_MAX it passes, and the function reads
+# bundles[SIZE_MAX / 32], far outside the array: undefined, and a crash in
+# practice. The fixed function returns -EINVAL. Some wrapping inputs stay in
+# bounds in the old function: with num_bits = SIZE_MAX and offset = 2 it
+# returns 0 with a count of 0, and the fixed one returns -EINVAL. For regions
+# that do not wrap, the two give the same result.
+# Function: the pull request fixes three (popcount_region, xor, find_nth_set),
+# so this is the first changed function in diff order. Expected
+# changed_old_crashes because the fix removes an out-of-bounds read.
+# The flags are those of samples/hello_world on native_sim/native/64 with the
+# host's gcc. The second command builds bitarray.c's own object, so ninja makes
+# exactly the generated headers that the project's build says it needs.
+repo = "https://github.com/zephyrproject-rtos/zephyr"
+pull_request = "https://github.com/zephyrproject-rtos/zephyr/pull/123506"
+base = "4ab071e85ff7f258a577e98240782a60457cc098"
+head = "492d9e045cf3731ee22e5c3ae344f836bde783d8"
+file = "lib/utils/bitarray.c"
+function = "sys_bitarray_popcount_region"
+apt = ["cmake", "ninja-build", "python3-jsonschema", "python3-packaging", "python3-pyelftools", "python3-yaml"]
+build = [
+    'env ZEPHYR_BASE="$PWD" ZEPHYR_TOOLCHAIN_VARIANT=host cmake -S samples/hello_world -B build -GNinja -DBOARD=native_sim/native/64 -DCMAKE_EXPORT_COMPILE_COMMANDS=ON',
+    "ninja -C build zephyr/CMakeFiles/zephyr.dir/lib/utils/bitarray.c.obj",
+]
+expect = "changed_old_crashes"

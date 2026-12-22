@@ -1,0 +1,44 @@
+# swap: compare the whole device name in bd_swap_swapstatus (merge commit;
+# base is its first parent).
+# The function reads /proc/swaps and the old version asks only whether a line
+# starts with the device's name. With a line for /dev/loop10 and none for
+# /dev/loop1, it returns TRUE for "/dev/loop1"; the fixed version, which wants
+# a space or a tab after the name, returns FALSE. The same holds for /dev/sda1
+# and /dev/sda10. A swap file deleted while active (listed as
+# "/path\040(deleted)") was reported active and no longer is. A name listed in
+# full gives the same result. No crash on either side. The input that differs
+# includes the content of /proc/swaps, not only the argument.
+# Function: the one the pull request names.
+# The other plugins are configured out to keep the packages few; swap.c's
+# compile flags do not depend on them. include/blockdev is filled with links to
+# the plugin and utility headers, as `make` would do first.
+repo = "https://github.com/storaged-project/libblockdev"
+pull_request = "https://github.com/storaged-project/libblockdev/pull/1235"
+base = "b78b6d3253afecbd3d6b4a0a61550d94afe2a50c"
+head = "800f99f8da1880d0c363c2be93041e41c00a3bb7"
+file = "src/plugins/swap.c"
+function = "bd_swap_swapstatus"
+apt = ["autoconf", "autoconf-archive", "automake", "libtool", "pkg-config", "libblkid-dev", "libglib2.0-dev", "libkmod-dev", "libudev-dev", "uuid-dev"]
+build = [
+    "./autogen.sh",
+    "./configure --without-btrfs --without-crypto --without-dm --without-loop --without-lvm --without-lvm-dbus --without-mdraid --without-mpath --without-part --without-fs --without-nvdimm --without-nvme --without-smart --without-smartmontools --without-tools --without-escrow --without-gtk-doc",
+    "make -C include/blockdev all-local",
+    # make is given this as its compiler for the one object: it writes down the
+    # command for swap.c, then runs gcc with it.
+    '''mkdir -p build && cat > build/record-cc <<'EOF'
+#!/usr/bin/env python3
+import json, os, sys
+
+args = sys.argv[1:]
+source = [a for a in args if os.path.basename(a) == "swap.c"]
+database = os.path.join(os.path.dirname(os.path.abspath(__file__)), "compile_commands.json")
+if source and "-c" in args and not os.path.exists(database):
+    with open(database, "w") as out:
+        json.dump([{"directory": os.getcwd(), "file": source[0], "arguments": ["gcc", *args]}], out, indent=1)
+os.execvp("gcc", ["gcc", *args])
+EOF
+chmod +x build/record-cc''',
+    'make -C src/plugins CC="$PWD/build/record-cc" libbd_swap_la-swap.lo',
+    "test -s build/compile_commands.json",
+]
+expect = "changed"
