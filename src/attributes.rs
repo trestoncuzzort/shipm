@@ -128,6 +128,13 @@ impl Rewritten {
     }
 }
 
+/// Whether a file with this `working-tree-encoding` keeps its text. git leaves
+/// UTF-8 as it is, and stops at an encoding that is only set or unset, so
+/// those count as another.
+pub fn is_as_stored(encoding: &str) -> bool {
+    ["", "unspecified", "utf-8", "utf8"].contains(&encoding.to_ascii_lowercase().as_str())
+}
+
 /// What the attributes of one file have a checkout do to it.
 #[derive(Debug, PartialEq, Eq)]
 struct Effect {
@@ -141,9 +148,7 @@ impl Effect {
     /// From the values of [`ATTRIBUTES`], as `git check-attr` prints them.
     fn of(values: &[String]) -> Effect {
         let [encoding, filter, ident] = values else { return Effect { always: None, ident: false } };
-        // git leaves UTF-8 as it is, and stops at an encoding that is only
-        // set or unset, so those count.
-        let as_stored = ["", "unspecified", "utf-8", "utf8"].contains(&encoding.to_ascii_lowercase().as_str());
+        let as_stored = is_as_stored(encoding);
         let filtered = !["", "unspecified", "unset"].contains(&filter.as_str());
         let always = match (as_stored, filtered) {
             (false, _) => Some(format!("working-tree-encoding={encoding}")),

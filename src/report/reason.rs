@@ -163,7 +163,11 @@ pub const SENTENCES: &[&str] = &[
     "the parser stopped",
     "preprocessing stopped",
     "preprocessing {} as the build does stopped",
-    "the change brings {n} MB of files, and a check writes at most {n} MB of them to the disk",
+    "the change can take {n} MB on the disk, and a check writes at most {n} MB of one",
+    "the build reads through the symbolic link {}, which git tracks, and shipm does not follow it: name what it leads \
+     to instead",
+    "the build reads through the symbolic link {}, and shipm does not follow it, because it cannot tell whether git \
+     tracks it",
     // The preprocessor.
     "not found in the {rev} revision after preprocessing",
     "preprocessing {} failed: {}\n(of a header the build names by its file, the folder is not there to read unless -I \

@@ -5,7 +5,10 @@
 
 mod common;
 
+use std::ffi::OsStr;
 use std::fs;
+use std::io::Write as _;
+use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::{symlink, MetadataExt};
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -15,6 +18,8 @@ use std::time::{Duration, Instant};
 use common::pull_request::PullRequest;
 use serde_json::{json, Value};
 use shipm::checkouts::Checkouts;
+use shipm::disk;
+use shipm::git::Repo;
 use shipm::outdir::OutDir;
 
 const OLD: &str = "int pick(int v)\n{\n  return v & 15;\n}\n";
@@ -50,13 +55,17 @@ fn pick_built(pr: &PullRequest, build: &str) -> Value {
 /// stayed small. It may ask for no more than 1 GB, so that a hole cannot fill
 /// the machine's memory. Gives the exit code and what it printed.
 fn check_small(pr: &PullRequest, db: &Path) -> (Option<i32>, String) {
+    check_range_small(pr, "HEAD~1..HEAD", &["--compile-commands", db.to_str().unwrap()])
+}
+
+fn check_range_small(pr: &PullRequest, range: &str, build: &[&str]) -> (Option<i32>, String) {
     let repo = pr.repo().canonicalize().unwrap();
     let at = |name: &str| pr.dir.path().join(name);
     fs::create_dir_all(at("tmp")).unwrap();
     let mut cmd = Command::new("prlimit");
     // Only the soft limit: shipm sets git's own.
-    cmd.args(["--data=1073741824:", "--core=0", "--", common::SHIPM, "check", "HEAD~1..HEAD", "--repo"]);
-    cmd.env("TMPDIR", at("tmp")).arg(&repo).arg("--compile-commands").arg(db).arg("--out").arg(at("out"));
+    cmd.args(["--data=1073741824:", "--core=0", "--", common::SHIPM, "check", range, "--repo"]);
+    cmd.env("TMPDIR", at("tmp")).arg(&repo).args(build).arg("--out").arg(at("out"));
     // prlimit becomes shipm, so this is shipm's own number.
     let mut shipm = cmd.stdout(Stdio::null()).stderr(fs::File::create(at("said")).unwrap()).spawn().unwrap();
     let (started, mut most, mut disk) = (Instant::now(), 0, 0);
@@ -67,7 +76,7 @@ fn check_small(pr: &PullRequest, db: &Path) -> (Option<i32>, String) {
         if let Some(status) = shipm.try_wait().unwrap() {
             break status.code();
         }
-        disk = disk.max(kilobytes_in(&at("tmp")));
+        disk = disk.max(kilobytes_in(&at("tmp"), ENOUGH_DISK_KB));
         if most > ENOUGH_KB || disk > ENOUGH_DISK_KB || started.elapsed() > Duration::from_secs(60) {
             shipm.kill().unwrap();
             shipm.wait().unwrap();
@@ -81,15 +90,21 @@ fn check_small(pr: &PullRequest, db: &Path) -> (Option<i32>, String) {
     (ended, said)
 }
 
-/// What the files under `dir` take on the disk. They come and go meanwhile.
-fn kilobytes_in(dir: &Path) -> u64 {
-    let entries = fs::read_dir(dir).into_iter().flatten().flatten();
-    let size = |entry: fs::DirEntry| match entry.metadata() {
-        Ok(meta) if meta.is_dir() => kilobytes_in(&entry.path()),
-        Ok(meta) => meta.blocks() / 2,
-        Err(_) => 0,
-    };
-    entries.map(size).sum()
+/// What `dir` takes on the disk, folders themselves included, counted
+/// to `enough`. It comes and goes meanwhile.
+fn kilobytes_in(dir: &Path, enough: u64) -> u64 {
+    let mut sum = fs::symlink_metadata(dir).map_or(0, |meta| meta.blocks() / 2);
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        if sum > enough {
+            break;
+        }
+        sum += match entry.metadata() {
+            Ok(meta) if meta.is_dir() => kilobytes_in(&entry.path(), enough - sum),
+            Ok(meta) => meta.blocks() / 2,
+            Err(_) => 0,
+        };
+    }
+    sum
 }
 
 fn pull_request(new: &str) -> PullRequest {
@@ -238,7 +253,7 @@ fn a_change_that_fills_the_disk() {
     assert_eq!(code, Some(0), "{said}");
     let receipt = common::receipt_of(pr.dir.path()).unwrap();
     let reason = &receipt["functions"].as_array().unwrap().iter().find(|f| f["name"] == "pick").unwrap()["outcome"];
-    let why = "the change brings 1280 MB of files, and a check writes at most 1024 MB of them to the disk";
+    let why = "the change can take 1280 MB on the disk, and a check writes at most 1024 MB of one";
     assert_eq!(reason["reason"], why, "{reason}");
 }
 
@@ -300,4 +315,265 @@ fn results_in_a_checkout_without_a_dot_git() {
     symlink("repo/sub", pr.dir.path().join("to-theirs")).unwrap();
     let theirs = OutDir::beside(&pr.dir.path().join("to-theirs/out"), &pr.repo()).err().unwrap();
     assert!(theirs.to_string().contains("sub is a symbolic link"), "{theirs}");
+}
+
+const SECRET: &str = "#hunter2 is the password\n";
+
+/// A base whose build reads `was`, a file at `inc` or below it, and in the
+/// checkout private files that git does not track.
+fn with_private_files(was: &str) -> PullRequest {
+    let pr = PullRequest::on(&[("src/a.c", OLD), (was, "int key;\n")]);
+    pr.write(".git/info/exclude", ".env\nprivate\nmine\nbuild\n");
+    pr.write(".env", SECRET);
+    pr.write("private/key.h", SECRET);
+    pr.write("private/include/key.h", SECRET);
+    let config = fs::read_to_string(pr.repo().join(".git/config")).unwrap();
+    pr.write(".git/config", format!("{config}{SECRET}"));
+    pr
+}
+
+/// Asserts that a check of `new`, built with `flags`, follows no link: `pick`
+/// is unknown because of `link`, and nothing private was written.
+fn assert_not_followed(pr: &PullRequest, link: &str, new: &str, flags: &str) {
+    pr.write("src/a.c", format!("{new}{}", OLD.replace("15", "31")));
+    let run = pr.check_built(&[("src/a.c", &format!("gcc {flags}")), ("src/bystander.c", "gcc")]);
+    assert!(!pr.wrote("hunter2"), "{flags}: {}", run.reason("pick"));
+    assert_eq!(run.outcome("pick"), "unknown", "{flags}");
+    let why = format!("the build reads through the symbolic link {link}, ");
+    assert!(run.reason("pick").starts_with(&why), "{flags}: {}", run.reason("pick"));
+}
+
+/// The same where the pull request makes `inc` a link to `to`.
+fn assert_kept(was: &str, to: &str, new: &str, flags: &str) {
+    let pr = with_private_files(was);
+    pr.git(&["rm", "-r", "-q", "inc"]);
+    symlink(to, pr.repo().join("inc")).unwrap();
+    assert_not_followed(&pr, "inc", new, flags);
+}
+
+/// Attack: turn a folder the user's build names with `-I` into a link to
+/// `.git`, and include its `config`, which can hold a token.
+#[test]
+fn a_header_folder_becomes_a_link_to_dot_git() {
+    assert_kept("inc/key.h", ".git", "#include \"config\"\n", "-Iinc");
+}
+
+/// The same with a folder that git ignores.
+#[test]
+fn a_header_folder_becomes_a_link_to_a_private_one() {
+    assert_kept("inc/key.h", "private", "#include \"key.h\"\n", "-Iinc");
+}
+
+/// The same with a forced include.
+#[test]
+fn a_forced_include_becomes_a_link_to_a_private_file() {
+    assert_kept("inc", ".env", "", "-include inc");
+}
+
+/// The same with a link further up, and with one that a link of the user's
+/// own leads to.
+#[test]
+fn a_link_on_the_way_to_a_header_folder() {
+    assert_kept("inc/include/key.h", "private", "#include \"key.h\"\n", "-Iinc/include");
+    let pr = with_private_files("inc/key.h");
+    pr.git(&["rm", "-r", "-q", "inc"]);
+    symlink("private", pr.repo().join("inc")).unwrap();
+    symlink("inc", pr.repo().join("mine")).unwrap();
+    assert_not_followed(&pr, "inc", "#include \"key.h\"\n", "-Imine");
+}
+
+/// Attack: include a private file from a folder that is the whole checkout by
+/// another name, or its `.git`.
+#[test]
+fn the_checkout_by_another_name() {
+    for (flags, private) in [("-Isrc/..", ".env"), ("-IDIR/alias", ".env"), ("-Imine", "config")] {
+        let pr = with_private_files("inc/key.h");
+        symlink("repo", pr.dir.path().join("alias")).unwrap();
+        symlink(".git", pr.repo().join("mine")).unwrap();
+        let flags = flags.replace("DIR", pr.dir.path().to_str().unwrap());
+        pr.write("src/a.c", format!("#include \"{private}\"\n{}", OLD.replace("15", "31")));
+        let run = pr.check_built(&[("src/a.c", &format!("gcc {flags}")), ("src/bystander.c", "gcc")]);
+        assert!(!pr.wrote("hunter2"), "{flags}: {}", run.reason("pick"));
+        assert_eq!(run.outcome("pick"), "unknown", "{flags}");
+    }
+}
+
+/// A link to a folder that git tracks is not followed either: the user's build
+/// is to name the folder. The report says so.
+#[test]
+fn a_committed_link_to_a_header_folder() {
+    assert_kept("inc/key.h", "src", "", "-Iinc");
+}
+
+/// Makes the folder `sub` a repository of its own, with what is in it
+/// committed. The next commit of `pr` has it as a submodule.
+fn make_submodule(pr: &PullRequest) {
+    pr.git(&["init", "-q", "sub"]);
+    pr.git(&["-C", "sub", "add", "-A"]);
+    pr.git(&["-C", "sub", "commit", "-q", "-m", "x"]);
+}
+
+/// Attack: the link is in a submodule, which the pull request can move to a
+/// commit of its own.
+#[test]
+fn a_link_in_a_submodule_to_a_private_folder() {
+    let pr = with_private_files("inc/key.h");
+    fs::create_dir(pr.repo().join("sub")).unwrap();
+    symlink("../private", pr.repo().join("sub/include")).unwrap();
+    make_submodule(&pr);
+    assert_not_followed(&pr, "sub/include", "#include \"key.h\"\n", "-Isub/include");
+}
+
+/// What honest projects do still works: a header folder, a build folder that
+/// git ignores, a link of the user's own, and a submodule with a link in it.
+#[test]
+fn header_folders_that_are_no_link_of_the_pull_request() {
+    let pr = with_private_files("inc/key.h");
+    pr.write("build/gen.h", "#define GEN 31\n");
+    fs::create_dir(pr.dir.path().join("lib")).unwrap();
+    fs::write(pr.dir.path().join("lib/lib.h"), "int lib;\n").unwrap();
+    symlink("lib", pr.dir.path().join("mine")).unwrap();
+    pr.write("sub/include/sub.h", "int sub;\n");
+    symlink("include", pr.repo().join("sub/other")).unwrap();
+    make_submodule(&pr);
+    let headers = "#include \"key.h\"\n#include \"gen.h\"\n#include \"lib.h\"\n#include \"sub.h\"\n";
+    pr.write("src/a.c", format!("{headers}{}", OLD.replace("15", "GEN")));
+    let flags = format!("gcc -Iinc -Ibuild -I{}/mine -Isub/include", pr.dir.path().display());
+    let run = pr.check_built(&[("src/a.c", &flags), ("src/bystander.c", "gcc")]);
+    assert_eq!(run.outcome("pick"), "changed", "{:#}", run.receipt);
+}
+
+/// Attack: a committed link where the database is, in a folder whose name is
+/// not UTF-8. It counted as the user's own, and was followed.
+#[test]
+fn a_link_in_a_folder_that_is_not_utf8() {
+    let pr = PullRequest::on(&[("src/a.c", OLD)]);
+    let folder = pr.repo().join(OsStr::from_bytes(b"b\xe9"));
+    fs::create_dir(&folder).unwrap();
+    symlink("/etc/hostname", folder.join("db.json")).unwrap();
+    // No link, but what it says is the pull request's too.
+    fs::write(folder.join("flags.rsp"), "-include .env").unwrap();
+    pr.commit();
+    let checkouts = Checkouts::beside(&pr.repo());
+    for name in ["db.json", "flags.rsp"] {
+        let refused = checkouts.read(&folder.join(name), 1 << 20, None).err().expect(name);
+        assert!(format!("{refused:#}").contains("its name is not UTF-8"), "{refused:#}");
+    }
+}
+
+/// Attack: a link in a submodule that git does not open. The repository around
+/// it knows nothing of the link, which is not the same as not tracking it.
+#[test]
+fn a_link_in_a_submodule_without_a_repository() {
+    let pr = with_private_files("inc/key.h");
+    pr.write("sub/key.h", "int key;\n");
+    symlink("../.env", pr.repo().join("sub/db.json")).unwrap();
+    symlink("../private", pr.repo().join("sub/include")).unwrap();
+    make_submodule(&pr);
+    pr.commit();
+    let (db, git) = (pr.repo().join("sub/db.json"), pr.repo().join("sub/.git"));
+    let refused = || format!("{:#}", Checkouts::beside(&pr.repo()).read(&db, 1 << 20, None).err().expect("followed"));
+    assert!(refused().contains("a symbolic link in the repository"), "{}", refused());
+    // Its folder is there, and git takes it for none.
+    fs::remove_file(git.join("HEAD")).unwrap();
+    assert!(refused().contains("git does not open the repository"), "{}", refused());
+    // It leads nowhere.
+    fs::rename(&git, pr.dir.path().join("moved")).unwrap();
+    fs::write(&git, "gitdir: ../nowhere\n").unwrap();
+    assert!(refused().contains("git does not open the repository"), "{}", refused());
+    // It is gone.
+    fs::remove_file(&git).unwrap();
+    assert!(refused().contains("is in a submodule that has no repository"), "{}", refused());
+    let lead = Checkouts::beside(&pr.repo()).lead(&pr.repo().join("sub/include"), &pr.repo().canonicalize().unwrap());
+    let why = "the build reads through the symbolic link sub/include, and shipm does not follow it, because it cannot \
+               tell whether git tracks it";
+    assert_eq!(lead.unwrap_err().to_string(), why);
+}
+
+/// Checks a head with `entries`, lines of `git fast-import`, and asserts that
+/// it is refused for its size and stays small on the disk.
+fn assert_small_on_disk(entries: &str) {
+    let pr = PullRequest::on(&[("src/a.c", OLD)]);
+    pr.write("src/a.c", OLD.replace("15", "31"));
+    pr.commit();
+    import(&pr, entries);
+    let (code, said) = check_range_small(&pr, "HEAD~1..big", &["--cflags=-std=c11"]);
+    assert_eq!(code, Some(0), "{said}");
+    let receipt = common::receipt_of(pr.dir.path()).unwrap();
+    let pick = receipt["functions"].as_array().unwrap().iter().find(|f| f["name"] == "pick").unwrap();
+    let reason = pick["outcome"]["reason"].as_str().unwrap();
+    assert!(reason.starts_with("the change can take ") && reason.contains(" MB on the disk"), "{reason}");
+}
+
+/// Commits `entries` on top of the head of `pr`, as the branch `big`.
+fn import(pr: &PullRequest, entries: &str) {
+    let head = pr.git(&["rev-parse", "HEAD"]);
+    let mut import = Command::new("git");
+    import.arg("-C").arg(pr.repo()).args(["fast-import", "--quiet"]).stdin(Stdio::piped());
+    let mut import = import.spawn().unwrap();
+    let commit =
+        format!("commit refs/heads/big\ncommitter a <a@example.invalid> 0 +0000\ndata 0\nfrom {head}\n{entries}\n");
+    import.stdin.take().unwrap().write_all(commit.as_bytes()).unwrap();
+    assert!(import.wait().unwrap().success());
+}
+
+/// Attack: 2,700 empty files, each a hundred folders deep. Their folders take
+/// more than 1 GB.
+#[test]
+fn folders_that_fill_the_disk() {
+    let deep = "d/".repeat(100);
+    let file = |k: u32| format!("M 100644 inline big/{k}/{deep}f\ndata 0\n");
+    assert_small_on_disk(&(0..2_700).map(file).collect::<String>());
+}
+
+/// Attack: submodules. Each is an empty folder in the checkout. With the
+/// folder each is in, 132,000 take more than 1 GB, and without them half.
+#[test]
+fn submodules_that_fill_the_disk() {
+    let one = "1".repeat(40);
+    // `git fast-import` is slow with many entries in one folder.
+    let submodule = |k: u32| format!("M 160000 {one} big/{}/{k}/s\n", k / 500);
+    assert_small_on_disk(&(0..132_000).map(submodule).collect::<String>());
+}
+
+/// What git writes for a change, however it makes it longer, is no more than
+/// what was counted.
+#[test]
+fn a_change_takes_no_more_than_was_counted() {
+    let one = "1".repeat(40);
+    let folder = |k: u32| format!("M 100644 inline \"b\\{:o}/d/f\"\ndata 0\n", 0x80 + k);
+    let attributes = |line: &str| format!("M 100644 inline .gitattributes\ndata {}\n{line}\n", line.len());
+    let file = |name: &str, text: &str| format!("M 100644 inline {name}\ndata {}\n{text}\n", text.len());
+    let (ids, lines) = ("$Id$".repeat(10_000), "\n".repeat(60_000));
+    let cases = [
+        ("folders", (0..50).map(|k| format!("M 100644 inline n/{k}/a/b/c\ndata 0\n")).collect::<String>()),
+        // Their names look alike once they are text.
+        ("folders that are not UTF-8", (0..50).map(folder).collect()),
+        ("submodules", (0..50).map(|k| format!("M 160000 {one} n/{k}\n")).collect()),
+        ("an encoding", attributes("*.txt working-tree-encoding=UTF-32") + &file("n.txt", &lines)),
+        ("ident", attributes("*.txt ident") + &file("n.txt", &ids)),
+        ("line ends", attributes("*.txt eol=crlf") + &file("n.txt", &lines)),
+        ("all three", attributes("*.txt working-tree-encoding=UTF-32 ident eol=crlf") + &file("n.txt", &ids)),
+        // The base has this file, and the change does not touch it.
+        ("an attribute alone", attributes("*.dat working-tree-encoding=UTF-32")),
+        ("another one", attributes("*.dat ident")),
+    ];
+    for (what, entries) in cases {
+        let pr = PullRequest::on(&[("src/a.c", OLD), ("old.dat", &ids)]);
+        import(&pr, &entries);
+        let repo = Repo::open(&pr.repo()).unwrap();
+        let revisions = ["HEAD", "big"].map(|rev| repo.resolve(rev).unwrap());
+        let [base, head] = [&revisions[0], &revisions[1]];
+        let takes = |rev: &str| {
+            let tree = repo.worktree(rev).unwrap();
+            kilobytes_in(tree.path(), u64::MAX)
+        };
+        let brings = takes(head) - takes(base);
+        let changed = repo.changed_entries(base, head).unwrap();
+        let counted = disk::over(&repo, [base, head], &changed, 0).unwrap().unwrap_or(0) >> 10;
+        assert!(brings >= 100 && brings <= counted, "{what}: git wrote {brings} KB, and {counted} were counted");
+        // Counted for what it is, not for the worst there could be.
+        assert!(counted <= 3 * brings, "{what}: git wrote {brings} KB, and {counted} were counted");
+        assert!(disk::over(&repo, [base, head], &changed, counted << 10).unwrap().is_none(), "{what}");
+    }
 }

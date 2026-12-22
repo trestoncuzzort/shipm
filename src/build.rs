@@ -260,6 +260,8 @@ impl CompileDb {
 pub struct Checkout<'a> {
     pub root: &'a Path,
     pub files: &'a CheckoutFiles,
+    /// Asked whose the links on the way to a folder are.
+    pub checkouts: &'a Checkouts,
 }
 
 /// A unit after preprocessing: its code, and where each line of it came
@@ -469,8 +471,11 @@ impl Preprocessor<'_> {
         let mut args = extra.to_vec();
         args.extend(preprocess_args(worktree, file, flags, checkout.map(|c| c.root), values));
         let mut reads = match checkout {
-            Some(c) => sandbox_reads(&args, worktree, c.root, c.files),
-            None => sandbox_reads(&args, worktree, worktree, &CheckoutFiles::default()),
+            Some(checkout) => sandbox_reads(&args, worktree, checkout)?,
+            None => {
+                let (files, checkouts) = (CheckoutFiles::default(), Checkouts::beside(worktree));
+                sandbox_reads(&args, worktree, Checkout { root: worktree, files: &files, checkouts: &checkouts })?
+            }
         };
         reads.push(own.path().to_path_buf());
         let root = checkout.map_or(worktree, |c| c.root);
@@ -831,8 +836,10 @@ pub fn is_header(path: &str) -> bool {
 /// file in it that sits in a folder git tracks files in (`config.h` from an
 /// in-source configure). A forced include the flags name in the checkout is
 /// read from there. What a link inside the checkout points to outside it is
-/// left out.
-pub fn sandbox_reads(args: &[String], worktree: &Path, root: &Path, files: &CheckoutFiles) -> Vec<PathBuf> {
+/// left out. A link that git tracks on the way to any of them is an error,
+/// wherever it leads (see [`Checkouts::lead`]).
+pub fn sandbox_reads(args: &[String], worktree: &Path, checkout: Checkout) -> Result<Vec<PathBuf>> {
+    let Checkout { root, files, checkouts } = checkout;
     // Every folder git tracks a file in, the repository's own ("") included.
     let mut tracked_dirs: HashSet<&str> = HashSet::new();
     for file in &files.tracked {
@@ -844,7 +851,8 @@ pub fn sandbox_reads(args: &[String], worktree: &Path, root: &Path, files: &Chec
         }
     }
     let real_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-    let stays_inside = |p: &Path| p.canonicalize().is_ok_and(|real| real.starts_with(&real_root));
+    let in_git = |p: &Path| p.components().any(|c| c.as_os_str() == ".git");
+    let leads_into_git = |real: &Path| real.strip_prefix(&real_root).is_ok_and(in_git);
     let mut reads = BTreeSet::new();
     for arg in args {
         let text = ["-I", "-isystem", "-iquote", "-idirafter", "-specs=", "--specs="]
@@ -860,31 +868,37 @@ pub fn sandbox_reads(args: &[String], worktree: &Path, root: &Path, files: &Chec
         {
             continue;
         }
+        let real = checkouts.lead(path, &real_root)?;
         let Ok(inside) = path.strip_prefix(root) else {
             // Outside the repository, unless it holds the repository.
-            if !root.starts_with(path) {
+            if !root.starts_with(path) && !real_root.starts_with(&real) && !leads_into_git(&real) {
                 reads.insert(path.to_path_buf());
             }
             continue;
         };
-        let parts: Vec<String> = inside.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
-        if parts.iter().any(|p| p == ".git") || !stays_inside(path) {
+        if in_git(inside) || leads_into_git(&real) || !real.starts_with(&real_root) {
             continue;
         }
+        let parts: Vec<String> = inside.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
         let rel = parts.join("/");
-        if path.is_file() || !tracked_dirs.contains(rel.as_str()) {
+        // `src/..` is no folder git tracks by that name, and is the checkout.
+        if path.is_file() || !tracked_dirs.contains(rel.as_str()) && real != real_root {
             reads.insert(path.to_path_buf());
             continue;
         }
         let prefix = if rel.is_empty() { String::new() } else { format!("{rel}/") };
         for file in files.untracked.iter().filter(|f| f.starts_with(&prefix)) {
             let dir = file.rsplit_once('/').map_or("", |(dir, _)| dir);
-            if is_header(file) && tracked_dirs.contains(dir) && stays_inside(&root.join(file)) {
-                reads.insert(root.join(file));
+            let header = root.join(file);
+            if !is_header(file) || !tracked_dirs.contains(dir) || !header.exists() {
+                continue;
+            }
+            if checkouts.lead(&header, &real_root)?.starts_with(&real_root) {
+                reads.insert(header);
             }
         }
     }
-    reads.into_iter().collect()
+    Ok(reads.into_iter().collect())
 }
 
 /// Splits a shell command line into words, reading quotes and backslashes

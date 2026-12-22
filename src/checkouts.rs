@@ -4,17 +4,18 @@
 //! One of them can lie in a checkout that holds a pull request, and then its
 //! contents, or a link in its place, are the pull request's. So a file git
 //! tracks is read as a git object, by id, and so is every file it names in
-//! turn. A link git tracks is not followed. Every read has a size limit,
-//! because a file such as `/proc/self/pagemap` says it is empty and does not
-//! end.
+//! turn. A link git tracks is not followed, here or on the way to a folder the
+//! sandbox is given to read. Where git cannot say whether it tracks a path,
+//! the path counts as the pull request's. Every read has a size limit, because
+//! a file such as `/proc/self/pagemap` says it is empty and does not end.
 
-use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::env;
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
 use anyhow::{bail, Context, Result};
 
@@ -34,7 +35,7 @@ const LINKS: usize = 40;
 pub struct Checkouts {
     /// Folders git is asked about, besides those that hold a `.git`.
     folders: Vec<PathBuf>,
-    opened: RefCell<HashMap<PathBuf, Option<Repo>>>,
+    opened: Mutex<HashMap<PathBuf, Option<Repo>>>,
 }
 
 /// What a file holds.
@@ -48,7 +49,7 @@ impl Checkouts {
     /// The checkouts around the current folder and `repo`, and any other a
     /// path turns out to lie in.
     pub fn beside(repo: &Path) -> Checkouts {
-        Checkouts { folders: vec![PathBuf::from("."), repo.to_path_buf()], opened: RefCell::default() }
+        Checkouts { folders: vec![PathBuf::from("."), repo.to_path_buf()], opened: Mutex::default() }
     }
 
     /// Whether `path`, absolute and without links, lies in a checkout.
@@ -60,24 +61,54 @@ impl Checkouts {
     /// in the folder of the path itself: a pull request can commit a folder
     /// that git takes for a bare repository, with a configuration in it.
     fn around(&self, path: &Path) -> Vec<Repo> {
-        let mut opened = self.opened.borrow_mut();
+        let mut opened = self.opened.lock().unwrap_or_else(PoisonError::into_inner);
         let folders = self.folders.iter().cloned().chain(dot_git_above(path));
         let repos = folders.filter_map(|dir| opened.entry(dir).or_insert_with_key(|dir| Repo::open(dir).ok()).clone());
         repos.filter(|repo| path.starts_with(repo.root())).collect()
     }
 
-    /// What git tracks at `path`, and in which repository.
+    /// What git tracks at `path`, and in which repository. An error when git
+    /// cannot say: a submodule can be the pull request's, and the repository
+    /// around it knows nothing of the files in it.
     fn tracked(&self, path: &Path) -> Result<Option<(Repo, Side)>> {
         let repos = self.around(path);
-        if repos.is_empty() && dot_git_above(path).is_some() {
+        if dot_git_above(path).is_some_and(|dir| !repos.iter().any(|repo| repo.root() == dir)) {
             bail!("git does not open the repository {} is in", path.display());
         }
-        for repo in repos {
+        for repo in &repos {
             if let Some(side) = repo.staged(path)? {
-                return Ok(Some((repo, side)));
+                return Ok(Some((repo.clone(), side)));
             }
         }
+        let innermost = repos.iter().max_by_key(|repo| repo.root().as_os_str().len());
+        if innermost.map_or(Ok(false), |repo| repo.in_submodule(path))? {
+            bail!("{} is in a submodule that has no repository", path.display());
+        }
         Ok(None)
+    }
+
+    /// Where `path` leads, for the sandbox to read what is there. A pull
+    /// request can put a link in place of any folder the user's build names,
+    /// to have gcc read a private file and quote it. So no link that git
+    /// tracks may be on the way, wherever it leads. An error names the link as
+    /// the repository at `root` does.
+    pub fn lead(&self, path: &Path, root: &Path) -> Result<PathBuf> {
+        follow_links(path, &|link, _| {
+            // Of a link elsewhere only its name: a receipt holds no path of
+            // this machine.
+            let name = link.strip_prefix(root).ok().or(link.file_name().map(Path::new)).unwrap_or(link).display();
+            match self.tracked(link) {
+                Ok(None) => Ok(()),
+                Ok(Some(_)) => bail!(
+                    "the build reads through the symbolic link {name}, which git tracks, and shipm does not follow \
+                     it: name what it leads to instead"
+                ),
+                Err(_) => bail!(
+                    "the build reads through the symbolic link {name}, and shipm does not follow it, because it \
+                     cannot tell whether git tracks it"
+                ),
+            }
+        })
     }
 
     /// Reads the file at `path`, of at most `cap` bytes. When a file that

@@ -17,7 +17,7 @@ use std::fs::{self, File};
 use std::io::{Seek as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::rc::Rc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
@@ -32,6 +32,9 @@ const SETTINGS: &[&str] = &[
     "diff.mnemonicPrefix=false",
     "core.quotePath=false",
     "color.ui=false",
+    // Lines end as git stores them, unless an attributes file says otherwise.
+    "core.autocrlf=false",
+    "core.eol=lf",
     // No program started: writing an index runs `post-index-change`, moving
     // a ref `reference-transaction`, and reading an index asks the monitor.
     "core.hooksPath=/dev/null",
@@ -74,21 +77,18 @@ const MEMORY_BYTES: u64 = 2 << 30;
 /// attributes: that of a million files is some 100 MB.
 const INDEX_BYTES: u64 = 256 << 20;
 
-/// What a file takes on the disk at least, and its size is a multiple of.
-const BLOCK_BYTES: u64 = 4 << 10;
-
 /// The time a run gives git, shared by all its commands.
 #[derive(Debug, Clone)]
 struct Clock {
     started: Instant,
     cap: Duration,
     /// Says which command was stopped at its cap, once one was.
-    stopped: Rc<OnceCell<String>>,
+    stopped: Arc<OnceLock<String>>,
 }
 
 impl Clock {
     fn new(cap: Duration) -> Clock {
-        Clock { started: Instant::now(), cap, stopped: Rc::default() }
+        Clock { started: Instant::now(), cap, stopped: Arc::default() }
     }
 
     fn left(&self) -> Duration {
@@ -343,8 +343,9 @@ impl Repo {
         taken.iter().map(|taken| taken.then(|| next().context("git cat-file ended early")).transpose()).collect()
     }
 
-    /// The size of each object in `ids`; `None` for one that is not there.
-    fn sizes(&self, ids: &[&str]) -> Result<Vec<Option<u64>>> {
+    /// The size of each object in `ids`; `None` for one that is not there. A
+    /// partial clone fetches each it lacks, one by one.
+    pub fn sizes(&self, ids: &[&str]) -> Result<Vec<Option<u64>>> {
         let out = self.ask_about(&["cat-file", "--batch-check=%(objectsize)"], ids)?;
         let sizes: Vec<Option<u64>> = String::from_utf8_lossy(&out).lines().map(|size| size.parse().ok()).collect();
         if sizes.len() != ids.len() {
@@ -364,23 +365,13 @@ impl Repo {
         self.git.at_least(LEAST).run(args, None, list.into())
     }
 
-    /// What the new versions of `entries` take on the disk once they are
-    /// checked out. Only these are asked for, not every file: a partial
-    /// clone would fetch them one by one.
-    pub fn bytes_on_disk(&self, entries: &[ChangedFile]) -> Result<u64> {
-        let there = |side: &Side| side.id.bytes().any(|b| b != b'0');
-        let sides = entries.iter().map(|entry| &entry.new).filter(|side| there(side) && !side.is_submodule());
-        let ids: Vec<&str> = sides.map(|side| side.id.as_str()).collect();
-        let blocks = self.sizes(&ids)?.into_iter().map(|size| size.unwrap_or(0).div_ceil(BLOCK_BYTES).max(1));
-        Ok(blocks.fold(0, u64::saturating_add).saturating_mul(BLOCK_BYTES))
-    }
-
     /// What git tracks at `path` (absolute, without links) in the user's
-    /// checkout.
+    /// checkout. An error where the name is not UTF-8: git is not asked then.
     pub fn staged(&self, path: &Path) -> Result<Option<Side>> {
-        let Some(inside) = path.strip_prefix(&self.root).ok().and_then(Path::to_str).filter(|p| !p.is_empty()) else {
+        let Some(inside) = path.strip_prefix(&self.root).ok().filter(|p| !p.as_os_str().is_empty()) else {
             return Ok(None);
         };
+        let inside = inside.to_str().context("its name is not UTF-8, so shipm cannot tell whether git tracks it")?;
         let out = self.git.at_least(LEAST).text(&["--literal-pathspecs", "ls-files", "-s", "-z", "--", inside])?;
         // "<mode> <object> <stage>\t<path>"
         Ok(out.split('\0').find_map(|entry| {
@@ -400,15 +391,24 @@ impl Repo {
         self.git.at_least(LEAST).bytes(&args).is_ok_and(|listed| !listed.is_empty())
     }
 
+    /// Whether `path` (absolute, without links) lies below a submodule of the
+    /// user's checkout. git lists nothing there, tracked or not.
+    pub fn in_submodule(&self, path: &Path) -> Result<bool> {
+        let Ok(inside) = path.strip_prefix(&self.root) else { return Ok(false) };
+        let staged = self.git.at_least(LEAST).text(&["ls-files", "-s", "-z"])?;
+        let mut submodules = staged.split('\0').filter(|entry| entry.starts_with("160000 "));
+        Ok(submodules.any(|entry| entry.split_once('\t').is_some_and(|(_, at)| inside.starts_with(at))))
+    }
+
     /// Every file git tracks in a revision, links and submodules left out,
     /// with its object id.
-    fn blobs_at(&self, rev: &str) -> Result<HashMap<String, String>> {
+    pub fn blobs_at(&self, rev: &str) -> Result<HashMap<Vec<u8>, String>> {
         let out = self.git.at_least(LEAST).bytes(&["ls-tree", "-r", "-z", "--full-tree", rev])?;
         // "<mode> <type> <object>\t<path>"
         let file = |entry: &[u8]| {
-            let (meta, path) = std::str::from_utf8(entry).ok()?.split_once('\t')?;
-            let id = meta.strip_prefix("100")?.split(' ').nth(2)?;
-            Some((path.to_string(), id.to_string()))
+            let tab = entry.iter().position(|b| *b == b'\t')?;
+            let id = std::str::from_utf8(&entry[..tab]).ok()?.strip_prefix("100")?.split(' ').nth(2)?;
+            Some((entry[tab + 1..].to_vec(), id.to_string()))
         };
         Ok(out.split(|b| *b == 0).filter_map(file).collect())
     }
@@ -514,7 +514,7 @@ impl Repo {
 pub struct Sources<'a> {
     repo: &'a Repo,
     rev: String,
-    files: OnceCell<HashMap<String, String>>,
+    files: OnceCell<HashMap<Vec<u8>, String>>,
 }
 
 impl<'a> Sources<'a> {
@@ -528,7 +528,7 @@ impl<'a> Sources<'a> {
     pub fn read<'p>(&self, paths: impl IntoIterator<Item = &'p String>, cap: u64) -> Vec<(&'p String, Vec<u8>)> {
         let files = self.files.get_or_init(|| self.repo.blobs_at(&self.rev).unwrap_or_default());
         let (names, ids): (Vec<&String>, Vec<&str>) =
-            paths.into_iter().filter_map(|path| Some((path, files.get(path)?.as_str()))).unzip();
+            paths.into_iter().filter_map(|path| Some((path, files.get(path.as_bytes())?.as_str()))).unzip();
         let read = self.repo.blobs(&ids, cap).unwrap_or_default();
         names.into_iter().zip(read).filter_map(|(path, bytes)| Some((path, bytes?))).collect()
     }
@@ -555,6 +555,11 @@ pub struct Side {
 }
 
 impl Side {
+    /// Whether the revision has anything at the path.
+    pub fn is_there(&self) -> bool {
+        self.id.bytes().any(|b| b != b'0')
+    }
+
     pub fn is_link(&self) -> bool {
         self.mode == "120000"
     }

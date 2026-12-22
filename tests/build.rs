@@ -188,6 +188,7 @@ mod linux {
 
     use anyhow::Result;
     use shipm::build::{preprocess, preprocess_with, sandbox_reads, Checkout, Values};
+    use shipm::checkouts::Checkouts;
     use shipm::git::CheckoutFiles;
     use shipm::tools::Toolchain;
 
@@ -196,7 +197,8 @@ mod linux {
     fn pp(worktree: &Path, file: &str, flags: &[String], checkout: Option<&Path>) -> anyhow::Result<String> {
         let tc = Toolchain::detect().unwrap();
         let files = CheckoutFiles::default();
-        let checkout = checkout.map(|root| Checkout { root, files: &files });
+        let checkouts = Checkouts::beside(worktree);
+        let checkout = checkout.map(|root| Checkout { root, files: &files, checkouts: &checkouts });
         Ok(preprocess(&tc, worktree, file, flags, checkout, Duration::from_secs(120))?.text)
     }
 
@@ -256,7 +258,8 @@ mod linux {
             format!("-I{}", outside.path().display()),
             "src/case.c".into(),
         ];
-        let mut reads = sandbox_reads(&args, worktree.path(), r, &files);
+        let checkout = Checkout { root: r, files: &files, checkouts: &Checkouts::beside(r) };
+        let mut reads = sandbox_reads(&args, worktree.path(), checkout).unwrap();
         reads.sort();
         // The build folder whole, the headers generated beside the sources,
         // and a folder outside the repository; never the checkout, its .git,
@@ -368,7 +371,9 @@ mod linux {
         fs::write(&specs, "").unwrap();
         let worktree = tempfile::tempdir().unwrap();
         let args = vec![format!("-specs={}", specs.display()), "a.c".into()];
-        let reads = sandbox_reads(&args, worktree.path(), root.path(), &CheckoutFiles::default());
+        let (files, checkouts) = (CheckoutFiles::default(), Checkouts::beside(root.path()));
+        let checkout = Checkout { root: root.path(), files: &files, checkouts: &checkouts };
+        let reads = sandbox_reads(&args, worktree.path(), checkout).unwrap();
         assert_eq!(reads, vec![specs], "the file alone, not its folder");
     }
 

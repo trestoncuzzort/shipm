@@ -15,6 +15,7 @@ pub mod comment;
 pub mod ctypes;
 pub mod definitions;
 pub mod diffparse;
+pub mod disk;
 pub mod endings;
 pub mod eval;
 pub mod flags;

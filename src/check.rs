@@ -27,8 +27,10 @@ use crate::build::{self, BuildInfo, Cflags, CompileDb, Preprocessed, Preprocesso
 use crate::cbmc::{self, CbmcResult, Status};
 use crate::cfuncs::Written;
 use crate::changed::{self, changed_in_text, changed_in_units, is_file, Changes};
+use crate::checkouts::Checkouts;
 use crate::ctypes::{global_kind, global_type, GlobalKind, Kind};
 use crate::diffparse::parse_unified_zero;
+use crate::disk;
 use crate::endings::{self, Ending, Version, ENDINGS};
 use crate::flags::{another_compiler, Flags};
 use crate::git::{ChangedFile, CheckoutFiles, Repo, Sources, TempWorktree};
@@ -57,10 +59,9 @@ use crate::verdict::{deepen, settle, unwind_schedule, Replay};
 /// The largest source file that is read. The largest hand-kept C files are
 /// a few megabytes, and SQLite's single-file build is about nine.
 const SOURCE_CAP_BYTES: u64 = 32 << 20;
-/// The most the files a change brings may take on the disk, where git writes
-/// them for the preprocessor: a few kilobytes of commits can hold any number
-/// of copies of one file. The base revision has no limit, because its files
-/// are the project's own.
+/// The most a change may take on the disk (see [`disk::over`]), where git
+/// writes it for the preprocessor. The base revision has no limit, because
+/// its files are the project's own.
 const CHECKOUT_CAP_BYTES: u64 = 1 << 30;
 /// How long after the run cap files are still read, to name the functions
 /// that were not compared. Reading an ordinary file takes milliseconds.
@@ -149,6 +150,7 @@ pub fn check(opts: &Options, progress: &mut dyn FnMut(&str)) -> Result<Checked> 
         base_tree: None,
         head_tree: None,
         checkout: None,
+        checkouts: Checkouts::beside(repo.root()),
         units: HashMap::new(),
         traced: HashMap::new(),
         other_units: Default::default(),
@@ -162,10 +164,9 @@ pub fn check(opts: &Options, progress: &mut dyn FnMut(&str)) -> Result<Checked> 
     // Listed before any function is checked: a check that uses its run cap up
     // leaves git no time, and would end without a receipt.
     let entries = repo.changed_entries(&base, &head)?;
-    let brings = repo.bytes_on_disk(&entries)?;
-    run.too_large = (brings > CHECKOUT_CAP_BYTES).then(|| {
-        let (brings, cap) = (brings >> 20, CHECKOUT_CAP_BYTES >> 20);
-        format!("the change brings {brings} MB of files, and a check writes at most {cap} MB of them to the disk")
+    run.too_large = disk::over(&repo, [&base, &head], &entries, CHECKOUT_CAP_BYTES)?.map(|bytes| {
+        let (takes, cap) = (bytes >> 20, CHECKOUT_CAP_BYTES >> 20);
+        format!("the change can take {takes} MB on the disk, and a check writes at most {cap} MB of one")
     });
     let unchecked_headers = others::headers(&entries);
     let changed_files = repo.changed_c_files(&base, &head)?;
@@ -525,6 +526,8 @@ struct Run<'a> {
     /// What the user's checkout holds, read once, for the generated headers
     /// the preprocessing sandbox may read from it.
     checkout: Option<CheckoutFiles>,
+    /// Whose the links on the way to a header folder are.
+    checkouts: Checkouts,
     /// Preprocessed units by (head revision?, path), each parsed once, or
     /// why there is none.
     units: HashMap<(bool, String), ReadUnit>,
@@ -1363,7 +1366,7 @@ impl Run<'_> {
             worktree: &tree,
             file: path,
             flags: &flags.applied,
-            checkout: Some(build::Checkout { root: self.repo.root(), files }),
+            checkout: Some(build::Checkout { root: self.repo.root(), files, checkouts: &self.checkouts }),
             timeout: PREPROCESS_CAP,
         };
         let read = |values| -> Result<Preprocessed> { preprocessor.read(values) };
