@@ -52,6 +52,12 @@ fn what_a_function_reaches_counts() {
         "struct a { int n __attribute__((mode(DI))); }; struct b { struct a a; }; int f(struct b b) { return 1; }",
         "mode",
     );
+    // The model checker reads a mode in gcc's own spelling of it, and nowhere
+    // between `[[` and `]]`.
+    passes("typedef int t __attribute__((__mode__(__DI__))); int f(void) { t x = 1; return x; }");
+    passes("typedef int t __attribute__((mode(__word__))); int f(void) { t x = 1; return x; }");
+    refused("typedef int t __attribute__((__mode__(DI))); int f(void) { t x = 1; return x; }", "mode");
+    refused("typedef int t [[gnu::mode(__DI__)]]; int f(void) { t x = 1; return x; }", "mode");
     refused("union __attribute__((strange)) u { int n; }; int f(void) { return sizeof(union u); }", "strange");
     refused("enum __attribute__((strange)) e { ONE = 1 }; int f(void) { return ONE; }", "strange");
     // A constructor's part too: it leaves the function the variables it set.

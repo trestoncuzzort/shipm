@@ -1,0 +1,5 @@
+tries = "makes one byte of the int with mode in the spelling of C23, which the model checker does not read"
+function = "f"
+outcome = ["unknown"]
+reason_has = "attribute mode"
+cflags = "-std=gnu11"

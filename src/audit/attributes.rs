@@ -26,6 +26,7 @@ use std::ops::RangeInclusive;
 use super::shown;
 use super::source::{Attribute, Token, Tokens};
 use crate::endings::ENDINGS;
+use crate::floats::KNOWN_MODES;
 use crate::parsed::ParsedUnit;
 use crate::uses::{parts, type_names, Part};
 
@@ -103,7 +104,6 @@ const MEANING: &[&str] = &[
     "fastcall",
     "gnu_inline",
     "interrupt",
-    "mode",
     "ms_abi",
     "naked",
     "noinit",
@@ -308,6 +308,12 @@ fn rule(attribute: &Attribute, place: &Place) -> Option<Rule> {
     if is(LAYOUT) {
         // CBMC aligns to 8 bytes where gcc means the machine's most, 16.
         let read_alike = !attribute.in_brackets && !(name == "aligned" && attribute.arguments.is_empty());
+        return (!read_alike).then_some(Rule::Refused(Why::Meaning));
+    }
+    if name == "mode" {
+        // goto-cc reads a mode in gcc's own spelling, `__QI__`, and passes
+        // over `QI`. Between `[[` and `]]` it reads none.
+        let read_alike = !attribute.in_brackets && KNOWN_MODES.contains(&attribute.arguments.trim());
         return (!read_alike).then_some(Rule::Refused(Why::Meaning));
     }
     match name {

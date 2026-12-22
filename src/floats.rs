@@ -19,7 +19,7 @@ const LONG_DOUBLE: &str = "the precision of long double";
 const HALF: &str = "the precision of a 16-bit float";
 /// goto-cc passes over the attribute `mode`, but for these spellings.
 const MODE: &str = "the size of a type with the attribute mode";
-const KNOWN_MODES: &[&str] = &[
+pub(crate) const KNOWN_MODES: &[&str] = &[
     "__QI__",
     "__HI__",
     "__SI__",
