@@ -2,12 +2,17 @@
 //! second run reproduces byte for byte. It holds no time, no absolute path,
 //! no user or host name; keys are sorted.
 
+use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::harness::Bounds;
 use crate::model::Outcome;
 
 pub const SCHEMA: &str = "shipm.receipt/1";
+
+/// The largest receipt read from outside: `shipm comment` gets it from a run
+/// that had a stranger's code on the same machine.
+pub const MAX_UNTRUSTED: usize = 5 << 20;
 
 /// What a "same" in this receipt does not cover. Every receipt lists them,
 /// so nobody reads more into an outcome than was checked.
@@ -128,4 +133,44 @@ impl Receipt {
     pub fn has_change(&self) -> bool {
         self.functions.iter().any(|f| matches!(f.outcome, Outcome::Changed { .. } | Outcome::NewCrash { .. }))
     }
+}
+
+/// Whether `text` is a full commit SHA as git writes it.
+pub fn is_sha(text: &str) -> bool {
+    text.len() == 40 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Reads a receipt that anyone may have written. It must be, byte for byte,
+/// what [`Receipt::to_json`] writes for the receipt it holds. That one rule
+/// refuses an unknown field, a repeated one and a missing one at every
+/// level, and it follows the types above when they change. Its `limits` are
+/// replaced with this program's own.
+///
+/// Its strings can still hold anything: a file name in a pull request can,
+/// so refusing one here would let its author keep a finding from being
+/// shown. [`crate::report::markdown`] writes them so that they stay text.
+pub fn from_untrusted(bytes: &[u8]) -> Result<Receipt> {
+    if bytes.len() > MAX_UNTRUSTED {
+        bail!("the receipt is larger than {MAX_UNTRUSTED} bytes");
+    }
+    // The schema first, so that a receipt from another version is called that.
+    #[derive(Deserialize)]
+    struct Named {
+        schema: String,
+    }
+    let named: Named = serde_json::from_slice(bytes).context("the receipt is not JSON with a schema")?;
+    if named.schema != SCHEMA {
+        bail!("the receipt's schema is {:?}, not {SCHEMA:?}", named.schema);
+    }
+    let mut receipt: Receipt = serde_json::from_slice(bytes).context("the receipt does not have its schema's form")?;
+    if receipt.to_json().as_bytes() != bytes {
+        bail!("the receipt is not what shipm writes: a field is unknown or missing, or the layout is another");
+    }
+    for (what, sha) in [("base", &receipt.base), ("head", &receipt.head)] {
+        if !is_sha(sha) {
+            bail!("the receipt's {what} is not a full commit SHA");
+        }
+    }
+    receipt.limits = LIMITS.iter().map(|l| l.to_string()).collect();
+    Ok(receipt)
 }

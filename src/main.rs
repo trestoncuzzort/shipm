@@ -7,6 +7,7 @@ use anyhow::Result;
 use clap::{Args, Parser, Subcommand};
 
 use shipm::check::{self, Options};
+use shipm::comment;
 use shipm::eval;
 use shipm::harness::Bounds;
 use shipm::mcp;
@@ -31,9 +32,23 @@ enum Commands {
     /// each outcome with what the fix is known to change. Clones each
     /// repository and runs its build commands, with the network.
     Eval(EvalArgs),
+    /// Post what a finished check found as one comment on its pull request.
+    /// For a workflow that runs on `workflow_run`: it reads the receipt the
+    /// check uploaded as untrusted data, and reaches GitHub through `gh`.
+    Comment(CommentArgs),
     /// Offer `check` to coding agents: a Model Context Protocol server on
     /// standard input and output, started by the agent's client.
     Mcp,
+}
+
+#[derive(Args)]
+struct CommentArgs {
+    /// The `workflow_run` event, as GitHub wrote it ($GITHUB_EVENT_PATH).
+    #[arg(long)]
+    event: PathBuf,
+    /// The workflow whose runs hold receipts, as its path in the repository.
+    #[arg(long, default_value = comment::WORKFLOW)]
+    workflow: String,
 }
 
 #[derive(Args)]
@@ -102,6 +117,7 @@ fn main() -> ExitCode {
                 ExitCode::from(2)
             }
         },
+        Commands::Comment(args) => ExitCode::from(comment::run(&args.event, &args.workflow)),
         Commands::Eval(args) => match run_eval(&args) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
