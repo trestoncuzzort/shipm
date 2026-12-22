@@ -10,6 +10,7 @@
 use std::collections::BTreeSet;
 
 use anyhow::Result;
+use tree_sitter::Tree;
 
 use crate::cfuncs::{functions_in, no_return_names_in, parse, prototypes_in};
 use crate::ctypes::Typedefs;
@@ -37,8 +38,14 @@ pub struct ParsedUnit {
 
 impl ParsedUnit {
     pub fn new(text: String, origins: Origins) -> Result<ParsedUnit> {
+        Ok(ParsedUnit::with_tree(text, origins)?.0)
+    }
+
+    /// The unit and its parse, which is many times the size of the text: for
+    /// a reader that needs it once, and not to be kept.
+    pub fn with_tree(text: String, origins: Origins) -> Result<(ParsedUnit, Tree)> {
         let tree = parse(&text)?;
-        Ok(ParsedUnit {
+        let unit = ParsedUnit {
             functions: functions_in(&tree, &text),
             prototypes: prototypes_in(&tree, &text),
             types: Typedefs::from_tree(&tree, &text),
@@ -46,6 +53,7 @@ impl ParsedUnit {
             unit: Unit::from_tree(text, &tree),
             origins,
             probe: Probe::default(),
-        })
+        };
+        Ok((unit, tree))
     }
 }

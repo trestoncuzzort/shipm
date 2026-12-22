@@ -605,8 +605,8 @@ impl Run<'_> {
         let other = other
             .map_err(|_| anyhow!("the second preprocessing of {path} stopped"))?
             .context("with other values for __LINE__, __DATE__, __TIME__, __TIMESTAMP__ and __FILE__")?;
-        let mut unit = ParsedUnit::new(checked.text, checked.origins)?;
-        let probe = Probe::read(&unit, &other.text, &mut || {
+        let (mut unit, tree) = ParsedUnit::with_tree(checked.text, checked.origins)?;
+        let probe = Probe::read(&unit, &tree, &other.text, &mut || {
             for (values, name) in [(Values::OtherCtype, "__NO_CTYPE"), (Values::OtherPath, "__FILE__")] {
                 if !probe::same_code(unit.unit.text(), &read(values)?.text) {
                     return Ok(name);

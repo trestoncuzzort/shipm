@@ -20,7 +20,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use anyhow::Result;
-use tree_sitter::Node;
+use tree_sitter::{Node, Tree};
 
 #[cfg(doc)]
 use crate::build::Values;
@@ -113,17 +113,21 @@ pub fn same_code(checked: &str, other: &str) -> bool {
 }
 
 impl Probe {
-    /// Compares `unit` with `other`, its text under [`Values::Other`].
+    /// Compares `unit`, whose parse is `tree`, with `other`, its text under [`Values::Other`].
     /// `tested` names the macro when the preprocessor chose other code; it is
     /// asked only then.
-    pub fn read(unit: &ParsedUnit, other: &str, tested: &mut dyn FnMut() -> Result<&'static str>) -> Result<Probe> {
+    pub fn read(
+        unit: &ParsedUnit,
+        tree: &Tree,
+        other: &str,
+        tested: &mut dyn FnMut() -> Result<&'static str>,
+    ) -> Result<Probe> {
         let src = unit.unit.text();
         let mut values = Vec::new();
         let same = pair_up(src, 0, other, &mut values);
         if same && values.is_empty() {
             return Ok(Probe::default());
         }
-        let tree = parse(src)?;
         let root = tree.root_node();
         let items: Vec<Node> = root.children(&mut root.walk()).collect();
         let mut reader = Reader::new(unit, src, items);

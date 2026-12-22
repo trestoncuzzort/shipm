@@ -21,8 +21,8 @@ fn unit(code: &str) -> ParsedUnit {
 }
 
 fn pair(checked: &str, other: &str) -> ParsedUnit {
-    let mut unit = ParsedUnit::new(checked.to_string(), Origins::default()).unwrap();
-    unit.probe = Probe::read(&unit, other, &mut || Ok("__LINE__")).unwrap();
+    let (mut unit, tree) = ParsedUnit::with_tree(checked.to_string(), Origins::default()).unwrap();
+    unit.probe = Probe::read(&unit, &tree, other, &mut || Ok("__LINE__")).unwrap();
     unit
 }
 
