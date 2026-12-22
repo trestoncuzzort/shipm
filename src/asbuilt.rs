@@ -21,20 +21,19 @@
 //! the code cannot guess (see [`Alias`](crate::origin::Alias)), not what a
 //! line marker or `-isystem` says.
 
-use std::cell::{OnceCell, RefCell};
+use std::cell::OnceCell;
 use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::fs;
 use std::hash::{BuildHasher, Hasher};
-use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use tree_sitter::{Node, Tree};
 
-use crate::build::{first_lines, Preprocessed, Preprocessor, Printed};
+use crate::build::{first_lines, join_norm, Preprocessed, Preprocessor, Printed};
 use crate::cfuncs::{function_name, parse};
 use crate::flags::Flags;
+use crate::git::Sources;
 use crate::origin::Origins;
 use crate::parsed::ParsedUnit;
 use crate::probe::{declared, tokens, tokens_with_marks, How, Mark, Probe, Token, TokenKind};
@@ -148,19 +147,19 @@ impl Texts {
 }
 
 /// Marks in `probe` what of `unit`, whose parse is `tree`, is not the same in
-/// the build. `texts` is `None` when no macro differs; beside them stands the
-/// text the probe compared the unit with.
+/// the build. `texts` is `None` when no macro differs; beside them stand the
+/// text the probe compared the unit with, and the revision's files.
 pub fn compare(
     probe: &mut Probe,
     unit: &ParsedUnit,
     tree: &Tree,
     flags: &Flags,
     macros: &BuildMacros,
-    texts: Option<(&Texts, &str, &Preprocessor)>,
+    texts: Option<(&Texts, &str, &Preprocessor, &Sources)>,
 ) -> Result<()> {
     let mut marks = words_that_differ(unit, tree, flags, macros);
-    if let Some((texts, other, preprocessor)) = texts {
-        let (comparison, [plain, built]) = Comparison::new(texts, other, preprocessor, flags, macros)?;
+    if let Some((texts, other, preprocessor, sources)) = texts {
+        let (comparison, [plain, built]) = Comparison::new(texts, other, preprocessor, sources, flags, macros)?;
         comparison.marks(&plain, &built, &mut marks)?;
     }
     probe.mark(unit, tree, marks);
@@ -468,14 +467,42 @@ fn unmatched<'i, 't>(a: &[&'i Item<'t>], b: &[&'i Item<'t>]) -> Option<[Vec<&'i 
 const DECLARATIONS: &[&str] =
     &["function_definition", "declaration", "type_definition", "struct_specifier", "union_specifier", "enum_specifier"];
 
-/// The most of a source file that is read to name a macro in it.
-const SOURCE_BYTES: u64 = 32 << 20;
+/// The most that is read of a unit's source files, all of them together, to
+/// name a macro in them.
+const SOURCE_BYTES: u64 = 16 << 20;
+
+/// A source file without its comments.
+struct Source {
+    text: String,
+    /// Where each line starts.
+    lines: Vec<u32>,
+}
+
+impl Source {
+    fn new(bytes: &[u8]) -> Source {
+        let text = without_comments(&String::from_utf8_lossy(bytes));
+        let mut lines = Vec::with_capacity(text.bytes().filter(|b| *b == b'\n').count() + 1);
+        lines.push(0);
+        lines.extend(text.bytes().zip(1..).filter(|(b, _)| *b == b'\n').map(|(_, next)| next));
+        Source { text, lines }
+    }
+
+    /// The words of the lines `first` to `last`, counted from 1.
+    fn words(&self, first: u32, last: u32) -> impl Iterator<Item = &str> {
+        let start = |line: u32| self.lines.get(line as usize).map_or(self.text.len(), |at| *at as usize);
+        let from = start(first.max(1) - 1);
+        let text = &self.text[from..start(last).max(from)];
+        text.lines().flat_map(tokens).filter(|t| t.kind == TokenKind::Word).map(|t| t.text)
+    }
+}
 
 struct Comparison<'a> {
     preprocessor: &'a Preprocessor<'a>,
+    /// The files of this revision.
+    revision: &'a Sources<'a>,
     flags: &'a Flags,
     macros: &'a BuildMacros,
-    /// The files the unit is made of.
+    /// The files the unit is made of, by the names the code gives them.
     files: Vec<String>,
     /// Every definition without the build's flags, and with them.
     definitions: [Vec<Definition>; 2],
@@ -484,9 +511,9 @@ struct Comparison<'a> {
     /// Those, and the system's macros that lead to one.
     leads: OnceCell<HashSet<String>>,
     keys: RandomState,
-    /// Source files read so far, as lines.
-    sources: RefCell<HashMap<String, Vec<String>>>,
-    /// The words of every file of the project in this unit.
+    /// Those of `files` that git tracks, by their paths in the repository.
+    sources: OnceCell<HashMap<String, Source>>,
+    /// The macros of the build that a file of the project in this unit names.
     words: OnceCell<BTreeSet<String>>,
 }
 
@@ -495,6 +522,7 @@ impl<'a> Comparison<'a> {
         texts: &Texts,
         other: &str,
         preprocessor: &'a Preprocessor<'a>,
+        revision: &'a Sources<'a>,
         flags: &'a Flags,
         macros: &'a BuildMacros,
     ) -> Result<(Comparison<'a>, [Preprocessed; 2])> {
@@ -508,6 +536,7 @@ impl<'a> Comparison<'a> {
         let own = own.map(|d| d.name.clone()).collect();
         let comparison = Comparison {
             preprocessor,
+            revision,
             flags,
             macros,
             files: plain.origins.files().to_vec(),
@@ -515,7 +544,7 @@ impl<'a> Comparison<'a> {
             own,
             leads: OnceCell::new(),
             keys: RandomState::new(),
-            sources: Default::default(),
+            sources: OnceCell::new(),
             words: OnceCell::new(),
         };
         Ok((comparison, [plain, built]))
@@ -757,11 +786,8 @@ impl<'a> Comparison<'a> {
     }
 
     fn project_words(&self) -> BTreeSet<String> {
-        let mut words = BTreeSet::new();
-        for file in self.files.iter().filter(|f| !f.starts_with("/usr/") && !f.starts_with('<')) {
-            words.extend(self.words_in(file, 1, u32::MAX));
-        }
-        words
+        let words = self.sources().values().flat_map(|source| source.words(1, u32::MAX));
+        words.filter(|word| self.macros.changed.contains(*word)).map(String::from).collect()
     }
 
     /// The words of the source lines `item` comes from, and of `more` lines
@@ -780,17 +806,26 @@ impl<'a> Comparison<'a> {
     }
 
     fn words_in(&self, file: &str, first: u32, last: u32) -> BTreeSet<String> {
-        let mut sources = self.sources.borrow_mut();
-        let lines = sources.entry(file.to_string()).or_insert_with(|| {
-            let path = self.preprocessor.worktree.join(file);
-            let ordinary = fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() <= SOURCE_BYTES);
-            let bytes = if ordinary { fs::read(Path::new(&path)).unwrap_or_default() } else { Vec::new() };
-            without_comments(&String::from_utf8_lossy(&bytes)).lines().map(String::from).collect()
-        });
-        let from = (first.max(1) as usize - 1).min(lines.len());
-        let to = (last as usize).clamp(from, lines.len());
-        let words = lines[from..to].iter().flat_map(|l| tokens(l)).filter(|t| t.kind == TokenKind::Word);
-        words.map(|t| t.text.to_string()).collect()
+        let source = self.sources().get(&self.path_of(file));
+        source.into_iter().flat_map(|source| source.words(first, last)).map(String::from).collect()
+    }
+
+    /// The code names these files itself, in line markers, and can name any.
+    /// So git is asked for them, and only those it tracks are read: a macro
+    /// in another one is not named in a reason.
+    fn sources(&self) -> &HashMap<String, Source> {
+        self.sources.get_or_init(|| {
+            let paths: BTreeSet<String> = self.files.iter().map(|file| self.path_of(file)).collect();
+            let read = self.revision.read(&paths, SOURCE_BYTES);
+            read.into_iter().map(|(path, bytes)| (path.clone(), Source::new(&bytes))).collect()
+        })
+    }
+
+    /// `file` as a path in the repository, however it is spelled.
+    fn path_of(&self, file: &str) -> String {
+        // Another absolute name stays one, and is no file of the repository.
+        let worktree = self.preprocessor.worktree.to_string_lossy();
+        join_norm(".", file.strip_prefix(&*worktree).map_or(file, |inside| inside.trim_start_matches('/')))
     }
 }
 

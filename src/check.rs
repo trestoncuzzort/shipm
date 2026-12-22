@@ -23,7 +23,7 @@ use crate::asbuilt::{self, BuildMacros, Texts};
 use crate::attributes::Rewritten;
 use crate::audit::{self, Function, Known, Names};
 use crate::behind::{self, Behind};
-use crate::build::{self, BuildInfo, CompileDb, Preprocessed, Preprocessor, Values};
+use crate::build::{self, BuildInfo, Cflags, CompileDb, Preprocessed, Preprocessor, Values};
 use crate::cbmc::{self, CbmcResult, Status};
 use crate::cfuncs::Written;
 use crate::changed::{self, changed_in_text, changed_in_units, is_file, Changes};
@@ -31,7 +31,7 @@ use crate::ctypes::{global_kind, global_type, GlobalKind, Kind};
 use crate::diffparse::parse_unified_zero;
 use crate::endings::{self, Ending, Version, ENDINGS};
 use crate::flags::{another_compiler, Flags};
-use crate::git::{ChangedFile, CheckoutFiles, Repo, TempWorktree};
+use crate::git::{ChangedFile, CheckoutFiles, Repo, Sources, TempWorktree};
 use crate::harness::{self, Bounds, Global, Plan};
 use crate::model::{
     CFunction, ChangeStatus, ChangedFunction, FileChange, FunctionChange, InputValue, LineRange, Outcome, Unsupported,
@@ -56,6 +56,11 @@ use crate::verdict::{deepen, settle, unwind_schedule, Replay};
 /// The largest source file that is read. The largest hand-kept C files are
 /// a few megabytes, and SQLite's single-file build is about nine.
 const SOURCE_CAP_BYTES: u64 = 32 << 20;
+/// The most the files a change brings may take on the disk, where git writes
+/// them for the preprocessor: a few kilobytes of commits can hold any number
+/// of copies of one file. The base revision has no limit, because its files
+/// are the project's own.
+const CHECKOUT_CAP_BYTES: u64 = 1 << 30;
 /// How long after the run cap files are still read, to name the functions
 /// that were not compared. Reading an ordinary file takes milliseconds.
 const NAMING_GRACE: Duration = Duration::from_secs(60);
@@ -132,6 +137,9 @@ pub fn check(opts: &Options, progress: &mut dyn FnMut(&str)) -> Result<Checked> 
     let mut run = Run {
         tc,
         opts,
+        cflags: opts.cflags.as_deref().map(|cflags| Cflags::read(cflags, repo.root())),
+        too_large: None,
+        sources: [&base, &head].map(|rev| Sources::at(&repo, rev)),
         repo: &repo,
         base: base.clone(),
         head: head.clone(),
@@ -153,6 +161,11 @@ pub fn check(opts: &Options, progress: &mut dyn FnMut(&str)) -> Result<Checked> 
     // Listed before any function is checked: a check that uses its run cap up
     // leaves git no time, and would end without a receipt.
     let entries = repo.changed_entries(&base, &head)?;
+    let brings = repo.bytes_on_disk(&entries)?;
+    run.too_large = (brings > CHECKOUT_CAP_BYTES).then(|| {
+        let (brings, cap) = (brings >> 20, CHECKOUT_CAP_BYTES >> 20);
+        format!("the change brings {brings} MB of files, and a check writes at most {cap} MB of them to the disk")
+    });
     let unchecked_headers = others::headers(&entries);
     let changed_files = repo.changed_c_files(&base, &head)?;
     let rewritten = Rewritten::read(&repo, &base, &head, &changed_files)?;
@@ -500,6 +513,11 @@ struct Run<'a> {
     base: String,
     head: String,
     db: Option<CompileDb>,
+    cflags: Option<Cflags>,
+    /// Why the head revision is not checked out.
+    too_large: Option<String>,
+    /// The files of the base and of the head revision.
+    sources: [Sources<'a>; 2],
     started: Instant,
     base_tree: Option<TempWorktree>,
     head_tree: Option<TempWorktree>,
@@ -628,7 +646,7 @@ impl Run<'_> {
 
     /// The flags of a file's build, or why its functions cannot be checked.
     fn flags_of(&self, fc: &FileChange) -> Result<Flags, String> {
-        let flags = match build::build_info(self.db.as_ref(), self.opts.cflags.as_deref(), &fc.path) {
+        let flags = match build::build_info(self.db.as_ref(), self.cflags.as_ref(), &fc.path) {
             BuildInfo::Missing => return Err("no build information".into()),
             BuildInfo::Flags(flags) => {
                 Flags { applied: build::repo_relative(&flags.applied, self.repo.root()), ..flags }
@@ -642,7 +660,7 @@ impl Run<'_> {
 
     /// The other ways the database compiles the file.
     fn other_builds(&self, fc: &FileChange) -> Vec<Flags> {
-        build::other_builds(self.db.as_ref(), self.opts.cflags.as_deref(), &fc.path)
+        build::other_builds(self.db.as_ref(), self.cflags.as_ref(), &fc.path)
     }
 
     /// Why finding no difference in the file says nothing about its build.
@@ -1222,6 +1240,9 @@ impl Run<'_> {
     }
 
     fn unit_uncached(&mut self, head: bool, path: &str, flags: &Flags) -> Result<ParsedUnit> {
+        if let Some(why) = self.too_large.as_ref().filter(|_| head) {
+            bail!("{why}");
+        }
         let macros = self.build_macros(flags)?;
         let rev = if head { self.head.clone() } else { self.base.clone() };
         let slot = if head { &mut self.head_tree } else { &mut self.base_tree };
@@ -1263,7 +1284,8 @@ impl Run<'_> {
             }
             Ok("__LINE__")
         })?;
-        let texts = texts.as_ref().map(|texts| (texts, other.text.as_str(), &preprocessor));
+        let texts =
+            texts.as_ref().map(|texts| (texts, other.text.as_str(), &preprocessor, &self.sources[usize::from(head)]));
         asbuilt::compare(&mut probe, &unit, &parse, flags, &macros, texts)?;
         probe.forget(&tree.display().to_string());
         unit.probe = probe;

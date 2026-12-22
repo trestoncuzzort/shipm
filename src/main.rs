@@ -234,7 +234,7 @@ fn run_eval(args: &EvalArgs) -> Result<()> {
 
 fn run_check(args: &CheckArgs) -> Result<u8> {
     // Before the check too: it can take minutes.
-    let out = OutDir::at(&args.out)?;
+    let out = OutDir::beside(&args.out, &args.repo)?;
     for name in [RECEIPT, REPORT, HARNESSES] {
         out.check(name)?;
     }

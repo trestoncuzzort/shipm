@@ -117,6 +117,7 @@ pub const SENTENCES: &[&str] = &[
     "the build uses {}, which changes what the code means or does, and a check works without it",
     "the build uses {}, which stands for the machine the build runs on, so what it compiles is not fixed",
     "the build uses {}, which shipm does not know, so what the build compiles may not be what a check sees",
+    "a file of flags that git tracks names {}, which git does not track, and shipm does not read it",
     "the build's flags {} do not work here: {}",
     "with the build's flags {}: {reason}",
     "which code is compiled depends on {value} (through {}), which is not the same in a check as in a real build",
@@ -127,6 +128,7 @@ pub const SENTENCES: &[&str] = &[
     "the parser stopped",
     "preprocessing stopped",
     "preprocessing {} as the build does stopped",
+    "the change brings {n} MB of files, and a check writes at most {n} MB of them to the disk",
     // The preprocessor.
     "not found in the {rev} revision after preprocessing",
     "preprocessing {} failed: {}\n(of a header the build names by its file, the folder is not there to read unless -I \

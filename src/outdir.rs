@@ -6,15 +6,17 @@
 //! it would replace any file its reader can write. So nothing here is
 //! written through a link.
 
-use std::env;
 use std::fs;
 use std::io::Write as _;
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 
+use crate::checkouts::{follow_links, Checkouts};
+
 pub struct OutDir {
     dir: PathBuf,
+    checkouts: Checkouts,
 }
 
 impl OutDir {
@@ -22,14 +24,20 @@ impl OutDir {
     /// is reached through a link that a checkout holds. A link further up,
     /// outside every checkout, is the user's own.
     pub fn at(dir: &Path) -> Result<OutDir> {
-        refuse_links(dir)?;
-        Ok(OutDir { dir: dir.to_path_buf() })
+        OutDir::beside(dir, Path::new("."))
+    }
+
+    /// [`OutDir::at`], for the results about the repository at `repo`.
+    pub fn beside(dir: &Path, repo: &Path) -> Result<OutDir> {
+        let checkouts = Checkouts::beside(repo);
+        refuse_links(dir, &checkouts)?;
+        Ok(OutDir { dir: dir.to_path_buf(), checkouts })
     }
 
     /// Refuses `file`, a path below the folder, when a link is on its way or
     /// in its place.
     pub fn check(&self, file: impl AsRef<Path>) -> Result<()> {
-        let mut at = refuse_links(&self.dir)?;
+        let mut at = refuse_links(&self.dir, &self.checkouts)?;
         for part in file.as_ref().components() {
             let Component::Normal(name) = part else {
                 bail!("{} is not a path inside {}", file.as_ref().display(), self.dir.display());
@@ -65,30 +73,11 @@ pub fn write(path: &Path, text: impl AsRef<[u8]>) -> Result<()> {
 }
 
 /// Where `dir` is, with the user's own links followed.
-fn refuse_links(dir: &Path) -> Result<PathBuf> {
-    // The system gives the current folder without links in it.
-    let mut at = if dir.is_absolute() { PathBuf::new() } else { env::current_dir().context("the current folder")? };
-    let mut parts = dir.components().peekable();
-    while let Some(part) = parts.next() {
-        match part {
-            Component::Prefix(_) | Component::RootDir => at.push(part),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                at.pop();
-            }
-            Component::Normal(name) => {
-                let in_checkout = at.ancestors().any(|above| above.join(".git").symlink_metadata().is_ok());
-                at.push(name);
-                if is_link(&at) {
-                    if in_checkout || parts.peek().is_none() {
-                        return Err(refusal(&at));
-                    }
-                    at = at.canonicalize().with_context(|| format!("following {}", at.display()))?;
-                }
-            }
-        }
-    }
-    Ok(at)
+fn refuse_links(dir: &Path, checkouts: &Checkouts) -> Result<PathBuf> {
+    follow_links(dir, &|link, is_last| match is_last || checkouts.hold(link) {
+        true => Err(refusal(link)),
+        false => Ok(()),
+    })
 }
 
 fn is_link(path: &Path) -> bool {

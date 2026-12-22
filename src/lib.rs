@@ -10,6 +10,7 @@ pub mod cbmc;
 pub mod cfuncs;
 pub mod changed;
 pub mod check;
+pub mod checkouts;
 pub mod comment;
 pub mod ctypes;
 pub mod definitions;

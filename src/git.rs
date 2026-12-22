@@ -12,7 +12,9 @@
 //! command also has a time cap, what is left of the run's, and a memory cap.
 
 use std::cell::OnceCell;
+use std::collections::HashMap;
 use std::fs::{self, File};
+use std::io::{Seek as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::rc::Rc;
@@ -67,6 +69,13 @@ const OUTPUT_BYTES: usize = 256 << 20;
 /// git maps, such as its packs, do not count.
 #[cfg(target_os = "linux")]
 const MEMORY_BYTES: u64 = 2 << 30;
+
+/// The most the index file of a revision may take, which is read for its
+/// attributes: that of a million files is some 100 MB.
+const INDEX_BYTES: u64 = 256 << 20;
+
+/// What a file takes on the disk at least, and its size is a multiple of.
+const BLOCK_BYTES: u64 = 4 << 10;
 
 /// The time a run gives git, shared by all its commands.
 #[derive(Debug, Clone)]
@@ -137,7 +146,7 @@ impl Git {
 
     /// Runs git, with `index` in place of the repository's own index.
     fn run(&self, args: &[&str], index: Option<&Path>, stdin: Stdio) -> Result<Vec<u8>> {
-        let mut cmd = capped_git();
+        let mut cmd = capped_git(index.map(|_| INDEX_BYTES));
         cmd.arg("-C")
             .arg(&self.dir)
             .args(SETTINGS.iter().flat_map(|setting| ["-c", setting]))
@@ -185,19 +194,23 @@ impl Git {
 }
 
 /// git, with its memory cap, and stopped when shipm is: it runs in a process
-/// group of its own, which an interrupt at the terminal does not reach.
+/// group of its own, which an interrupt at the terminal does not reach. No
+/// file it writes may pass `file_bytes`.
 #[cfg(target_os = "linux")]
-fn capped_git() -> Command {
+fn capped_git(file_bytes: Option<u64>) -> Command {
     let mut cmd = Command::new("setpriv");
-    cmd.args(["--pdeathsig", "KILL", "--", "prlimit", &format!("--data={MEMORY_BYTES}"), "--", "git"]);
+    cmd.args(["--pdeathsig", "KILL", "--", "prlimit", &format!("--data={MEMORY_BYTES}")]);
+    cmd.args(file_bytes.map(|bytes| format!("--fsize={bytes}")));
+    cmd.args(["--", "git"]);
     cmd
 }
 
 #[cfg(not(target_os = "linux"))]
-fn capped_git() -> Command {
+fn capped_git(_: Option<u64>) -> Command {
     Command::new("git")
 }
 
+#[derive(Debug, Clone)]
 pub struct Repo {
     root: PathBuf,
     git: Git,
@@ -307,6 +320,99 @@ impl Repo {
         git.bytes(&["cat-file", "blob", id])
     }
 
+    /// What each blob in `ids` holds, in their order; `None` for one that
+    /// would take all of them together past `cap` bytes.
+    pub fn blobs(&self, ids: &[&str], cap: u64) -> Result<Vec<Option<Vec<u8>>>> {
+        let mut left = cap;
+        let mut takes = |size: Option<u64>| {
+            left = left.checked_sub(size?)?;
+            Some(())
+        };
+        let taken: Vec<bool> = self.sizes(ids)?.into_iter().map(|size| takes(size).is_some()).collect();
+        let wanted: Vec<&str> = ids.iter().zip(&taken).filter(|(_, taken)| **taken).map(|(id, _)| *id).collect();
+        let out = self.ask_about(&["cat-file", "--batch=%(objectsize)"], &wanted)?;
+        let mut rest = out.as_slice();
+        let mut next = || -> Option<Vec<u8>> {
+            // "<size>\n<contents>\n" for each.
+            let line = rest.iter().position(|b| *b == b'\n')?;
+            let size: usize = std::str::from_utf8(&rest[..line]).ok()?.parse().ok()?;
+            let bytes = rest.get(line + 1..line + 1 + size)?.to_vec();
+            rest = rest.get(line + size + 2..)?;
+            Some(bytes)
+        };
+        taken.iter().map(|taken| taken.then(|| next().context("git cat-file ended early")).transpose()).collect()
+    }
+
+    /// The size of each object in `ids`; `None` for one that is not there.
+    fn sizes(&self, ids: &[&str]) -> Result<Vec<Option<u64>>> {
+        let out = self.ask_about(&["cat-file", "--batch-check=%(objectsize)"], ids)?;
+        let sizes: Vec<Option<u64>> = String::from_utf8_lossy(&out).lines().map(|size| size.parse().ok()).collect();
+        if sizes.len() != ids.len() {
+            bail!("git cat-file gave {} sizes, not {}", sizes.len(), ids.len());
+        }
+        Ok(sizes)
+    }
+
+    /// Runs git with `ids`, one to a line, as its input.
+    fn ask_about(&self, args: &[&str], ids: &[&str]) -> Result<Vec<u8>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut list = tempfile::tempfile().context("making a list of objects")?;
+        list.write_all(format!("{}\n", ids.join("\n")).as_bytes())?;
+        list.rewind()?;
+        self.git.at_least(LEAST).run(args, None, list.into())
+    }
+
+    /// What the new versions of `entries` take on the disk once they are
+    /// checked out. Only these are asked for, not every file: a partial
+    /// clone would fetch them one by one.
+    pub fn bytes_on_disk(&self, entries: &[ChangedFile]) -> Result<u64> {
+        let there = |side: &Side| side.id.bytes().any(|b| b != b'0');
+        let sides = entries.iter().map(|entry| &entry.new).filter(|side| there(side) && !side.is_submodule());
+        let ids: Vec<&str> = sides.map(|side| side.id.as_str()).collect();
+        let blocks = self.sizes(&ids)?.into_iter().map(|size| size.unwrap_or(0).div_ceil(BLOCK_BYTES).max(1));
+        Ok(blocks.fold(0, u64::saturating_add).saturating_mul(BLOCK_BYTES))
+    }
+
+    /// What git tracks at `path` (absolute, without links) in the user's
+    /// checkout.
+    pub fn staged(&self, path: &Path) -> Result<Option<Side>> {
+        let Some(inside) = path.strip_prefix(&self.root).ok().and_then(Path::to_str).filter(|p| !p.is_empty()) else {
+            return Ok(None);
+        };
+        let out = self.git.at_least(LEAST).text(&["--literal-pathspecs", "ls-files", "-s", "-z", "--", inside])?;
+        // "<mode> <object> <stage>\t<path>"
+        Ok(out.split('\0').find_map(|entry| {
+            let (meta, path) = entry.split_once('\t').filter(|(_, path)| *path == inside)?;
+            let (mode, rest) = meta.split_once(' ')?;
+            let id = rest.split(' ').next()?.to_string();
+            Some(Side { path: path.to_string(), utf8_path: true, mode: mode.to_string(), id })
+        }))
+    }
+
+    /// Whether git tracks a file at `path` (absolute, without `..`) in the
+    /// user's checkout, or any below it.
+    pub fn tracks(&self, path: &Path) -> bool {
+        let Some(inside) = path.strip_prefix(&self.root).ok().and_then(Path::to_str) else { return false };
+        let inside = if inside.is_empty() { "." } else { inside };
+        let args = ["--literal-pathspecs", "ls-files", "-z", "--", inside];
+        self.git.at_least(LEAST).bytes(&args).is_ok_and(|listed| !listed.is_empty())
+    }
+
+    /// Every file git tracks in a revision, links and submodules left out,
+    /// with its object id.
+    fn blobs_at(&self, rev: &str) -> Result<HashMap<String, String>> {
+        let out = self.git.at_least(LEAST).bytes(&["ls-tree", "-r", "-z", "--full-tree", rev])?;
+        // "<mode> <type> <object>\t<path>"
+        let file = |entry: &[u8]| {
+            let (meta, path) = std::str::from_utf8(entry).ok()?.split_once('\t')?;
+            let id = meta.strip_prefix("100")?.split(' ').nth(2)?;
+            Some((path.to_string(), id.to_string()))
+        };
+        Ok(out.split(|b| *b == 0).filter_map(file).collect())
+    }
+
     /// Every file the range changes, by its path in `head`, sorted.
     pub fn changed_files(&self, base: &str, head: &str) -> Result<Vec<String>> {
         let out = self.git.text(&[&["diff", "--name-only", "-M", "-z"], LISTING, &[base, head]].concat())?;
@@ -400,6 +506,31 @@ impl Repo {
             }
         }
         Ok(tree)
+    }
+}
+
+/// The files of one revision, read as git objects: the names they are asked
+/// for by can be a pull request's, and none is opened on this machine.
+pub struct Sources<'a> {
+    repo: &'a Repo,
+    rev: String,
+    files: OnceCell<HashMap<String, String>>,
+}
+
+impl<'a> Sources<'a> {
+    pub fn at(repo: &'a Repo, rev: &str) -> Sources<'a> {
+        Sources { repo, rev: rev.to_string(), files: OnceCell::new() }
+    }
+
+    /// The contents of those of `paths` (repository-relative) that git
+    /// tracks, in their order, as many as `cap` bytes hold. Nothing when git
+    /// fails.
+    pub fn read<'p>(&self, paths: impl IntoIterator<Item = &'p String>, cap: u64) -> Vec<(&'p String, Vec<u8>)> {
+        let files = self.files.get_or_init(|| self.repo.blobs_at(&self.rev).unwrap_or_default());
+        let (names, ids): (Vec<&String>, Vec<&str>) =
+            paths.into_iter().filter_map(|path| Some((path, files.get(path)?.as_str()))).unzip();
+        let read = self.repo.blobs(&ids, cap).unwrap_or_default();
+        names.into_iter().zip(read).filter_map(|(path, bytes)| Some((path, bytes?))).collect()
     }
 }
 

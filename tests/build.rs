@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use shipm::build::{build_info, repo_relative, BuildInfo, CompileDb};
+use shipm::build::{build_info, repo_relative, BuildInfo, Cflags, CompileDb};
 use shipm::flags::Flags;
 
 fn fixture(name: &str) -> PathBuf {
@@ -14,6 +14,11 @@ fn strings(v: &[&str]) -> Vec<String> {
 /// What a build only applies.
 fn applied(flags: &[&str]) -> BuildInfo {
     BuildInfo::Flags(Flags { applied: strings(flags), ..Flags::default() })
+}
+
+/// `--cflags`, read from this folder.
+fn cflags(text: &str) -> Cflags {
+    Cflags::read(text, Path::new("."))
 }
 
 #[test]
@@ -65,13 +70,13 @@ fn unknown_file_is_none() {
 
 #[test]
 fn cflags_override_used_when_no_db() {
-    assert_eq!(build_info(None, Some("-DX=1 -Iinc"), "a.c"), applied(&["-DX=1", "-Iinc"]));
+    assert_eq!(build_info(None, Some(&cflags("-DX=1 -Iinc")), "a.c"), applied(&["-DX=1", "-Iinc"]));
     assert_eq!(build_info(None, None, "a.c"), BuildInfo::Missing);
 
     let db = CompileDb::load(&fixture("basic.json"), Path::new("/home/u/proj")).unwrap();
     assert_eq!(build_info(Some(&db), None, "src/nothere.c"), BuildInfo::Missing);
     assert_eq!(
-        build_info(Some(&db), Some("-DEXTRA"), "lib/b.c"),
+        build_info(Some(&db), Some(&cflags("-DEXTRA")), "lib/b.c"),
         BuildInfo::Flags(Flags { applied: strings(&["-DEXTRA"]), compiler: Some("cc".into()), ..Flags::default() }),
         "--cflags are added after the database's flags"
     );
@@ -152,14 +157,14 @@ fn cflags_read_response_files() {
     let dir = tempfile::tempdir().unwrap();
     let rsp = dir.path().join("cflags.rsp");
     std::fs::write(&rsp, "-DFROM_FILE -Iinc\n").unwrap();
-    let cflags = format!("-DZ '@{}'", rsp.display());
-    assert_eq!(build_info(None, Some(&cflags), "a.c"), applied(&["-DZ", "-DFROM_FILE", "-Iinc"]));
+    let read = cflags(&format!("-DZ '@{}'", rsp.display()));
+    assert_eq!(build_info(None, Some(&read), "a.c"), applied(&["-DZ", "-DFROM_FILE", "-Iinc"]));
 }
 
 #[test]
 fn a_plugin_and_a_file_of_flags_that_is_not_there_are_refused() {
     // A gcc plugin is a program inside the compiler, and can change any code.
-    let refused = |cflags: &str| match build_info(None, Some(cflags), "a.c") {
+    let refused = |text: &str| match build_info(None, Some(&cflags(text)), "a.c") {
         BuildInfo::Flags(flags) => flags.refused.unwrap(),
         BuildInfo::Missing => panic!("no flags"),
     };

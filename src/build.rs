@@ -7,8 +7,9 @@
 //! resolves inside the worktree; paths outside the repository stay as they
 //! are.
 
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -16,8 +17,9 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 
+use crate::checkouts::{Checkouts, Found};
 use crate::flags::{match_flag, split_compiler, Flags, Source, DIR_FLAGS, FILE_FLAGS};
-use crate::git::CheckoutFiles;
+use crate::git::{CheckoutFiles, Repo};
 use crate::origin::{read_markers_with, Alias, Origins};
 use crate::sandbox::{self, Folder, Job};
 use crate::text;
@@ -32,9 +34,9 @@ pub enum BuildInfo {
 
 /// Flags for `repo_relative`: the database's flags (if it has the file)
 /// followed by `cflags`; `Missing` when neither says anything.
-pub fn build_info(db: Option<&CompileDb>, cflags: Option<&str>, repo_relative: &str) -> BuildInfo {
+pub fn build_info(db: Option<&CompileDb>, cflags: Option<&Cflags>, repo_relative: &str) -> BuildInfo {
     let from_db = db.and_then(|d| d.build_of(repo_relative));
-    let extra = cflags.map(|cflags| Flags::read(&cflag_words(cflags), Source::User, &str::to_string));
+    let extra = cflags.map(|cflags| cflags.0.clone());
     match (from_db, extra) {
         (None, None) => BuildInfo::Missing,
         (Some(mut flags), extra) => {
@@ -47,38 +49,113 @@ pub fn build_info(db: Option<&CompileDb>, cflags: Option<&str>, repo_relative: &
 
 /// The other ways the database compiles a file whose first one is
 /// [`build_info`]'s: those that do not come to the same flags.
-pub fn other_builds(db: Option<&CompileDb>, cflags: Option<&str>, repo_relative: &str) -> Vec<Flags> {
+pub fn other_builds(db: Option<&CompileDb>, cflags: Option<&Cflags>, repo_relative: &str) -> Vec<Flags> {
     let mut builds = db.map(|d| d.builds_of(repo_relative)).unwrap_or_default();
-    if let Some(cflags) = cflags {
-        let extra = Flags::read(&cflag_words(cflags), Source::User, &str::to_string);
+    if let Some(Cflags(extra)) = cflags {
         builds.iter_mut().for_each(|flags| flags.extend(extra.clone()));
     }
     builds.into_iter().skip(1).collect()
 }
 
-/// The words of `--cflags`: each `@file` replaced by the words in it, read
-/// from the current folder, as the shell that ran shipm would.
-fn cflag_words(cflags: &str) -> Vec<String> {
-    expand_response_files(split_command(cflags), Path::new("."))
+/// The flags of `--cflags`.
+#[derive(Debug, Clone)]
+pub struct Cflags(Flags);
+
+impl Cflags {
+    /// Reads them as the shell that ran shipm would, with each `@file`
+    /// replaced by the words in it, from the current folder. `repo` is the
+    /// checkout that is checked.
+    pub fn read(cflags: &str, repo: &Path) -> Cflags {
+        let words = Words::expand(split_command(cflags), Path::new("."), &Checkouts::beside(repo), None);
+        Cflags(words.flags(&words.all, Source::User, repo, &str::to_string))
+    }
 }
 
-/// `args` with each `@file` word replaced by the words in that file, read
-/// relative to `dir`, as gcc reads a response file (nested ones too, eight
-/// deep). A file that cannot be read stays a word, and gcc then names it.
-fn expand_response_files(args: Vec<String>, dir: &Path) -> Vec<String> {
-    fn expand(args: Vec<String>, dir: &Path, depth: u32, out: &mut Vec<String>) {
+/// The most a compile database may hold. Chromium's has some 500 MB.
+const DATABASE_BYTES: u64 = 1 << 30;
+
+/// The most the response files of one command may hold together, and how many
+/// may be read. They can name each other, and themselves.
+const RESPONSE_BYTES: u64 = 1 << 20;
+const RESPONSE_FILES: u32 = 100;
+
+/// The words of a command, each `@file` replaced by the words in that file.
+#[derive(Default)]
+struct Words {
+    all: Vec<String>,
+    /// Those from a file that git tracks, with its repository. A pull request
+    /// can have written them.
+    tracked: Vec<(String, Repo)>,
+}
+
+impl Words {
+    /// Reads the files relative to `dir`, as gcc reads a response file
+    /// (nested ones too, eight deep). A file that cannot be read stays a
+    /// word, which is refused as a flag. `within` is the repository that
+    /// tracks the file `args` are from.
+    fn expand(args: Vec<String>, dir: &Path, checkouts: &Checkouts, within: Option<&Repo>) -> Words {
+        let mut reading = Reading { dir, checkouts, bytes: RESPONSE_BYTES, files: RESPONSE_FILES };
+        let mut out = Words::default();
+        reading.expand(args, 0, within, &mut out);
+        out
+    }
+
+    /// Reads `words`, some of these, as flags, their paths rewritten by
+    /// `rewrite`. gcc reads the folders and headers they name, in the
+    /// sandbox, and quotes them in its errors. So a file git tracks can name
+    /// only what git tracks too, not a private file beside the sources or
+    /// elsewhere on this machine. Relative paths start at `root`.
+    fn flags(&self, words: &[String], source: Source, root: &Path, rewrite: &dyn Fn(&str) -> String) -> Flags {
+        let refused = OnceCell::new();
+        let mut flags = Flags::read(words, source, &|path| {
+            let rewritten = rewrite(path);
+            let named = self.tracked.iter().find(|(word, _)| word.ends_with(path));
+            if named.is_some_and(|(_, repo)| !may_name(repo, root, &rewritten)) {
+                let _ = refused.set(format!(
+                    "a file of flags that git tracks names {path}, which git does not track, and shipm does not read it"
+                ));
+            }
+            rewritten
+        });
+        flags.refused = flags.refused.or(refused.into_inner());
+        flags
+    }
+}
+
+/// Whether a file that `repo` tracks may have gcc read `path`.
+fn may_name(repo: &Repo, root: &Path, path: &str) -> bool {
+    let whole = join_norm(&root.to_string_lossy(), path);
+    let climbs = Path::new(path).components().any(|c| c == Component::ParentDir);
+    Path::new(&whole).starts_with("/usr") || !climbs && repo.tracks(Path::new(&whole))
+}
+
+struct Reading<'a> {
+    dir: &'a Path,
+    checkouts: &'a Checkouts,
+    /// What may still be read.
+    bytes: u64,
+    files: u32,
+}
+
+impl Reading<'_> {
+    fn file(&mut self, name: &str, within: Option<&Repo>) -> Option<(String, Option<Repo>)> {
+        self.files = self.files.checked_sub(1)?;
+        let Found { bytes, repo } = self.checkouts.read(&self.dir.join(name), self.bytes, within).ok()?;
+        self.bytes -= bytes.len() as u64;
+        Some((String::from_utf8(bytes).ok()?, repo))
+    }
+
+    fn expand(&mut self, args: Vec<String>, depth: u32, within: Option<&Repo>, out: &mut Words) {
         for arg in args {
-            let text =
-                arg.strip_prefix('@').filter(|_| depth < 8).and_then(|f| std::fs::read_to_string(dir.join(f)).ok());
-            match text {
-                Some(text) => expand(split_command(&text), dir, depth + 1, out),
-                None => out.push(arg),
+            match arg.strip_prefix('@').filter(|_| depth < 8).and_then(|name| self.file(name, within)) {
+                Some((text, repo)) => self.expand(split_command(&text), depth + 1, repo.as_ref(), out),
+                None => {
+                    out.tracked.extend(within.map(|repo| (arg.clone(), repo.clone())));
+                    out.all.push(arg);
+                }
             }
         }
     }
-    let mut out = Vec::new();
-    expand(args, dir, 0, &mut out);
-    out
 }
 
 #[derive(Deserialize)]
@@ -95,20 +172,27 @@ struct Entry {
     file: String,
     directory: String,
     args: Vec<String>,
+    /// [`CompileDb::flags_of`], once it was asked for.
+    flags: OnceCell<Flags>,
 }
 
 #[derive(Debug)]
 pub struct CompileDb {
     root: String,
     entries: Vec<Entry>,
+    checkouts: Checkouts,
+    /// The repository that tracks the database itself.
+    repo: Option<Repo>,
 }
 
 impl CompileDb {
     /// Reads a `compile_commands.json`. `repo_root` is the checkout its paths
     /// refer to.
     pub fn load(path: &Path, repo_root: &Path) -> Result<CompileDb> {
-        let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-        let raw: Vec<RawEntry> = serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+        let checkouts = Checkouts::beside(repo_root);
+        let Found { bytes, repo } = checkouts.read(path, DATABASE_BYTES, None)?;
+        let raw: Vec<RawEntry> =
+            serde_json::from_slice(&bytes).with_context(|| format!("parsing {}", path.display()))?;
         let root = posix(&repo_root.to_string_lossy());
         let entries = raw
             .into_iter()
@@ -118,14 +202,12 @@ impl CompileDb {
                     (None, Some(c)) => split_command(&c),
                     (None, None) => Vec::new(),
                 };
-                // A response file is read from the folder the build ran in.
-                let args = expand_response_files(args, Path::new(&e.directory));
                 let directory = posix(&e.directory);
                 let abs = join_norm(&directory, &posix(&e.file));
-                Entry { file: relative_to(&root, &abs).unwrap_or(abs), directory, args }
+                Entry { file: relative_to(&root, &abs).unwrap_or(abs), directory, args, flags: OnceCell::new() }
             })
             .collect();
-        Ok(CompileDb { root, entries })
+        Ok(CompileDb { root, entries, checkouts, repo })
     }
 
     /// The flags both versions of a file are preprocessed with, or `None` if
@@ -153,9 +235,15 @@ impl CompileDb {
     }
 
     fn flags_of(&self, entry: &Entry) -> Flags {
-        let (compiler, words) = split_compiler(&entry.args, &entry.directory);
-        let flags = Flags::read(words, Source::Build, &|path| self.rewrite(&entry.directory, path));
-        Flags { compiler, ..flags }
+        let read = || {
+            // A response file is read from the folder the build ran in.
+            let dir = Path::new(&entry.directory);
+            let all = Words::expand(entry.args.clone(), dir, &self.checkouts, self.repo.as_ref());
+            let (compiler, words) = split_compiler(&all.all, &entry.directory);
+            let rewrite = |path: &str| self.rewrite(&entry.directory, path);
+            Flags { compiler, ..all.flags(words, Source::Build, Path::new(&self.root), &rewrite) }
+        };
+        entry.flags.get_or_init(read).clone()
     }
 
     /// A path from the database, made repository-relative when it lies
