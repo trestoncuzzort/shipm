@@ -32,7 +32,9 @@ fn what_a_program_writes_stays_short_and_stays_text() {
                 let receipt = serde_json::to_string(&run.receipt).unwrap();
                 assert!(receipt.len() < 40_000, "{name}: a receipt of {} bytes", receipt.len());
                 assert!(!receipt.contains("/home/"), "{name}: {receipt}");
-                assert!(run.report.chars().count() < 12_000, "{name}: {}", run.report);
+                // The list of limits is the same in every report: it grows with shipm, not with the code.
+                let fixed: usize = shipm::receipt::LIMITS.iter().map(|limit| limit.chars().count()).sum();
+                assert!(run.report.chars().count() < fixed + 3_000, "{name}: {}", run.report);
 
                 let who = format!("- `{function}` in `src/case.c`: ");
                 let finding = run.report.lines().find(|l| l.starts_with(&who)).unwrap_or_else(|| panic!("{name}"));
