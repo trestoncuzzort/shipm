@@ -65,7 +65,7 @@ cargo build --release
 
 It needs the Linux tools from `tools/install-linux-deps.sh`, the network, `cmake`, and the packages that `shipm eval packages evals/cases` lists. Each commit case's repository is cloned and its build is configured outside the sandbox: that is how `compile_commands.json` gets written. `shipm check` then runs as it always does, with the preprocessor, CBMC and the replays inside the sandbox. Every case file is read and checked before the first clone.
 
-Cases run one at a time, because an outcome that depends on a time cap is another measurement on a busy machine. `--twice` checks each case a second time in the same checkout and compares the two receipts byte for byte. A check that reaches its time cap says how far it got (`time cap; no difference up to unwind 4`), which depends on the machine's speed, so two such receipts can differ; the results name each case where they do, with both answers. `--set NAME` runs one set.
+Cases run one at a time, because an outcome that depends on a time cap is another measurement on a busy machine. `--twice` checks each case a second time in the same checkout and compares the two receipts byte for byte. A check that comes near its time cap depends on the machine's speed: one run may finish and the next answer `unknown: time cap`, or get further before it stops (`no difference up to unwind 4`). The results name each case whose two receipts differ, with both answers. `--set NAME` runs one set.
 
 `eval-out/` then holds `results.json`, `summary.md` (what `results.md` shows) and, for each case, `<set>/<case>/` with the receipt, the report and the build log.
 
