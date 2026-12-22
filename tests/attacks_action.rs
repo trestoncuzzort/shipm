@@ -59,9 +59,7 @@ case "$*" in
 */comments*)
   cat "$here/comments"
   if [ -d "$here/then" ]; then mv "$here/then"/* "$here/"; rmdir "$here/then"; fi ;;
-*"-f state=all"*) cat "$here/pulls" ;;
-# No pull request had another target branch.
-*graphql*) echo '{"data":{"repository":{"p7":{"timelineItems":{"pageInfo":{"hasPreviousPage":false},"nodes":[]}}}}}' ;;
+*/actions/runs/500) jq .workflow_run "$here/event" ;;
 */pulls/7*) cat "$here/pull" ;;
 */compare/*)
   range=${*##*/compare/} range=${range%%\?*}
@@ -78,7 +76,7 @@ esac
 
 fn pull(head: &str) -> Value {
     json!({
-        "number": 7, "state": "open", "mergeable": true, "merge_commit_sha": INTO_MAIN,
+        "number": 7, "state": "open",
         "head": {"sha": head, "ref": "fix", "repo": {"id": 2}},
         "base": {"sha": MAIN, "ref": "main", "repo": {"id": 1}},
     })
@@ -89,13 +87,18 @@ fn left_by(receipt: &Receipt, prepare: impl Fn(&Path)) -> (String, String) {
     left_by_text(&receipt.to_json(), prepare)
 }
 
+/// The run started from the merge that the receipt names.
 fn left_by_text(receipt: &str, prepare: impl Fn(&Path)) -> (String, String) {
     let dir = tempfile::tempdir().unwrap();
     let at = |name: &str| dir.path().join(name);
+    let merge = serde_json::from_str::<Value>(receipt).unwrap()["head"].as_str().unwrap().to_string();
+    let called = json!([{
+        "path": format!("o/r/.github/workflows/shipm-check.yml@{merge}"), "sha": merge, "ref": "refs/pull/7/merge",
+    }]);
     let event = json!({
         "action": "completed", "repository": {"full_name": "o/r"},
         "workflow_run": {
-            "id": 500, "run_attempt": 1, "created_at": "2026-12-20T10:00:00Z", "path": ".github/workflows/shipm.yml", "event": "pull_request",
+            "id": 500, "run_attempt": 1, "referenced_workflows": called, "path": ".github/workflows/shipm.yml", "event": "pull_request",
             "conclusion": "success", "head_sha": HEAD, "head_branch": "fix",
             "head_repository": {"id": 2, "owner": {"login": "forker"}},
         },
@@ -106,7 +109,6 @@ fn left_by_text(receipt: &str, prepare: impl Fn(&Path)) -> (String, String) {
     for (name, value) in [
         ("event", event),
         ("pull", pull(HEAD)),
-        ("pulls", json!([pull(HEAD)])),
         ("artifacts", json!({ "artifacts": [artifact] })),
         ("comments", json!([])),
         (&format!("compare-{MAIN}...{HEAD}"), base(MAIN)),

@@ -1,8 +1,8 @@
 //! `shipm comment` against a fake `gh`, first on `PATH`. It records every
 //! call, so a test can name each request made to GitHub, in order. It keeps
 //! the pull request's comments as files, which two jobs can share, says that
-//! the target branch has a commit unless a test says otherwise and that no pull
-//! request had another target branch, and answers its n-th other call with the n-th canned answer. No test touches the network.
+//! the target branch has a commit unless a test says otherwise, and answers its
+//! n-th other call with the n-th canned answer. No test touches the network.
 #![cfg(unix)]
 
 mod common;
@@ -32,16 +32,19 @@ const RECEIPT: &str = "shipm-receipt-7-0d6e4079e36703eb.json";
 /// The commit GitHub made to test the merge.
 const MERGE: &str = "ffffffffffffffffffffffffffffffffffffffff";
 
-const PULLS: &str = "--method GET repos/o/r/pulls -f state=all -f head=forker:fix/ring -f per_page=100 -f page=1";
+const PULLS: &str = "--method GET repos/o/r/pulls -f state=open -f head=forker:fix/ring -f per_page=100 -f page=1";
 const TREE_BASE: &str = "repos/o/r/git/trees/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const TREE_HEAD: &str = "repos/o/r/git/trees/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const COMMIT_MERGE: &str = "repos/o/r/git/commits/ffffffffffffffffffffffffffffffffffffffff";
-const TREE_TIP: &str = "repos/o/r/git/trees/dddddddddddddddddddddddddddddddddddddddd";
+/// The target branch by its name: its files as they are now.
+const TREE_MAIN: &str = "repos/o/r/git/trees/refs/heads/main";
 const TREE_MERGE: &str = "repos/o/r/git/trees/ffffffffffffffffffffffffffffffffffffffff";
 const ARTIFACTS: &str = "repos/o/r/actions/runs/500/artifacts?name=shipm-receipt-7-0d6e4079e36703eb.json&per_page=100";
 const ZIP: &str = "repos/o/r/actions/artifacts/31/zip";
 const COMMENTS: &str = "repos/o/r/issues/7/comments?per_page=100&page=1";
 const PULL: &str = "repos/o/r/pulls/7";
+/// Which pull request the run was for.
+const RUN: &str = "repos/o/r/actions/runs/500";
 const CREATE: &str = "--method POST repos/o/r/issues/7/comments --input BODY";
 /// The mark a result of the run in [`world`] carries.
 const MARK: &str = "<!-- shipm-comment run=500 attempt=1 \
@@ -50,13 +53,6 @@ const UPDATE: &str = "--method PATCH repos/o/r/issues/comments/90 --input BODY";
 
 /// Whether the target branch has the commit the receipt compares from.
 const ON_MAIN: &str = "repos/o/r/compare/dddddddddddddddddddddddddddddddddddddddd...refs/heads/main?per_page=1";
-/// Whether the pull request had another target branch.
-const RETARGETS: &str = "graphql -f owner=o -f name=r -f query=query($owner:String!,$name:String!){\
-    repository(owner:$owner,name:$name){p7:pullRequest(number:7){timelineItems(last:100,itemTypes:[\
-    BASE_REF_CHANGED_EVENT,AUTOMATIC_BASE_CHANGE_SUCCEEDED_EVENT]){pageInfo{hasPreviousPage}nodes{\
-    ...on BaseRefChangedEvent{at:createdAt from:previousRefName}\
-    ...on AutomaticBaseChangeSucceededEvent{at:createdAt from:oldBase}}}}}}";
-
 fn compare() -> String {
     format!("repos/o/r/compare/{TIP}...{HEAD}?per_page=1")
 }
@@ -92,12 +88,6 @@ there() { [ -f "$all/$1" ] && [ ! -d "$here/gone/$1" ]; }
 
 id=${line##*/comments/} id=${id%% *}
 case "$line" in
-*" graphql "*)
-  comma= all=
-  for n in $(echo "$line" | grep -o 'number:[0-9]*' | cut -d: -f2); do
-    all="$all$comma\"p$n\":{\"timelineItems\":{\"pageInfo\":{\"hasPreviousPage\":false},\"nodes\":[]}}" comma=,
-  done
-  echo "{\"data\":{\"repository\":{$all}}}" ;;
 *"/issues/7/comments?per_page=100&page="*)
   end=$((${line##*page=} * 100))
   { printf '['
@@ -232,6 +222,13 @@ impl Job {
         fs::write(self.0.path().join(format!("run-{id}")), run.to_string()).unwrap();
     }
 
+    /// GitHub says this of the workflows that run `id` called.
+    fn started_from(&self, id: u64, called: Value) {
+        let mut run = check_run(id);
+        run["referenced_workflows"] = called;
+        self.has_run(id, &run);
+    }
+
     /// From the look after the n-th write on, the pull request is this.
     fn is_after(&self, n: u32, pull: &Value) {
         fs::write(self.0.path().join(format!("pull-{n}")), pull.to_string()).unwrap();
@@ -280,11 +277,12 @@ fn comment(event: &Value, answers: &[Vec<u8>], comments: &Value) -> Ran {
 /// What GitHub holds in a test; each test changes the part it is about.
 struct World {
     event: Value,
-    pulls: Value,
+    /// The pull request when the job starts.
+    pull: Value,
     files: Value,
     /// The `.github` folder's SHA at the base and at the head, and what is in each.
     github: [(&'static str, Value); 2],
-    /// The same for the base branch's tip and for the pull request merged into it.
+    /// The same for the base branch now and for the merge the run started from.
     merged: [(&'static str, Value); 2],
     artifact: Vec<u8>,
     comments: Value,
@@ -296,17 +294,25 @@ fn pull(number: u64, head: &str) -> Value {
         "number": number, "state": "open",
         "head": {"sha": head, "ref": "fix/ring", "repo": {"id": 2}},
         "base": {"sha": TIP, "ref": "main", "repo": {"id": 1}},
-        "mergeable": true, "merge_commit_sha": MERGE,
     })
+}
+
+/// What GitHub says of a run for pull request `number` that started from
+/// `merge` and calls a workflow file of its own repository.
+fn called(number: u64, merge: &str) -> Value {
+    json!([{
+        "path": format!("o/r/.github/workflows/shipm-check.yml@{merge}"), "sha": merge,
+        "ref": format!("refs/pull/{number}/merge"),
+    }])
 }
 
 /// A run of the check for the pull request's commit.
 fn check_run(id: u64) -> Value {
     json!({
-        "id": id, "run_attempt": 1, "created_at": "2026-12-20T10:00:00Z", "name": "shipm", "path": ".github/workflows/shipm.yml",
+        "id": id, "run_attempt": 1, "name": "shipm", "path": ".github/workflows/shipm.yml",
         "event": "pull_request", "conclusion": "success", "head_sha": HEAD, "head_branch": "fix/ring",
         "head_repository": {"id": 2, "full_name": "forker/r", "owner": {"login": "forker"}},
-        "pull_requests": [],
+        "pull_requests": [], "referenced_workflows": called(7, MERGE),
     })
 }
 
@@ -317,7 +323,7 @@ fn world(receipt: &[u8]) -> World {
             "repository": {"full_name": "o/r"},
             "workflow_run": check_run(500),
         }),
-        pulls: json!([pull(7, HEAD)]),
+        pull: pull(7, HEAD),
         files: json!([{"filename": "src/ring.c"}]),
         github: [("g1", json!([])), ("g1", json!([]))],
         merged: [("g5", json!([])), ("g5", json!([]))],
@@ -345,7 +351,7 @@ impl World {
     /// The answers up to the point where a changed workflow ends it.
     fn before_receipt(&self) -> Vec<Vec<u8>> {
         let compared = json!({"merge_base_commit": {"sha": BASE}, "files": self.files});
-        let mut all = vec![self.pulls.clone(), compared];
+        let mut all = vec![self.pull.clone(), compared];
         all.extend(folders(&self.github));
         all.iter().map(|v| v.to_string().into_bytes()).collect()
     }
@@ -353,9 +359,7 @@ impl World {
     /// And up to the list of artifacts.
     fn before_artifact(&self) -> Vec<Vec<u8>> {
         let mut answers = self.before_receipt();
-        let mut merge = vec![pull(7, HEAD)];
-        merge.extend(folders(&self.merged));
-        answers.extend(merge.iter().map(|v| v.to_string().into_bytes()));
+        answers.extend(folders(&self.merged).iter().map(|v| v.to_string().into_bytes()));
         answers
     }
 
@@ -382,13 +386,18 @@ impl World {
         self.with_pull_now(answers)
     }
 
+    /// The answers for a run that is refused for the merge it started from.
+    fn answers_before_workflows(&self) -> Vec<Vec<u8>> {
+        self.with_pull_now(self.before_receipt())
+    }
+
     fn run(&self) -> Ran {
         comment(&self.event, &self.answers(), &self.comments)
     }
 
     /// Runs where the receipt must not even be fetched.
     fn run_without_receipt(&self) -> Ran {
-        comment(&self.event, &self.with_pull_now(self.before_receipt()), &self.comments)
+        comment(&self.event, &self.answers_before_workflows(), &self.comments)
     }
 
     fn run_without_artifact(&self) -> Ran {
@@ -522,8 +531,8 @@ fn creates_a_comment() {
     assert_eq!(
         ran.calls,
         [
-            &[PULLS, &compare(), TREE_BASE, TREE_HEAD, PULL, COMMIT_MERGE, TREE_TIP, TREE_MERGE][..],
-            &[ARTIFACTS, ZIP, ON_MAIN, RETARGETS, PULL, COMMENTS, CREATE, PULL, COMMENTS],
+            &[RUN, PULL, &compare(), TREE_BASE, TREE_HEAD, COMMIT_MERGE, ON_MAIN, TREE_MAIN, TREE_MERGE][..],
+            &[ARTIFACTS, ZIP, PULL, COMMENTS, CREATE, PULL, COMMENTS],
         ]
         .concat(),
         "every request, in order"
@@ -575,46 +584,56 @@ fn its_own_comment_is_found_behind_a_hundred_others() {
     let ran = w.run();
     let second = "repos/o/r/issues/7/comments?per_page=100&page=2";
     let update = UPDATE.replace("90", "190");
-    assert_eq!(ran.calls[12..], [PULL, COMMENTS, second, &update, PULL, COMMENTS, second], "{}", ran.log);
+    assert_eq!(ran.calls[11..], [PULL, COMMENTS, second, &update, PULL, COMMENTS, second], "{}", ran.log);
 }
 
 #[test]
 fn refuses_a_receipt_that_does_not_compare_the_merge_with_its_base() {
-    let run = |base: &str, head: &str, known: &[(&str, &[&str])]| {
+    let run = |base: &str, head: &str| {
         let mut r = receipt(vec![function("push", same())]);
         (r.base, r.head) = (base.into(), head.into());
-        let w = world(r.to_json().as_bytes());
-        let stored = Stored::new(&json!([]));
-        let job = Job::new(&w.event, &w.answers(), &stored);
-        known.iter().for_each(|(sha, parents)| job.has_commit(sha, parents));
-        job.run()
+        world(r.to_json().as_bytes()).run()
     };
-    let no_merge = "which is no merge of bbbb";
+    let not_it = "but run 500 started from ffffffffffffffffffffffffffffffffffffffff, a merge into dddd";
     // The pull request's own commit, which can start from an old state of the target.
-    no_result(&run(BASE, HEAD, &[(HEAD, &[BASE])]), no_merge);
-    // A merge of another commit, of the right one into another commit, the
-    // wrong way round, and with something else besides.
-    no_result(&run(TIP, LATER, &[(LATER, &[TIP, OLDER])]), no_merge);
-    no_result(&run(OLDER, MERGE, &[]), no_merge);
-    no_result(&run(HEAD, LATER, &[(LATER, &[TIP, HEAD])]), no_merge);
-    no_result(&run(TIP, LATER, &[(LATER, &[HEAD, TIP])]), no_merge);
-    no_result(&run(TIP, LATER, &[(LATER, &[TIP, HEAD, OLDER])]), no_merge);
-    // And one GitHub does not have.
-    no_result(&run(TIP, LATER, &[]), "(HTTP 404)");
+    no_result(&run(BASE, HEAD), not_it);
+    // Another merge, perhaps of the same two commits, and the right one into
+    // another commit, or the wrong way round.
+    no_result(&run(TIP, LATER), not_it);
+    no_result(&run(OLDER, MERGE), not_it);
+    no_result(&run(MERGE, TIP), not_it);
 }
 
-/// Runs `w` with a receipt for a merge into `base`, which GitHub compares with
-/// the target branch as the pull request names it: `shared` is what they share.
+#[test]
+fn refuses_a_run_that_did_not_start_from_a_merge_of_the_pull_request() {
+    let run = |parents: &[&str]| {
+        let w = world(&honest());
+        let stored = Stored::new(&json!([]));
+        let job = Job::new(&w.event, &w.answers_before_workflows(), &stored);
+        job.has_commit(MERGE, parents);
+        job.run()
+    };
+    // Of another commit, the wrong way round, with something else besides, and no merge.
+    for parents in [&[TIP, OLDER][..], &[HEAD, TIP], &[TIP, HEAD, OLDER], &[HEAD], &[]] {
+        let ran = run(parents);
+        no_result(&ran, "run 500 started from ffffffffffffffffffffffffffffffffffffffff, which is no merge");
+        assert!(!ran.calls.contains(&ARTIFACTS.to_string()), "{:?}", ran.calls);
+    }
+}
+
+/// A run from a merge into `base`, which GitHub compares with the target
+/// branch as the pull request names it: `shared` is what they share.
 fn merged_into(base: &str, shared: &str) -> Ran {
     let mut r = receipt(vec![function("push", same())]);
     (r.base, r.head) = (base.into(), LATER.into());
     let w = world(r.to_json().as_bytes());
-    let mut answers = w.answers();
+    let mut answers = if shared == TIP { w.answers() } else { w.answers_before_workflows() };
     let compared = json!({"merge_base_commit": {"sha": shared}, "files": []});
-    answers.insert(answers.len() - 1, compared.to_string().into_bytes());
+    answers.insert(w.before_receipt().len(), compared.to_string().into_bytes());
     let stored = Stored::new(&json!([]));
     let job = Job::new(&w.event, &answers, &stored);
     job.has_commit(LATER, &[base, HEAD]);
+    job.started_from(500, called(7, LATER));
     job.run()
 }
 
@@ -659,10 +678,10 @@ fn says_nothing_when_no_c_function_changed_unless_it_commented_before() {
 #[test]
 fn a_push_before_the_comment_job_started_is_seen() {
     let mut w = world(&honest());
-    w.pulls = json!([pull(7, LATER)]);
+    w.pull = pull(7, LATER);
     let ran = w.run();
     silent(&ran, "is no longer the head of an open pull request");
-    assert_eq!(ran.calls, [PULLS]);
+    assert_eq!(ran.calls, [RUN, PULL]);
 }
 
 #[test]
@@ -713,7 +732,7 @@ fn a_changed_workflow_makes_the_receipt_prove_nothing() {
         let trees = ["repos/o/r/git/trees/g1", "repos/o/r/git/trees/g2"];
         assert_eq!(
             ran.calls,
-            [PULLS, &compare(), TREE_BASE, TREE_HEAD, trees[0], trees[1], PULL, COMMENTS, CREATE, PULL, COMMENTS],
+            [RUN, PULL, &compare(), TREE_BASE, TREE_HEAD, trees[0], trees[1], PULL, COMMENTS, CREATE, PULL, COMMENTS],
             "{}",
             ran.log
         );
@@ -763,19 +782,155 @@ fn another_change_under_github_keeps_the_receipt() {
 
 #[test]
 fn one_branch_with_two_pull_requests() {
-    // Both have the run's head. Pull request 6 goes to an old branch, and
-    // the receipt is for 7 by its name; what it says fits both.
+    // Both have the run's head. Pull request 6 goes to an old branch. The run
+    // was for 7, so nothing is asked about 6.
+    let ran = world(&honest()).run();
+    assert_eq!((ran.code, &*ran.log), (0, "shipm: pull request 7: comment created\n"));
+    // One for 6, which is closed by now, is not offered to 7, whatever its receipt says.
+    let mut w = world(&honest());
+    w.pull = pull(6, HEAD);
+    w.pull["state"] = json!("closed");
+    let stored = Stored::new(&json!([]));
+    let job = Job::new(&w.event, &w.answers(), &stored);
+    job.started_from(500, called(6, MERGE));
+    let ran = job.run();
+    silent(&ran, "is no longer the head of an open pull request");
+    assert_eq!(ran.calls, [RUN, "repos/o/r/pulls/6"]);
+}
+
+/// The notice when GitHub does not say which pull request a run was for.
+fn unnamed_text() -> String {
+    NO_RESULT.trim_end().to_string()
+        + " GitHub does not say which pull request that run was for, so its receipt could be about another one. \
+           GitHub does say it when the check's workflow on the target branch calls its job from a second workflow \
+           file of the same repository, with `uses: ./.github/workflows/shipm-check.yml`. A maintainer can add that \
+           file, as shipm's README shows. After that, a push to this pull request starts a check that counts; running \
+           this one again does not help.\n"
+}
+
+/// The first answers for a run that names no pull request: those of its branch.
+fn unnamed(w: &World, pulls: &[Value]) -> Vec<Vec<u8>> {
+    let mut answers = w.with_pull_now(w.before_receipt());
+    answers[0] = json!(pulls).to_string().into_bytes();
+    answers
+}
+
+#[test]
+fn a_run_that_names_no_pull_request_has_no_result() {
     let w = world(&honest());
-    let mut answers = w.before_artifact();
-    answers[0] = json!([pull(6, HEAD), pull(7, HEAD)]).to_string().into_bytes();
-    answers.push(artifacts(json!([])));
-    answers.extend(w.answers()[1..].to_vec());
-    let ran = comment(&w.event, &answers, &json!([]));
-    assert_eq!(ran.code, 0, "{}", ran.log);
-    assert!(ran.log.contains("pull request 6: nothing to post: run 500 was for another pull request"), "{}", ran.log);
-    assert!(ran.log.contains("pull request 7: comment created"), "{}", ran.log);
-    assert!(ran.calls.contains(&ARTIFACTS.replace("receipt-7", "receipt-6")), "{:?}", ran.calls);
-    assert_eq!(ran.calls.iter().filter(|c| c.contains("POST")).collect::<Vec<_>>(), [CREATE]);
+    let call = |path: &str, sha: &str, from: Value| json!({"path": path, "sha": sha, "ref": from});
+    let own = |file: &str| format!("o/r/.github/workflows/{file}");
+    let merge_7 = "refs/pull/7/merge";
+    let both = [called(7, MERGE)[0].clone(), called(6, LATER)[0].clone()];
+    let two_merges = [called(7, MERGE)[0].clone(), called(7, LATER)[0].clone()];
+    for (what, calls) in [
+        ("it calls none", json!([])),
+        ("there is no list", Value::Null),
+        ("one of a branch", json!([call(&own("check.yml@main"), MERGE, json!("refs/heads/main"))])),
+        ("one of a fixed commit", json!([call(&own(&format!("check.yml@{MERGE}")), MERGE, Value::Null)])),
+        (
+            "one of another repository",
+            json!([call(&format!("x/r/.github/workflows/c.yml@{MERGE}"), MERGE, json!(merge_7))]),
+        ),
+        (
+            "one whose name starts the same",
+            json!([call(&format!("o/r2/.github/workflows/c.yml@{MERGE}"), MERGE, json!(merge_7))]),
+        ),
+        // The workflow asks for that merge by name, whatever it runs from itself.
+        ("one of a merge by name", json!([call(&own(&format!("c.yml@{merge_7}")), MERGE, json!(merge_7))])),
+        (
+            "a pull request's own commit",
+            json!([call(&own(&format!("c.yml@{MERGE}")), MERGE, json!("refs/pull/7/head"))]),
+        ),
+        ("no number", json!([call(&own(&format!("c.yml@{MERGE}")), MERGE, json!("refs/pull/x/merge"))])),
+        ("no commit", json!([call(&own("c.yml@v1"), "v1", json!(merge_7))])),
+        ("two pull requests", json!(both)),
+        ("two merges", json!(two_merges)),
+    ] {
+        let stored = Stored::new(&json!([]));
+        let job = Job::new(&w.event, &unnamed(&w, &[pull(7, HEAD)]), &stored);
+        job.started_from(500, calls);
+        let ran = job.run();
+        assert_eq!((ran.code, ran.body), (2, Some(unnamed_text())), "{what}: {}", ran.log);
+        assert!(ran.log.contains("GitHub does not say which pull request run 500 was for"), "{what}: {}", ran.log);
+        assert_eq!(ran.calls[..2], [RUN, PULLS], "{what}");
+        assert!(!ran.calls.contains(&ARTIFACTS.to_string()), "{what}: {:?}", ran.calls);
+    }
+}
+
+#[test]
+fn a_pull_request_has_the_branch_of_the_run() {
+    // By the list a run without a name can meet one of another fork, or of a
+    // fork that is gone, whose branch has the same name and commit.
+    let changed = |change: &dyn Fn(&mut Value)| {
+        let mut other = pull(7, HEAD);
+        change(&mut other["head"]);
+        other
+    };
+    for other in [
+        changed(&|h| h["repo"]["id"] = json!(3)),
+        changed(&|h| h["repo"] = Value::Null),
+        changed(&|h| h["ref"] = json!("fix/ring2")),
+    ] {
+        let mut w = world(&honest());
+        w.pull = other.clone();
+        silent(&w.run(), "is no longer the head of an open pull request");
+        let stored = Stored::new(&json!([]));
+        let job = Job::new(&w.event, &unnamed(&w, &[other]), &stored);
+        job.started_from(500, json!([]));
+        silent(&job.run(), "is no longer the head of an open pull request");
+    }
+}
+
+#[test]
+fn a_call_of_the_same_commit_counts_beside_others() {
+    let w = world(&honest());
+    let stored = Stored::new(&json!([]));
+    let job = Job::new(&w.event, &w.answers(), &stored);
+    let mut calls = called(7, MERGE);
+    let mut same = calls[0].clone();
+    same["path"] = json!(format!("o/r/.github/workflows/a@b.yml@{MERGE}"));
+    let more = [
+        same,
+        json!({"path": "o/r/.github/workflows/report.yml@main", "sha": LATER, "ref": "refs/heads/main"}),
+        json!({"path": format!("x/y/.github/workflows/scan.yml@{OLDER}"), "sha": OLDER}),
+    ];
+    calls.as_array_mut().unwrap().extend(more);
+    job.started_from(500, calls);
+    let ran = job.run();
+    assert!(ran.code == 0 && ran.body.unwrap().starts_with(MARK), "{}", ran.log);
+
+    // The event is not asked: it can have no list, or none that is filled.
+    for in_event in [None, Some(Value::Null), Some(json!([]))] {
+        let mut w = world(&honest());
+        w.event["workflow_run"].as_object_mut().unwrap().remove("referenced_workflows");
+        in_event.into_iter().for_each(|list| w.event["workflow_run"]["referenced_workflows"] = list);
+        let ran = w.run();
+        assert!(ran.code == 0 && ran.body.unwrap().starts_with(MARK), "{}", ran.log);
+    }
+}
+
+#[test]
+fn a_run_that_names_no_pull_request_is_said_to_on_each_it_can_have_been_for() {
+    let w = world(&honest());
+    // GitHub no longer has the run. Two of the branch's pull requests have its commit.
+    let mut answers = unnamed(&w, &[pull(6, HEAD), pull(7, HEAD), pull(8, LATER)]);
+    let of_one: Vec<_> = answers[1..].to_vec();
+    answers.truncate(4);
+    answers.push(pull(6, LATER).to_string().into_bytes());
+    answers.extend(of_one);
+    let stored = Stored::new(&json!([result_comment(90, 499, 1, OLDER)]));
+    let job = Job::new(&w.event, &answers, &stored);
+    fs::remove_file(job.0.path().join("run-500")).unwrap();
+    let ran = job.run();
+    assert!(ran.log.contains("pull request 6: nothing to post: it moved on"), "{}", ran.log);
+    assert_eq!(stored.only(), (90, unnamed_text()), "{}", ran.log);
+    // It takes no result of the same commit away, and the notice stays when a job looks.
+    let stored = Stored::new(&json!([result_comment(90, 499, 1, HEAD)]));
+    let job = Job::new(&w.event, &unnamed(&w, &[pull(7, HEAD)]), &stored);
+    job.started_from(500, json!([]));
+    refused(&job.run(), "the comment has the result of run 499");
+    silent(&look(&json!([own_text(90, &unnamed_text())])).0, "the comment says already that there is no result");
 }
 
 #[test]
@@ -1055,7 +1210,7 @@ fn a_run_without_a_result_replaces_an_older_result() {
     w.comments = json!([own_comment(499, 1)]);
     let ran = w.run_without_artifact();
     no_result(&ran, "pull request 7: comment updated: run 500 has no artifact shipm-receipt-7-");
-    assert_eq!(ran.calls[8..], [ARTIFACTS, PULL, COMMENTS, UPDATE, PULL, COMMENTS]);
+    assert_eq!(ran.calls[9..], [ARTIFACTS, PULL, COMMENTS, UPDATE, PULL, COMMENTS]);
 }
 
 #[test]
@@ -1086,7 +1241,7 @@ fn a_cancelled_run_on_the_current_head_is_a_run_without_a_result() {
         assert_eq!((ran.code, ran.body.as_deref()), (0, Some(NO_RESULT)), "{}", ran.log);
         assert!(ran.log.contains(&format!("comment updated; run 500 ended as {conclusion}")), "{}", ran.log);
         // The usual cancelled run is one a newer push replaced.
-        w.pulls = json!([pull(7, LATER)]);
+        w.pull = pull(7, LATER);
         silent(&w.run_without_artifact(), "is no longer the head");
     }
 }
@@ -1106,7 +1261,7 @@ fn a_result_for_the_same_commits_outlives_a_run_without_one() {
     elsewhere.base = OLDER.into();
     w.artifact = elsewhere.to_json().into_bytes();
     w.comments = json!([result_comment(90, 499, 1, HEAD)]);
-    refused(&w.run(), "which is no merge of bbbb");
+    refused(&w.run(), "but run 500 started from ffff");
 
     // And a result of any run replaces the notice, which is posted once.
     let mut w = world(&honest());
@@ -1160,7 +1315,7 @@ fn a_job_whose_comment_is_not_the_oldest_gives_it_up() {
     job.stored_after(1, &result_comment(90, 499, 1, HEAD));
     let ran = job.run();
     let calls = [COMMENTS, CREATE, PULL, COMMENTS, UPDATE, PULL, COMMENTS, &delete(1000)];
-    assert_eq!(ran.calls[13..], calls, "{}", ran.log);
+    assert_eq!(ran.calls[12..], calls, "{}", ran.log);
     let (id, body) = stored.only();
     assert!(id == 90 && body.starts_with(MARK), "{body}");
     // This run is older: it only takes its own away.
@@ -1169,7 +1324,7 @@ fn a_job_whose_comment_is_not_the_oldest_gives_it_up() {
     job.stored_after(1, &result_comment(90, 501, 1, HEAD));
     let ran = job.run();
     let run = "repos/o/r/actions/runs/501";
-    assert_eq!(ran.calls[13..], [COMMENTS, CREATE, PULL, COMMENTS, run, &delete(1000)], "{}", ran.log);
+    assert_eq!(ran.calls[12..], [COMMENTS, CREATE, PULL, COMMENTS, run, &delete(1000)], "{}", ran.log);
     assert!(stored.only().1.contains("run=501"));
 }
 
@@ -1228,7 +1383,7 @@ fn a_comment_that_is_gone_or_not_listed_yet_is_no_error() {
     let job = Job::new(&w.event, &w.answers(), &stored);
     job.gone_after(1, 1000);
     let ran = job.run();
-    assert_eq!(ran.calls[13..], [COMMENTS, CREATE, PULL, COMMENTS], "{}", ran.log);
+    assert_eq!(ran.calls[12..], [COMMENTS, CREATE, PULL, COMMENTS], "{}", ran.log);
     assert_eq!(ran.code, 0);
 }
 
@@ -1306,7 +1461,7 @@ fn a_run_for_another_target_branch_has_no_result_for_this_one() {
     let mut w = world(&honest());
     let mut now = pull(7, HEAD);
     now["base"]["ref"] = json!("release");
-    (w.pulls, w.pull_now) = (json!([now]), now);
+    (w.pull, w.pull_now) = (now.clone(), now);
     w.comments = json!([result_comment(90, 499, 1, HEAD)]);
     let mut answers = w.answers();
     answers.remove(answers.len() - 2);
@@ -1375,7 +1530,10 @@ fn a_workflow_only_the_merge_changes_makes_the_receipt_prove_nothing() {
     // files from before it: its own range shows no change under .github.
     let mut w = world(&honest());
     w.merged = [("g5", github_folder("w5", None)), ("g4", github_folder("w4", None))];
-    let ran = comment(&w.event, &w.with_pull_now(w.before_artifact()), &json!([]));
+    // The merge is compared with the target branch now, and then with the commit it was made on.
+    let mut answers = w.before_artifact();
+    answers.extend(folders(&w.merged).iter().map(|v| v.to_string().into_bytes()));
+    let ran = comment(&w.event, &w.with_pull_now(answers), &json!([]));
     assert_eq!((ran.code, wrote(&ran)), (0, CREATE), "{}", ran.log);
     assert!(!ran.calls.contains(&ARTIFACTS.to_string()));
     let body = ran.body.unwrap();
@@ -1386,42 +1544,44 @@ fn a_workflow_only_the_merge_changes_makes_the_receipt_prove_nothing() {
     assert!(w.run().body.unwrap().contains("1 new_crash, 1 same"));
 }
 
-/// Runs `w` with other answers about the merge than [`World::before_artifact`] has.
-fn with_merge(w: &World, merge: &[Value]) -> Ran {
-    let (before, usual) = (w.before_receipt().len(), w.answers());
-    let merge = merge.iter().map(|v| v.to_string().into_bytes());
-    // Its first is the pull request.
-    let answers: Vec<_> = usual[..before].iter().cloned().chain(merge).chain(usual[before + 1..].to_vec()).collect();
-    let stored = Stored::new(&w.comments);
-    let job = Job::new(&w.event, &answers, &stored);
-    job.has_commit(LATER, &[TIP, OLDER]);
-    job.run()
+/// The notice when the target branch has other workflows than the run started from.
+fn old_files_text() -> String {
+    NO_RESULT.trim_end().to_string()
+        + " The files under `.github/workflows` or `.github/actions` changed on the target branch after the commit \
+           that run started from, and only a check that runs from the files as they are now counts. A push to this \
+           pull request starts one, and so does GitHub's button to update its branch. Running this one again does not \
+           help, and an edit of the title may not: GitHub can start both from the old files.\n"
 }
 
 #[test]
-fn a_merge_github_has_not_made_yet_is_waited_for() {
-    let w = world(&honest());
-    let mut unknown = pull(7, HEAD);
-    (unknown["mergeable"], unknown["merge_commit_sha"]) = (Value::Null, Value::Null);
-    let mut earlier = pull(7, HEAD);
-    earlier["merge_commit_sha"] = json!(LATER);
-    // Not there yet, or still the one of the push before.
-    for first in [unknown, earlier] {
-        let ran = with_merge(&w, &[first, pull(7, HEAD)]);
-        assert_eq!((ran.code, wrote(&ran)), (0, CREATE), "{}", ran.log);
-        assert!(ran.body.unwrap().starts_with(MARK));
+fn a_run_from_older_workflows_than_the_target_branch_has_leaves_no_result() {
+    for now in [github_folder("w6", None), github_folder("w5", Some("a1")), json!([])] {
+        let mut w = world(&honest());
+        w.merged = [("g6", now), ("g5", github_folder("w5", None))];
+        let mut answers = w.before_artifact();
+        // The merge has the workflows of the commit it was made on.
+        let made = [("g5", json!([])), ("g5", json!([]))];
+        answers.extend(folders(&made).iter().map(|v| v.to_string().into_bytes()));
+        let answers = w.with_pull_now(answers);
+        let ran = comment(&w.event, &answers, &json!([own_comment(499, 1)]));
+        assert_eq!((ran.code, ran.body), (2, Some(old_files_text())), "{}", ran.log);
+        assert!(ran.log.contains("the target branch has other workflows since"), "{}", ran.log);
+        assert!(!ran.calls.contains(&ARTIFACTS.to_string()), "{:?}", ran.calls);
+        // A result for the same commit is from a check that counted when it ended.
+        refused(&comment(&w.event, &answers, &json!([result_comment(90, 499, 1, HEAD)])), "the comment has the result");
     }
+    silent(&look(&json!([own_text(90, &old_files_text())])).0, "the comment says already that there is no result");
 }
 
 #[test]
-fn a_pull_request_that_cannot_be_merged_has_no_result() {
-    let w = world(&honest());
-    let mut conflict = pull(7, HEAD);
-    (conflict["mergeable"], conflict["merge_commit_sha"]) = (json!(false), Value::Null);
-    let mut answers = w.before_receipt();
-    answers.push(conflict.to_string().into_bytes());
-    let ran = comment(&w.event, &w.with_pull_now(answers), &json!([]));
-    no_result(&ran, "the workflow its check ran from is not known");
+fn a_conflict_that_came_after_the_check_started_takes_no_result() {
+    // The check compared what it says, and GitHub's merge of today is not asked for.
+    let mut w = world(&honest());
+    for now in [&mut w.pull, &mut w.pull_now] {
+        (now["mergeable"], now["merge_commit_sha"]) = (json!(false), Value::Null);
+    }
+    let ran = w.run();
+    assert!(ran.code == 0 && ran.body.unwrap().contains("as of commit `dddddddddddd`"), "{}", ran.log);
 }
 
 #[test]
@@ -1457,14 +1617,18 @@ fn only_a_real_run_of_the_check_counts_as_newer() {
 
 #[test]
 fn a_pull_request_behind_a_hundred_others_of_its_branch_is_found() {
+    // Only a run that names none is looked for by its branch.
     let w = world(&honest());
-    let mut answers = w.answers();
+    let mut answers = unnamed(&w, &[pull(7, HEAD)]);
     // The others are for an earlier commit, so nothing more is asked about them.
     let others: Vec<Value> = (100..200).map(|n| pull(n, OLDER)).collect();
     answers.insert(0, Value::Array(others).to_string().into_bytes());
-    let ran = comment(&w.event, &answers, &json!([]));
-    assert_eq!(ran.calls[..2], [PULLS.to_string(), PULLS.replace("-f page=1", "-f page=2")]);
-    assert_eq!((ran.code, wrote(&ran)), (0, CREATE), "{}", ran.log);
+    let stored = Stored::new(&json!([]));
+    let job = Job::new(&w.event, &answers, &stored);
+    job.started_from(500, json!([]));
+    let ran = job.run();
+    assert_eq!(ran.calls[1..3], [PULLS.to_string(), PULLS.replace("-f page=1", "-f page=2")]);
+    assert_eq!((wrote(&ran), ran.body.as_ref()), (CREATE, Some(&unnamed_text())), "{}", ran.log);
 }
 
 #[test]
@@ -1493,10 +1657,10 @@ fn a_receipt_from_a_commit_that_is_not_on_the_target_branch_is_refused() {
     // Also when it is the very commit GitHub names as the base, and when the
     // merge GitHub has now is still the one into the other branch.
     let w = world(&honest());
-    let why = "compares from dddddddddddddddddddddddddddddddddddddddd, which is not on the target branch";
+    let why = "compared from dddddddddddddddddddddddddddddddddddddddd, which is not on the target branch";
     let run = |w: &World, comments: &Value| {
         let stored = Stored::new(comments);
-        let job = Job::new(&w.event, &w.answers(), &stored);
+        let job = Job::new(&w.event, &w.answers_before_workflows(), &stored);
         job.target_shares(BASE);
         job.run()
     };
@@ -1516,7 +1680,7 @@ fn the_target_branch_is_asked_for_by_its_full_name() {
     let mut w = world(&honest());
     let mut now = pull(7, HEAD);
     now["base"]["ref"] = json!("fix#1/a%2e&b?");
-    (w.pulls, w.pull_now) = (json!([now]), now);
+    (w.pull, w.pull_now) = (now.clone(), now);
     // The receipt is named after the branch too.
     let mut answers = w.answers();
     let at = answers.len() - 3;
@@ -1632,7 +1796,7 @@ fn a_made_up_mark_keeps_nothing_away() {
         }
     }
     // Words after those of a real notice are not shipm's either.
-    for notice in [WAITING.to_string(), NO_RESULT.to_string(), not_compared_text()] {
+    for notice in [WAITING.to_string(), NO_RESULT.to_string(), not_compared_text(), unnamed_text(), old_files_text()] {
         let (ran, stored) = look(&json!([own_text(90, &format!("{notice}{words}"))]));
         assert_eq!(stored.only(), (90, WAITING.to_string()), "{}", ran.log);
     }

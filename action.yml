@@ -9,10 +9,25 @@
 # This half meets code from strangers, so it needs nothing worth stealing: run
 # it on `pull_request`, with `permissions: contents: read` and no secrets.
 #
+# It takes two workflow files. The first, .github/workflows/shipm.yml:
+#
+#     name: shipm
 #     on:
 #       pull_request:
 #         # `edited`: a new target branch changes what is compared.
 #         types: [opened, synchronize, reopened, edited]
+#     permissions:
+#       contents: read
+#     jobs:
+#       shipm:
+#         uses: ./.github/workflows/shipm-check.yml
+#
+# The second, .github/workflows/shipm-check.yml, has the job. Only for a run
+# that calls a workflow of its own repository does GitHub say which pull
+# request it was for, and without that the comment has no result:
+#
+#     on:
+#       workflow_call:
 #     permissions:
 #       contents: read
 #     jobs:

@@ -51,9 +51,6 @@ case "$*" in
   { printf '['; cat "$here/one"; printf ']'; } > "$here/comments"
   cat "$here/one" ;;
 */comments*) cat "$here/comments" ;;
-*"-f state=all"*) cat "$here/pulls" ;;
-# No pull request had another target branch.
-*graphql*) echo '{"data":{"repository":{"p7":{"timelineItems":{"pageInfo":{"hasPreviousPage":false},"nodes":[]}}}}}' ;;
 */pulls/7*) cat "$here/pull" ;;
 */compare/*) cat "$here/compare" ;;
 */git/commits/*) cat "$here/merge" ;;
@@ -62,6 +59,7 @@ case "$*" in
   if [ -f "$here/tree-$sha" ]; then cat "$here/tree-$sha"; else cat "$here/tree"; fi ;;
 */artifacts/31/zip) cat "$here/receipt.json" ;;
 */artifacts*) cat "$here/artifacts" ;;
+*/actions/runs/500) jq .workflow_run "$here/event" ;;
 */actions/runs/*) echo "gh: Not Found (HTTP 404)" >&2; exit 1 ;;
 *) echo "unexpected: $*" >&2; exit 1 ;;
 esac
@@ -73,22 +71,24 @@ fn posted(receipt: &Receipt, comments: Value, prepare: impl Fn(&Path)) -> (Optio
     let at = |name: &str| dir.path().join(name);
     fs::write(at("receipt.json"), receipt.to_json()).unwrap();
     let pull = json!({
-        "number": 7, "state": "open", "mergeable": true, "merge_commit_sha": MERGE,
+        "number": 7, "state": "open",
         "head": {"sha": HEAD, "ref": "fix", "repo": {"id": 2}},
         "base": {"sha": BASE, "ref": "main", "repo": {"id": 1}},
     });
+    let called = json!([{
+        "path": format!("o/r/.github/workflows/shipm-check.yml@{MERGE}"), "sha": MERGE, "ref": "refs/pull/7/merge",
+    }]);
     let event = json!({
         "action": "completed", "repository": {"full_name": "o/r"},
         "workflow_run": {
-            "id": 500, "run_attempt": 1, "created_at": "2026-12-20T10:00:00Z", "path": ".github/workflows/shipm.yml", "event": "pull_request",
+            "id": 500, "run_attempt": 1, "referenced_workflows": called, "path": ".github/workflows/shipm.yml", "event": "pull_request",
             "conclusion": "success", "head_sha": HEAD, "head_branch": "fix",
             "head_repository": {"id": 2, "owner": {"login": "forker"}},
         },
     });
     let artifact = json!({"id": 31, "name": RECEIPT, "size_in_bytes": 9, "expired": false});
     for (name, value) in [
-        ("pull", pull.clone()),
-        ("pulls", json!([pull])),
+        ("pull", pull),
         ("compare", json!({"merge_base_commit": {"sha": BASE}, "files": [{"filename": "src/ring.c"}]})),
         ("merge", json!({"parents": [{"sha": BASE}, {"sha": HEAD}]})),
         ("tree", json!({"tree": [], "truncated": false})),
@@ -301,8 +301,9 @@ fn a_workflow_that_counts_as_unchanged_is_the_one_on_main() {
     assert_eq!(text, "uses: shipm@old", "what GitHub runs");
 
     // GitHub's answers for these commits. The base is the merge's first
-    // parent as well as where the range starts, so it gets main's files here.
-    let trees = |of: [(&'static str, String); 3]| {
+    // parent as well as where the range starts, so it gets main's files here,
+    // and so does `main` by its name.
+    let trees = |of: [(&'static str, String); 4]| {
         move |at: &Path| {
             for (commit, github) in &of {
                 let top = json!({"tree": [{"path": ".github", "type": "tree", "sha": github}], "truncated": false});
@@ -314,10 +315,11 @@ fn a_workflow_that_counts_as_unchanged_is_the_one_on_main() {
         }
     };
     let (main, old) = (folder("main"), folder(merge));
-    let same = [(BASE, main.clone()), (HEAD, main.clone()), (MERGE, main.clone())];
+    let same = [BASE, "main", HEAD, MERGE].map(|of| (of, main.clone()));
     let (body, log) = posted(&receipt(), json!([]), trees(same));
     assert!(body.expect(&log).contains(RESULT), "{log}");
-    let (body, log) = posted(&receipt(), json!([]), trees([(BASE, main.clone()), (HEAD, main), (MERGE, old)]));
+    let taken_back = [(BASE, main.clone()), ("main", main.clone()), (HEAD, main), (MERGE, old)];
+    let (body, log) = posted(&receipt(), json!([]), trees(taken_back));
     let body = body.expect(&log);
     assert!(!body.contains(RESULT) && body.contains("its receipt proves nothing and is not shown"), "{body}");
 }

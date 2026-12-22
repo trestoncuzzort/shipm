@@ -3,17 +3,16 @@
 //! answer about one cannot change while the comment is being made. What is
 //! asked about a branch is whether it has a commit, and what its files are.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::process::Command;
-use std::thread;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Error, Result};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 
-use crate::receipt::MAX_UNTRUSTED;
+use crate::receipt::{is_sha, MAX_UNTRUSTED};
 use crate::tools::run_with_timeout;
 
 /// The most one JSON answer may hold: a page of 100 comments of 65,536
@@ -24,17 +23,8 @@ const CALL_TIME: Duration = Duration::from_secs(60);
 const PAGE: usize = 100;
 /// GitHub takes no more comments on a pull request after 2,500.
 const COMMENT_PAGES: usize = 30;
-/// One branch can have a pull request to every other branch, and closed ones.
+/// One branch can have a pull request to every other branch.
 const PULL_PAGES: usize = 30;
-/// How often GitHub is asked for a pull request's merge, which it makes some
-/// time after a push. The wait doubles from one second each time.
-const MERGE_TRIES: u32 = 5;
-/// The changes of a pull request's target branch, by a person or by GitHub
-/// when that branch was merged and deleted. Only GraphQL names the branch.
-const RETARGETS: &str = "timelineItems(last:100,itemTypes:[BASE_REF_CHANGED_EVENT,\
-    AUTOMATIC_BASE_CHANGE_SUCCEEDED_EVENT]){pageInfo{hasPreviousPage}nodes{\
-    ...on BaseRefChangedEvent{at:createdAt from:previousRefName}\
-    ...on AutomaticBaseChangeSucceededEvent{at:createdAt from:oldBase}}}";
 
 pub struct GitHub {
     /// `owner/name`.
@@ -47,10 +37,6 @@ pub struct Pull {
     pub state: String,
     pub head: Side,
     pub base: Side,
-    /// None until GitHub has tried to merge it, and in a list.
-    pub mergeable: Option<bool>,
-    /// That merge, when it worked.
-    pub merge_commit_sha: Option<String>,
 }
 
 /// One end of a pull request.
@@ -74,10 +60,10 @@ pub struct RepoId {
 pub struct Run {
     pub id: u64,
     pub run_attempt: u64,
-    /// Of the first attempt: a later one starts from the same commit.
-    pub created_at: String,
     /// The workflow's file. A name proves nothing: any workflow can take it.
     pub path: String,
+    /// The workflows it called.
+    referenced_workflows: Option<Vec<Called>>,
     pub event: String,
     pub conclusion: Option<String>,
     pub head_sha: String,
@@ -96,12 +82,24 @@ pub struct Owner {
     pub login: String,
 }
 
-/// A change of a pull request's target branch.
+/// A workflow that a run called. GitHub writes this from the workflow files
+/// the run started from; no code in the run can change it.
 #[derive(Debug, Clone, Deserialize)]
-pub struct Retarget {
-    pub at: String,
-    /// The branch it targeted before.
-    pub from: String,
+struct Called {
+    /// `owner/name/.github/workflows/file.yml@` and what the call names: for
+    /// `./.github/workflows/file.yml`, which names nothing, the commit.
+    path: String,
+    sha: String,
+    /// None when the call names a commit.
+    #[serde(rename = "ref")]
+    from: Option<String>,
+}
+
+/// The pull request a run was for, and the merge of it the run started from.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Origin {
+    pub number: u64,
+    pub merge: String,
 }
 
 /// What lies between a pull request's base and its head.
@@ -139,13 +137,13 @@ impl GitHub {
         }
     }
 
-    /// The pull requests whose head is `branch` of a repository of `owner`, closed ones too.
+    /// The open pull requests whose head is `branch` of a repository of `owner`.
     pub fn pulls_from(&self, owner: &str, branch: &str) -> Result<Vec<Pull>> {
         let head = format!("head={owner}:{branch}");
         let mut all = Vec::new();
         for page in 1..=PULL_PAGES {
             let (size, page) = (format!("per_page={PAGE}"), format!("page={page}"));
-            let args = ["-f", "state=all", "-f", &head, "-f", &size, "-f", &page];
+            let args = ["-f", "state=open", "-f", &head, "-f", &size, "-f", &page];
             let mut some: Vec<Pull> = self.json(&[&["--method", "GET", &self.at("pulls")], &args[..]].concat())?;
             let last = some.len() < PAGE;
             all.append(&mut some);
@@ -158,76 +156,6 @@ impl GitHub {
 
     pub fn pull(&self, number: u64) -> Result<Pull> {
         self.json(&[&self.at(&format!("pulls/{number}"))])
-    }
-
-    /// Every change of target of the pull requests `numbers`.
-    pub fn retargets(&self, numbers: &[u64]) -> Result<Vec<Retarget>> {
-        #[derive(Deserialize)]
-        struct Answer {
-            data: Data,
-        }
-        #[derive(Deserialize)]
-        struct Data {
-            repository: BTreeMap<String, Timeline>,
-        }
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct Timeline {
-            timeline_items: Items,
-        }
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct Items {
-            page_info: PageInfo,
-            nodes: Vec<Retarget>,
-        }
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct PageInfo {
-            has_previous_page: bool,
-        }
-        let (owner, name) = self.repo.split_once('/').unwrap_or_default();
-        let (owner, name) = (format!("owner={owner}"), format!("name={name}"));
-        let mut all = Vec::new();
-        for some in numbers.chunks(PAGE) {
-            let each: String = some.iter().map(|n| format!("p{n}:pullRequest(number:{n}){{{RETARGETS}}}")).collect();
-            let query =
-                format!("query=query($owner:String!,$name:String!){{repository(owner:$owner,name:$name){{{each}}}}}");
-            let answer: Answer = self.json(&["graphql", "-f", &owner, "-f", &name, "-f", &query])?;
-            let mut found = answer.data.repository;
-            for n in some {
-                let items = found.remove(&format!("p{n}")).map(|t| t.timeline_items);
-                let items = items.with_context(|| format!("GitHub said nothing about pull request {n}"))?;
-                if items.page_info.has_previous_page {
-                    bail!("the target branch of pull request {n} was changed more than {PAGE} times");
-                }
-                all.extend(items.nodes);
-            }
-        }
-        Ok(all)
-    }
-
-    /// The commit that merges `head`, a pull request's, into its base, and
-    /// the base's commit it was made on. GitHub makes it to test the merge,
-    /// and starts the pull request's workflows from its files.
-    pub fn merge(&self, number: u64, head: &str) -> Result<(String, String)> {
-        for n in 0..MERGE_TRIES {
-            if n > 0 {
-                thread::sleep(Duration::from_secs(1 << (n - 1)));
-            }
-            let pull = self.pull(number)?;
-            if pull.mergeable == Some(false) {
-                bail!("it cannot be merged as it is, so the workflow its check ran from is not known");
-            }
-            let (Some(true), Some(merge)) = (pull.mergeable, pull.merge_commit_sha) else { continue };
-            // One of an earlier push can still be named.
-            if let [base, merged] = &self.parents(&merge)?[..] {
-                if merged == head {
-                    return Ok((merge, base.clone()));
-                }
-            }
-        }
-        bail!("GitHub did not say what merging it gives, so the workflow its check ran from is not known")
     }
 
     /// The commits a commit was made on, in order.
@@ -250,6 +178,28 @@ impl GitHub {
             Err(e) if not_found(&e) => Ok(None),
             run => run.map(Some),
         }
+    }
+
+    /// Which pull request the run `id` was for, and the merge it started
+    /// from; None when it names none, or more than one.
+    ///
+    /// A run from a fork does not say so itself. But a workflow it calls by
+    /// `./.github/workflows/` is of the commit the run started from, and for
+    /// that one GitHub names both. It is asked for by the run's number: in an
+    /// event the list is optional.
+    pub fn origin(&self, id: u64) -> Result<Option<Origin>> {
+        let called = self.run(id)?.and_then(|run| run.referenced_workflows).unwrap_or_default();
+        let mut origins: BTreeSet<Origin> = called.iter().filter_map(|c| self.origin_of(c)).collect();
+        Ok(origins.pop_first().filter(|_| origins.is_empty()))
+    }
+
+    /// What a call says of the run's origin, if it is one of the same commit.
+    /// One to a named branch, or to another repository, says nothing of it.
+    fn origin_of(&self, called: &Called) -> Option<Origin> {
+        let number = called.from.as_deref()?.strip_prefix("refs/pull/")?.strip_suffix("/merge")?.parse().ok()?;
+        let own = called.path.strip_prefix(&self.repo)?.strip_prefix("/.github/workflows/")?;
+        let same = own.rsplit_once('@')?.1 == called.sha && is_sha(&called.sha);
+        same.then(|| Origin { number, merge: called.sha.clone() })
     }
 
     /// The commit `sha` and the newest one of the repository's own `branch`.
@@ -400,22 +350,6 @@ pub fn tip_of(branch: &str) -> String {
     format!("refs/heads/{}", in_path(branch))
 }
 
-/// A time as GitHub writes it, `2026-12-01T03:06:27Z`, in seconds from a fixed one.
-pub fn seconds(time: &str) -> Result<i64> {
-    let read = || {
-        let part = |from: usize, to: usize| time.get(from..to)?.parse::<i64>().ok();
-        // Years that start in March have their leap day at the end.
-        let (year, month) = match (part(0, 4)?, part(5, 7)?) {
-            (year, month @ 1..=2) => (year - 1, month + 9),
-            (year, month) => (year, month - 3),
-        };
-        let days = 365 * year + year / 4 - year / 100 + year / 400 + (153 * month + 2) / 5 + part(8, 10)?;
-        let of_day = part(11, 13)? * 3600 + part(14, 16)? * 60 + part(17, 19)?;
-        (time.get(19..) == Some("Z")).then_some(days * 86400 + of_day)
-    };
-    read().with_context(|| format!("{time:?} is not a time as GitHub writes it"))
-}
-
 /// A branch's name as part of an address: it can hold a `#` or a `%`.
 fn in_path(branch: &str) -> String {
     let plain = |b: u8| b.is_ascii_alphanumeric() || b"-_./".contains(&b);
@@ -423,6 +357,6 @@ fn in_path(branch: &str) -> String {
 }
 
 /// Whether gh failed because GitHub has no such thing.
-pub fn not_found(e: &Error) -> bool {
+fn not_found(e: &Error) -> bool {
     e.to_string().contains("(HTTP 404)")
 }

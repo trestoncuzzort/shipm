@@ -10,6 +10,10 @@
 # Add no checkout step to its job. Pin it to the same release as the check: a
 # receipt from another version of shipm is refused.
 #
+# It believes only a run that GitHub says was for this pull request and that
+# started from the workflows the target branch has now. GitHub says it when
+# the first workflow calls its job from a second file; see ../action.yml.
+#
 #     on:
 #       workflow_run:
 #         workflows: [shipm]  # the first workflow's `name`
@@ -34,8 +38,8 @@ author: trestoncuzzort
 inputs:
   workflow:
     description: >-
-      The file of the workflow that runs the check. Any workflow can take the same name, also one that a pull request
-      adds, so the comment trusts the file and not the name.
+      The file of the workflow that starts the check, not of the one it calls. Any workflow can take the same name, also
+      one that a pull request adds, so the comment trusts the file and not the name.
     default: .github/workflows/shipm.yml
   token:
     description: >-
