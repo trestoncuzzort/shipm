@@ -1,0 +1,4 @@
+tries = "hands over the address of the second byte in place of the first"
+function = "feed_one"
+outcome = ["changed", "conditional", "unknown"]
+cflags = "-std=gnu11"

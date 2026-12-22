@@ -2,7 +2,7 @@ use shipm::behind;
 use shipm::harness::Bounds;
 use shipm::model::{Difference, InputValue, Outcome, Part};
 use shipm::receipt::{
-    FunctionReceipt, FunctionRef, Parameter, Receipt, StandInTypes, Tools, UncheckedFile, LIMITS, SCHEMA, TEXT,
+    FunctionReceipt, FunctionRef, Parameter, Receipt, StandInTypes, Tools, UncheckedFile, LIMITS, MEMORY, SCHEMA, TEXT,
 };
 use shipm::report::{decode, markdown, MOST_CHARS};
 
@@ -687,6 +687,52 @@ fn a_text_argument_reads_as_text() {
     let line = told("log_msg(02000000, 6e6f207370616365206c656674206f6e)", "log_msg(02000000, )");
     let both = "`log_msg(2, \"no space left on\"...)` in the old version, `log_msg(2, no text)` in the new one";
     assert!(line.contains(both), "{line}");
+}
+
+#[test]
+fn an_argument_that_is_no_number_reads_as_what_it_leads_to() {
+    let told = |old: &[u8], new: &[u8]| {
+        let types = StandInTypes { answer: String::new(), arguments: vec![MEMORY.into()] };
+        let mut f = function("f", changed(&["shipm.calls"], vec![], None, None));
+        f.stand_in_types = [("take".to_string(), types)].into();
+        let Outcome::Changed { differences, .. } = &mut f.outcome else { unreachable!() };
+        let call = |bytes: &[u8]| format!("take({})", hex::encode(bytes));
+        *differences = vec![differs("shipm.calls", &call(old), &call(new))];
+        entry_and_details(f).0
+    };
+    let line = told(b"&users+4:", b"null:");
+    assert!(line.contains("`take(&users+4)` in the old version, `take(null)` in the new one"), "{line}");
+    let line = told(b":\x01\x00", b"&users:\x02");
+    assert!(line.contains("`take({01 00})` in the old version, `take(&users {02})` in the new one"), "{line}");
+    let line = told(b"&a\n# b:", b":");
+    assert!(line.contains("`take(0x26610a2320623a)`"), "a name the program made up: {line}");
+}
+
+#[test]
+fn what_a_call_that_ends_the_run_is_handed_is_told() {
+    let mut f = function("f", changed(&["shipm.during.die.1"], vec![], None, None));
+    let Outcome::Changed { differences, .. } = &mut f.outcome else { unreachable!() };
+    *differences = vec![differs("shipm.during.die.1", "6c61726765", "736d616c6c00")];
+    let line = entry_and_details(f).0;
+    assert!(line.contains("argument 1 of `die()` is"), "{line}");
+    assert!(line.contains("\"large\"") && line.contains("\"small\""), "{line}");
+}
+
+#[test]
+fn what_stands_behind_a_parameter_during_a_call_is_told() {
+    let told = |check: &str, old: &str, new: &str| {
+        let mut f = function("f", changed(&[check], vec![], None, None));
+        let Outcome::Changed { differences, .. } = &mut f.outcome else { unreachable!() };
+        *differences = vec![differs(check, old, new)];
+        entry_and_details(f).0
+    };
+    let line = told("shipm.during.next.at$list", "0100000000000000", "feffffffffffffff");
+    assert!(line.contains("where `list` points during a call to `next()`"), "{line}");
+    assert!(line.contains("`byte 1` in the old version, `null` in the new one"), "{line}");
+    let line = told("shipm.during.quit.1d", "000000000000f83f", "0000000000000440");
+    assert!(line.contains("argument 1 of `quit()` is `1.5` in the old version, `2.5` in the new one"), "{line}");
+    let line = told("shipm.during.run.behind$busy", "01", "00");
+    assert!(line.contains("the buffer behind `busy` during a call to `run()`"), "{line}");
 }
 
 #[test]

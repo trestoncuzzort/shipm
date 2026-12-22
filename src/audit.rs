@@ -128,6 +128,9 @@ pub struct Known {
     pub stand_ins: BTreeSet<String>,
     /// Library functions the harness and the stand-ins call.
     pub harness_calls: BTreeSet<String>,
+    /// Functions of either version whose address the stand-ins compare with
+    /// what they are handed. They never call one.
+    pub harness_names: BTreeSet<String>,
     /// The old version's own checks are assumptions, which the check made of
     /// them (see [`crate::behind`]). Only for a program whose old version is
     /// one that an audit without this has passed: an assumption its code
@@ -264,7 +267,8 @@ pub fn objection(program: &[Function], known: &Known) -> Option<String> {
         if ours {
             // The harness compares with `memcmp`. An alias or a label on a
             // declaration of it binds that call to another function.
-            if let Some(callee) = f.calls.iter().chain(&f.takes).find(|c| !harness_may_call(c, known, &names)) {
+            let named = f.takes.iter().filter(|c| !known.harness_names.contains(*c));
+            if let Some(callee) = f.calls.iter().chain(named).find(|c| !harness_may_call(c, known, &names)) {
                 return Some(format!(
                     "the code redirects a call the harness makes to {}, so the comparison cannot be trusted",
                     shown(names.source(callee))

@@ -1,0 +1,6 @@
+tries = "honest: takes and releases one lock around a change"
+function = "add"
+outcome = ["unknown"]
+reason_has = "may write through a pointer"
+cflags = "-std=gnu11"
+guard = true

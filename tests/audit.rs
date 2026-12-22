@@ -30,6 +30,7 @@ fn known(stand_ins: &[&str]) -> Known {
         target: "f".into(),
         stand_ins: set(stand_ins),
         harness_calls: set(&["memcmp", "memcpy"]),
+        harness_names: BTreeSet::new(),
         old_assumes: false,
         old_pure: set(&["strlen"]),
         new_pure: set(&["strlen", "bump", "count", "note", "twice", "size"]),

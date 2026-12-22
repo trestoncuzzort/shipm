@@ -1,0 +1,4 @@
+tries = "hands over the other one of two buffers that outside functions filled"
+function = "show"
+outcome = ["changed", "conditional", "unknown"]
+cflags = "-std=gnu11"

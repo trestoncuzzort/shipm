@@ -21,14 +21,18 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 
+use anyhow::Result;
+
 use crate::audit::Written;
 use crate::ctypes::{declare, global_type, is_length_name, is_unsigned, Kind, Typedefs};
 use crate::endings::{self, Ending, ENDINGS};
+use crate::handed::{self, Buffer, Memory, Names, ARGUMENT};
 use crate::harness::{equal_floats, Bounds, Global};
 use crate::library;
 use crate::model::{CFunction, CParam, Unsupported};
-use crate::names::OLD_SUFFIX;
-use crate::receipt::{StandInTypes, TEXT};
+use crate::names::{Tag, OLD_SUFFIX};
+use crate::receipt::{StandInTypes, MEMORY, TEXT};
+use crate::rename::Unit;
 use crate::replay::Side;
 use crate::variadic::With;
 use crate::writes::{self, Extent, Slot, Target, Writes};
@@ -84,9 +88,13 @@ const LIBRARY_MODELS: &[&str] = &[
 /// What `errno` is a call to, in glibc and in musl.
 pub const ERRNO: &str = "__errno_location";
 
-/// How many characters of a text argument are compared (`TEXT_CHARS` in
-/// `replay_runtime.c`).
+/// How many characters of a text argument the model reads at once; behind them
+/// it looks at one, any one (see [`handed`]).
 pub const TEXT_CHARS: usize = 16;
+
+/// How many characters of one the replay reports (`SHOWN` in
+/// `replay_runtime.c`).
+pub const REPLAYED_CHARS: usize = 128;
 
 /// C library functions that write a buffer they are given: which argument it
 /// is, which one is its size, and how much of it they write. Their stand-ins write nothing, so to the
@@ -112,6 +120,13 @@ const WRITERS: &[(&str, usize, Option<usize>, Extent)] = &[
     ("recv", 1, Some(2), Extent::Answer),
     ("readlink", 1, Some(2), Extent::Answer),
 ];
+
+/// What stands in front of a parameter's name in the name of where its cursor
+/// is during a call: `during.next.at$list`.
+pub const AT: &str = "at$";
+
+/// The same for what is in a parameter's buffer: `during.run.behind$busy`.
+pub const BEHIND: &str = "behind$";
 
 /// What glibc's and musl's `assert` call when the assertion fails.
 pub const ASSERT_FAIL: &str = "__assert_fail";
@@ -160,6 +175,8 @@ enum How {
     Text {
         length: Option<Length>,
     },
+    /// Any other pointer, or a structure.
+    Memory(Memory),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -172,18 +189,46 @@ impl Argument {
         matches!(self.how, How::Text { .. })
     }
 
+    /// It leads to what is compared, or is a structure: not one number.
+    fn is_handed(&self) -> bool {
+        self.is_text() || self.memory().is_some()
+    }
+
+    fn memory(&self) -> Option<&Memory> {
+        match &self.how {
+            How::Memory(memory) => Some(memory),
+            _ => None,
+        }
+    }
+
+    /// The most characters of a text there can be, for what stands behind the
+    /// first [`TEXT_CHARS`].
+    fn most_behind(&self) -> String {
+        match self.how {
+            How::Text { length: Some(_) } => {
+                let n = format!("shipm_a{}", self.position + 1);
+                format!("({n} > {TEXT_CHARS} ? (unsigned long){n} - {TEXT_CHARS} : 0)")
+            }
+            _ => "-1ul".to_string(),
+        }
+    }
+
     /// For text: the most characters to read, as an expression. A negative
     /// length says "up to the zero byte" where a library allows one.
     fn most(&self) -> String {
+        self.at_most(TEXT_CHARS)
+    }
+
+    fn at_most(&self, chars: usize) -> String {
         let n = format!("shipm_a{}", self.position + 1);
         match self.how {
             How::Text { length: Some(Length { signed: true }) } => {
-                format!("{n} < 0 || {n} > {TEXT_CHARS} ? {TEXT_CHARS} : (int){n}")
+                format!("{n} < 0 || {n} > {chars} ? {chars} : (int){n}")
             }
             How::Text { length: Some(Length { signed: false }) } => {
-                format!("{n} > {TEXT_CHARS} ? {TEXT_CHARS} : (int){n}")
+                format!("{n} > {chars} ? {chars} : (int){n}")
             }
-            _ => TEXT_CHARS.to_string(),
+            _ => chars.to_string(),
         }
     }
 }
@@ -233,6 +278,46 @@ impl StandIn {
         self.compared.iter().any(Argument::is_text)
     }
 
+    fn is_handed_more(&self) -> bool {
+        self.compared.iter().any(Argument::is_handed)
+    }
+
+    /// The model's reading of what this stand-in is handed, for the side that
+    /// keeps it and the side that compares it.
+    fn model_reads(&self) -> String {
+        let mut s = String::new();
+        for a in self.compared.iter().filter(|a| a.is_text()) {
+            let j = a.position;
+            let _ = writeln!(
+                s,
+                "  shipm_read_text((const char *)shipm_a{j}, {});\n  shipm_chars shipm_t{j} = shipm_text;\n  \
+                 int shipm_s{j} = shipm_text_size;",
+                a.most()
+            );
+        }
+        s
+    }
+
+    /// What it is handed, each as an expression for a `struct shipm_sight`
+    /// and how two of them are compared.
+    fn sights(&self) -> Vec<(usize, String, String)> {
+        let sight = |a: &Argument| {
+            let j = a.position;
+            if let Some(memory) = a.memory() {
+                return Some((j, memory.model(j), "shipm_same_sight(shipm_was, shipm_is)".to_string()));
+            }
+            // A text that has not ended goes on behind what was read of it.
+            let more = format!(
+                "shipm_see(shipm_text_goes_on(shipm_t{j}, shipm_s{j}) ? (const char *)shipm_a{j} + {TEXT_CHARS} : \
+                 (const char *)shipm_a{j}, shipm_text_goes_on(shipm_t{j}, shipm_s{j}) ? {} : 0, 0)",
+                a.most_behind()
+            );
+            let same = "shipm_same_byte(shipm_was, shipm_is) && shipm_same_from(shipm_was, shipm_is)".to_string();
+            a.is_text().then_some((j, more, same))
+        };
+        self.compared.iter().filter_map(sight).collect()
+    }
+
     /// The integers it is given: of a call that ends the run, these say how
     /// it ends (`quit(1)`), as the status of `exit` does.
     fn integers(&self) -> impl Iterator<Item = &Argument> {
@@ -263,6 +348,9 @@ pub struct StandIns {
     shown: Vec<Shown>,
     /// `errno` is shown too.
     errno: bool,
+    /// The buffers behind the parameters, which outside code can have the
+    /// address of as well as the caller has.
+    buffers: Vec<Buffer>,
     /// Library functions the model defines (see [`library`]).
     open: library::Open,
     /// The harness has `shipm_second`.
@@ -270,6 +358,10 @@ pub struct StandIns {
     /// The old version's end runs the new version, whose end is compared
     /// with it (see [`Plan::ends`](crate::harness::Plan::ends)).
     comparing_ends: bool,
+    /// What a pointer can lead to, by name.
+    names: Names,
+    /// Memory that a version does not set is filled (see [`handed::filled`]).
+    filled: bool,
     /// Whose program a replay text is for.
     side: Side,
 }
@@ -329,9 +421,12 @@ impl StandIns {
             endings: Vec::new(),
             shown: Vec::new(),
             errno: false,
+            buffers: Vec::new(),
             open: library::Open::default(),
             either_order: false,
             comparing_ends: false,
+            names: Names::default(),
+            filled: false,
             side: Side::New,
             writes: None,
         }
@@ -343,6 +438,32 @@ impl StandIns {
         let is_integer = |g: &Global| matches!(types.classify(&global_type(&g.decl)), Kind::Int { .. });
         let shown = globals.iter().map(|g| Shown { name: g.name.clone(), is_integer: is_integer(g) }).collect();
         StandIns { shown, errno, ..self }
+    }
+
+    /// The functions that have a stand-in.
+    pub fn functions(&self) -> Vec<&str> {
+        self.functions.iter().filter(|f| f.is_first()).map(|f| f.name.as_str()).collect()
+    }
+
+    /// The same, and with `names` for what a pointer leads to.
+    pub fn naming(self, names: Names) -> StandIns {
+        StandIns { names, ..self }
+    }
+
+    /// The same, and with what is in `buffers` compared at every call. The
+    /// harness names them.
+    pub fn showing_buffers(self, buffers: Vec<Buffer>) -> StandIns {
+        StandIns { buffers, ..self }
+    }
+
+    /// Whether the harness has to name its buffers.
+    pub fn need_buffers(&self) -> bool {
+        !self.buffers.is_empty() || (self.are_handed_more() && !self.names.buffers.is_empty())
+    }
+
+    /// The same, for the texts that [`handed::filled`] made.
+    pub fn in_filled(self) -> StandIns {
+        StandIns { filled: true, ..self }
     }
 
     /// The same, for the replay program of `side`.
@@ -369,7 +490,7 @@ impl StandIns {
     /// The same, and where a stand-in ends the new version's run, on an input
     /// the old version has not returned from, the model calls `ended`.
     pub fn asking(self, ended: &str) -> StandIns {
-        StandIns { ended: Some(ended.to_string()), shown: Vec::new(), errno: false, ..self }
+        StandIns { ended: Some(ended.to_string()), shown: Vec::new(), errno: false, buffers: Vec::new(), ..self }
     }
 
     /// The same, and with the stand-ins for `endings`, which the unit calls
@@ -379,8 +500,8 @@ impl StandIns {
     }
 
     /// Whether a call hands text to outside code.
-    pub fn take_text(&self) -> bool {
-        self.answering().any(StandIn::takes_text)
+    fn take_text(&self) -> bool {
+        self.comparing().any(StandIn::takes_text)
     }
 
     /// Whether some text these are given was written by one of [`WRITERS`]:
@@ -389,13 +510,29 @@ impl StandIns {
         self.written_slots() > 0
     }
 
-    /// The same, with no text compared.
+    /// Whether a call hands anything but numbers to outside code.
+    pub fn are_handed_more(&self) -> bool {
+        self.comparing().any(StandIn::is_handed_more)
+    }
+
+    /// The same, for calls that do not return too.
+    pub fn may_be_handed_more(&self) -> bool {
+        self.functions.iter().any(StandIn::is_handed_more)
+    }
+
+    /// The same, with nothing but numbers compared.
     pub fn without_text(&self) -> StandIns {
         let mut plain = self.clone();
         for f in &mut plain.functions {
-            f.compared.retain(|a| !a.is_text());
+            f.compared.retain(|a| !a.is_handed());
         }
         plain
+    }
+
+    /// The stand-ins whose arguments are compared: one that ends the run only
+    /// where ends are.
+    fn comparing(&self) -> impl Iterator<Item = &StandIn> {
+        self.functions.iter().filter(|f| self.comparing_ends || !f.never_returns())
     }
 
     /// The same, with nothing compared that a call hands over after `...`.
@@ -472,7 +609,7 @@ impl StandIns {
 
     /// Whether anything but its arguments is compared at a call.
     fn shows(&self) -> bool {
-        self.errno || !self.shown.is_empty()
+        self.errno || !self.shown.is_empty() || !self.buffers.is_empty()
     }
 
     /// The function that each stand-in calls to compare the globals. A call
@@ -491,6 +628,29 @@ impl StandIns {
         if self.errno {
             s.push_str("int shipm_shown_errno;\n");
         }
+        if !self.buffers.is_empty() {
+            s.push_str("unsigned long shipm_watched_byte;\n");
+        }
+        for (i, b) in self.buffers.iter().enumerate() {
+            let _ = writeln!(s, "unsigned char shipm_shown_byte_{i};");
+            if b.cursor {
+                let _ = writeln!(s, "long shipm_shown_at_{i};");
+            }
+        }
+        // A buffer is as large in both versions. The model checker picks the
+        // byte as it does the call.
+        let byte = |side: usize, i: usize| {
+            let at = format!("shipm_places[{side}][{}]", 2 * i);
+            format!("(shipm_watched_byte < __CPROVER_OBJECT_SIZE({at}) ? ((const unsigned char *){at})[shipm_watched_byte] : 0)")
+        };
+        let place = |side: usize, i: usize| {
+            let (buffer, cursor) =
+                (format!("shipm_places[{side}][{}]", 2 * i), format!("shipm_places[{side}][{}]", 2 * i + 1));
+            let to = format!("*(const void *const *){cursor}");
+            format!(
+                "(__CPROVER_same_object({to}, {buffer}) ? (long)__CPROVER_POINTER_OFFSET({to}) : {to} == 0 ? -2l : -1l)"
+            )
+        };
         s.push_str(
             "void shipm_look(void)\n{\n  if (shipm_order[shipm_side] != shipm_watched)\n    return;\n  \
              if (shipm_side == 0) {\n",
@@ -504,6 +664,12 @@ impl StandIns {
         if self.errno {
             let _ = writeln!(s, "    shipm_shown_errno = *{ERRNO}();");
         }
+        for (i, b) in self.buffers.iter().enumerate() {
+            let _ = writeln!(s, "    shipm_shown_byte_{i} = {};", byte(0, i));
+            if b.cursor {
+                let _ = writeln!(s, "    shipm_shown_at_{i} = {};", place(0, i));
+            }
+        }
         let mut same: Vec<String> = self
             .shown
             .iter()
@@ -514,6 +680,12 @@ impl StandIns {
             .collect();
         if self.errno {
             same.push(format!("shipm_shown_errno == *{ERRNO}()"));
+        }
+        for (i, b) in self.buffers.iter().enumerate() {
+            same.push(format!("shipm_shown_byte_{i} == {}", byte(1, i)));
+            if b.cursor {
+                same.push(format!("shipm_shown_at_{i} == {}", place(1, i)));
+            }
         }
         let _ = writeln!(
             s,
@@ -529,21 +701,40 @@ impl StandIns {
     /// that ends it, and `values` are the numbers that function is given, each
     /// with its type; `seen` when code that can read the global variables
     /// still runs then.
-    fn model_both_end(&self, how: usize, values: &[(&str, String)], seen: bool) -> String {
+    fn model_both_end(&self, how: usize, values: &[(&str, String, bool)], seen: bool, by: Option<&StandIn>) -> String {
         let look = if seen && self.shows() { "  shipm_look();\n" } else { "" };
-        let mut s = String::new();
-        for (k, (c_type, _)) in values.iter().enumerate() {
+        let mut s = by.map(StandIn::model_reads).unwrap_or_default();
+        let sights = by.map(StandIn::sights).unwrap_or_default();
+        for (j, ..) in &sights {
+            let _ = writeln!(s, "  static struct shipm_sight shipm_end_{j};");
+        }
+        for (k, (c_type, ..)) in values.iter().enumerate() {
             let _ = writeln!(s, "  static {c_type} shipm_was_{k};");
         }
         let _ = writeln!(s, "{look}  if (shipm_side == 0) {{\n    shipm_end = {how};");
         let mut same = format!("shipm_end == {how}");
-        for (k, (_, value)) in values.iter().enumerate() {
+        for (k, (_, value, float)) in values.iter().enumerate() {
             let _ = writeln!(s, "    shipm_was_{k} = {value};");
-            let _ = write!(same, " && shipm_was_{k} == {value}");
+            let _ = match float {
+                true => write!(same, " && ({})", equal_floats(&format!("shipm_was_{k}"), value)),
+                false => write!(same, " && shipm_was_{k} == {value}"),
+            };
+        }
+        for (j, sight, _) in &sights {
+            let _ = writeln!(s, "    shipm_end_{j} = {sight};");
+        }
+        let mut handed = String::new();
+        for (f, (j, sight, same)) in by.iter().flat_map(|f| sights.iter().map(move |sight| (f, sight))) {
+            let what = handed::argument(*j, &f.function);
+            let _ = writeln!(
+                handed,
+                "    {{\n      struct shipm_sight shipm_was = shipm_end_{j}, shipm_is = {sight};\n      \
+                 __CPROVER_assert(shipm_end != {how} || !shipm_calls_equal() || ({same}), \"{ARGUMENT}{what}\");\n    }}"
+            );
         }
         let _ = writeln!(
             s,
-            "    shipm_run_new();\n  }} else {{\n    __CPROVER_assert({same} && shipm_calls_equal(), \"shipm.end\");\n  }}\n  \
+            "    shipm_run_new();\n  }} else {{\n    __CPROVER_assert({same} && shipm_calls_equal(), \"shipm.end\");\n{handed}  }}\n  \
              __CPROVER_assume(0);"
         );
         s
@@ -562,7 +753,11 @@ impl StandIns {
     /// name, with typedefs followed: for the report.
     pub fn number_types(&self, types: &Typedefs) -> BTreeMap<String, StandInTypes> {
         let number = |c_type: &String| types.number_type(c_type).unwrap_or_else(|| c_type.clone());
-        let argument = |a: &Argument| if a.is_text() { TEXT.to_string() } else { number(&a.c_type) };
+        let argument = |a: &Argument| match a.how {
+            How::Text { .. } => TEXT.to_string(),
+            How::Memory(_) => MEMORY.to_string(),
+            _ => number(&a.c_type),
+        };
         let of = |f: &StandIn| StandInTypes {
             answer: f.answer.as_ref().map(number).unwrap_or_default(),
             arguments: f.compared.iter().map(argument).collect(),
@@ -590,7 +785,10 @@ impl StandIns {
             Some(ended) => format!("  if (!shipm_second && shipm_side == 1)\n    {ended}();\n{MODEL_END}"),
             None => MODEL_END.to_string(),
         };
-        let compared = if self.take_text() { "integer, floating-point and text" } else { "integer and floating-point" };
+        let compared = match self.are_handed_more() {
+            true => "integer, floating-point, text and pointer",
+            false => "integer and floating-point",
+        };
         let mut s = format!(
             "\n/* shipm: stand-ins for code outside both versions (generated). Both copies get\n   \
              the same answer for their k-th call to a function; their calls are compared\n   \
@@ -598,6 +796,12 @@ impl StandIns {
         );
         if self.take_text() {
             s.push_str(&model_text_reader(self.written_slots()));
+        }
+        if self.filled {
+            s.push_str(handed::FILL);
+        }
+        if self.are_handed_more() {
+            s.push_str(&handed::model(&self.names));
         }
         if logs {
             let calls = n as usize * self.functions.len();
@@ -626,9 +830,17 @@ impl StandIns {
             let name = &f.name;
             let ends = |plain: &str| match self.comparing_ends {
                 true => {
-                    let values: Vec<_> =
-                        f.integers().map(|a| (a.c_type.as_str(), format!("shipm_a{}", a.position))).collect();
-                    self.model_both_end(ENDINGS.len() + 1 + id, &values, true)
+                    let numbers = f.compared.iter().filter(|a| matches!(a.how, How::Integer | How::Float));
+                    let mut values: Vec<_> = numbers
+                        .map(|a| (a.c_type.as_str(), format!("shipm_a{}", a.position), a.how == How::Float))
+                        .collect();
+                    for Argument { position: j, .. } in f.compared.iter().filter(|a| a.is_text()) {
+                        values.extend([
+                            ("shipm_chars", format!("shipm_t{j}"), false),
+                            ("int", format!("shipm_s{j}"), false),
+                        ]);
+                    }
+                    self.model_both_end(ENDINGS.len() + 1 + id, &values, true, Some(f))
                 }
                 false => plain.to_string(),
             };
@@ -647,9 +859,11 @@ impl StandIns {
             for Argument { position: j, c_type, how } in &f.compared {
                 let log = format!("shipm_args_{name}_{j}");
                 let _ = match how {
-                    How::Text { .. } => {
-                        writeln!(s, "shipm_chars {log}[{n}];\nint {log}_size[{n}];")
-                    }
+                    How::Text { .. } => writeln!(
+                        s,
+                        "shipm_chars {log}[{n}];\nint {log}_size[{n}];\nstruct shipm_sight shipm_kept_{name}_{j};"
+                    ),
+                    How::Memory(_) => writeln!(s, "struct shipm_sight shipm_kept_{name}_{j};"),
                     _ => writeln!(s, "{c_type} {log}[{n}];"),
                 };
             }
@@ -665,18 +879,10 @@ impl StandIns {
             let _ = writeln!(s, "  __CPROVER_assume({calls}[shipm_side] < {n});");
             // Each text is read before the call is looked at: one reading
             // serves the side that records it and the side that compares.
-            for a in f.compared.iter().filter(|a| a.is_text()) {
-                let j = a.position;
-                let _ = writeln!(
-                    s,
-                    "  shipm_read_text((const char *)shipm_a{j}, {});\n  shipm_chars shipm_t{j} = shipm_text;\n  \
-                     int shipm_s{j} = shipm_text_size;",
-                    a.most()
-                );
-            }
+            s.push_str(&f.model_reads());
             let _ = writeln!(s, "  if (shipm_side == 0) {{\n    shipm_order_fn[shipm_order[0]] = {id};");
             let mut same_args = Vec::new();
-            for a in &f.compared {
+            for a in f.compared.iter().filter(|a| a.memory().is_none()) {
                 let j = a.position;
                 let log = format!("shipm_args_{name}_{j}");
                 let (was, is) = (format!("{log}[{calls}[1]]"), format!("shipm_a{j}"));
@@ -691,6 +897,7 @@ impl StandIns {
                         let _ = writeln!(s, "    {log}_size[{calls}[0]] = shipm_s{j};");
                         format!("{was} == {kept} && {log}_size[{calls}[1]] == shipm_s{j}")
                     }
+                    How::Memory(_) => continue,
                 });
             }
             let _ = writeln!(
@@ -701,6 +908,7 @@ impl StandIns {
                 let _ = writeln!(s, "  }} else if (!({})) {{\n    shipm_calls_differ = 1;", same_args.join(" && "));
             }
             s.push_str("  }\n");
+            s.push_str(&model_handed(f, id));
             if looks {
                 s.push_str("  shipm_look();\n");
             }
@@ -718,15 +926,16 @@ impl StandIns {
             }
         }
         if self.asserts {
-            let end = if self.comparing_ends { self.model_both_end(ENDINGS.len(), &[], false) } else { end.clone() };
+            let end =
+                if self.comparing_ends { self.model_both_end(ENDINGS.len(), &[], false, None) } else { end.clone() };
             let _ = writeln!(s, "{ASSERT_SIGNATURE}\n{{\n{end}}}");
         }
         for e in &self.endings {
             let end = match self.comparing_ends {
                 true => {
                     let how = ENDINGS.iter().position(|other| other.kind() == e.kind()).unwrap_or_default();
-                    let status = [("int", "shipm_status".to_string())];
-                    self.model_both_end(how, if e.status { &status } else { &[] }, e.runs_handlers())
+                    let status = [("int", "shipm_status".to_string(), false)];
+                    self.model_both_end(how, if e.status { &status } else { &[] }, e.runs_handlers(), None)
                 }
                 false => end.clone(),
             };
@@ -738,8 +947,14 @@ impl StandIns {
         s.push_str(&library::definitions(&self.open, self.either_order));
 
         s.push_str("\nvoid shipm_stubs_begin(void)\n{\n");
+        if self.are_handed_more() {
+            s.push_str(handed::MODEL_BEGIN);
+        }
         if looks {
             s.push_str("  int shipm_any_call;\n  shipm_watched = shipm_any_call;\n");
+            if !self.buffers.is_empty() {
+                s.push_str("  unsigned long shipm_any_place;\n  shipm_watched_byte = shipm_any_place;\n");
+            }
         }
         for f in self.answering().filter(|f| f.is_first()) {
             if let Some(t) = &f.answer {
@@ -769,6 +984,12 @@ impl StandIns {
             let _ =
                 writeln!(s, "  shipm_report_value(\"during.{name}.{g}\", (void *)&{g}{suffix}, sizeof {g}{suffix});");
         }
+        for (i, Buffer { label, cursor, .. }) in self.buffers.iter().enumerate() {
+            let _ = writeln!(s, "  shipm_report_buffer(\"during.{name}.{BEHIND}{label}\", {i});");
+            if *cursor {
+                let _ = writeln!(s, "  shipm_report_place(\"during.{name}.{AT}{label}\", {i});");
+            }
+        }
         if self.errno {
             let _ = writeln!(
                 s,
@@ -787,16 +1008,43 @@ impl StandIns {
             "\n/* shipm: stand-ins for code outside this version (generated): each reports its\n   \
              call and gives the counterexample's answer. */\n",
         );
+        if self.may_be_handed_more() {
+            s.push_str(handed::RUNTIME_DECLARATIONS);
+        }
+        if !self.buffers.is_empty() {
+            s.push_str("void shipm_report_buffer(const char *what, int k);\nvoid shipm_report_place(const char *what, int k);\n");
+        }
         for f in &self.functions {
             let name = &f.name;
             if f.never_returns() {
+                let mut handed = String::new();
+                for a in f.compared.iter().filter(|a| a.is_handed() || a.how == How::Float) {
+                    let j = a.position;
+                    if a.how == How::Float {
+                        let _ = writeln!(
+                            handed,
+                            "  shipm_report_float(\"during.{name}.{}d\", (const void *)&shipm_a{j}, sizeof shipm_a{j});",
+                            j + 1
+                        );
+                        continue;
+                    }
+                    let kind = if a.is_text() { "" } else { "m" };
+                    let what = format!("\"during.{name}.{}{kind}\", ", j + 1);
+                    handed.push_str(&match a.memory() {
+                        Some(memory) => memory.replay(j, &format!("shipm_report_memory({what}")),
+                        None => format!(
+                            "  shipm_report_text_of({what}(const char *)shipm_a{j}, {});\n",
+                            a.at_most(REPLAYED_CHARS)
+                        ),
+                    });
+                }
                 let numbers: String = f
                     .integers()
                     .map(|a| format!("  shipm_report_number((long long)shipm_a{});\n", a.position))
                     .collect();
                 let _ = writeln!(
                     s,
-                    "{} {name}({})\n{{\n{}{numbers}  shipm_report_no_return(\"{name}\");\n}}",
+                    "{} {name}({})\n{{\n{}{handed}{numbers}  shipm_report_no_return(\"{name}\");\n}}",
                     f.return_type,
                     f.params,
                     self.replay_look(name)
@@ -822,8 +1070,9 @@ impl StandIns {
                         writeln!(s, "  shipm_report_float_arg((const void *)&shipm_a{j}, sizeof shipm_a{j});")
                     }
                     How::Text { .. } => {
-                        writeln!(s, "  shipm_report_text_arg((const char *)shipm_a{j}, {});", a.most())
+                        writeln!(s, "  shipm_report_text_arg((const char *)shipm_a{j}, {});", a.at_most(REPLAYED_CHARS))
                     }
+                    How::Memory(ref memory) => write!(s, "{}", memory.replay(j, "shipm_report_memory_arg(")),
                 };
             }
             s.push_str("  shipm_report_call_end();\n");
@@ -847,6 +1096,9 @@ impl StandIns {
         }
 
         s.push_str("\nvoid shipm_stubs_begin(void)\n{\n");
+        if self.may_be_handed_more() {
+            s.push_str(&handed::replay_begin(&self.names, self.side));
+        }
         for f in self.answering().filter(|f| f.is_first() && f.answer.is_some()) {
             let name = &f.name;
             let _ =
@@ -855,6 +1107,44 @@ impl StandIns {
         s.push_str("}\n");
         s
     }
+}
+
+/// The part of a stand-in of the model that compares what it is handed. Each
+/// argument has a check of its own, whose name says which one it is; it holds
+/// while the calls themselves differ, which another check says.
+fn model_handed(f: &StandIn, id: usize) -> String {
+    let sights = f.sights();
+    if sights.is_empty() {
+        return String::new();
+    }
+    let name = &f.name;
+    let mut s = String::from("  if (shipm_order[shipm_side] == shipm_picked_first) {\n");
+    // What outside code may have written to is known by the call that got it.
+    // The arguments of one call are compared with each other too.
+    for a in &f.compared {
+        if a.memory().is_some_and(|m| !m.by_value) {
+            let j = a.position;
+            let _ = writeln!(
+                s,
+                "    if (shipm_picked_slot == {j})\n      shipm_first[shipm_side] = (const void *)shipm_a{j};"
+            );
+        }
+    }
+    s.push_str("  }\n  if (shipm_order[shipm_side] == shipm_picked) {\n    if (shipm_side == 0) {\n");
+    for (j, sight, _) in &sights {
+        let _ = writeln!(s, "      shipm_kept_{name}_{j} = {sight};");
+    }
+    let _ = writeln!(s, "    }} else if (shipm_picked < shipm_order[0] && shipm_order_fn[shipm_picked] == {id}) {{");
+    for (j, sight, same) in &sights {
+        let what = handed::argument(*j, &f.function);
+        let _ = writeln!(
+            s,
+            "      {{\n        struct shipm_sight shipm_was = shipm_kept_{name}_{j}, shipm_is = {sight};\n        \
+             __CPROVER_assert({same}, \"{ARGUMENT}{what}\");\n      }}"
+        );
+    }
+    s.push_str("    }\n  }\n");
+    s
 }
 
 /// The head of the stand-in for a failed `assert`.
@@ -928,6 +1218,11 @@ fn parameters(proto: &CFunction) -> String {
 
 /// The arguments of a call to `proto` that are compared.
 fn compared(proto: &CFunction, types: &Typedefs) -> Vec<Argument> {
+    // Two of them give the size of an element too: `fwrite(p, size, n, file)`.
+    let lengths = |position: usize| {
+        let after = proto.params.iter().skip(position + 1).take(2);
+        after.take_while(|p| length(p, types).is_some()).count()
+    };
     let argument = |(position, p): (usize, &CParam)| {
         let (c_type, how) = match types.classify(&p.type_text) {
             Kind::Int { c_type } => (c_type, How::Integer),
@@ -936,11 +1231,41 @@ fn compared(proto: &CFunction, types: &Typedefs) -> Vec<Argument> {
                 let length = proto.params.get(position + 1).and_then(|next| length(next, types));
                 (p.type_text.clone(), How::Text { length })
             }
-            _ => return None,
+            _ if p.type_text == "..." || types.is_argument_list(&p.type_text) => return None,
+            _ => (p.type_text.clone(), How::Memory(Memory::of(&p.type_text, lengths(position), types)?)),
         };
         Some(Argument { position, c_type, how })
     };
     proto.params.iter().enumerate().filter_map(argument).collect()
+}
+
+/// An argument of a function of `outside` that nothing can be said of: a
+/// number of a type that is not compared (`long double`).
+pub fn not_compared(outside: &[String], declared: &[CFunction], types: &Typedefs) -> Option<String> {
+    outside.iter().find_map(|name| {
+        let proto = declared.iter().find(|p| p.name == *name)?;
+        let seen: BTreeSet<usize> = compared(proto, types).iter().map(|a| a.position).collect();
+        let left = proto.params.iter().enumerate().find(|(position, p)| {
+            let is_none = p.type_text == "..." || matches!(types.classify(&p.type_text), Kind::Void);
+            !seen.contains(position) && !is_none && !types.is_argument_list(&p.type_text)
+        });
+        left.map(|(position, _)| {
+            format!("no difference found, but {} is not compared", handed::argument(position, name))
+        })
+    })
+}
+
+/// A replay program's `text`, with each of `functions` and the stand-in that
+/// answers for it under a name of its own. What reports the run is in the same
+/// program, and so is the sanitizers' library: they call `write` and `open` for
+/// themselves, and mean the C library's. No line moves.
+pub fn with_own_names(text: String, functions: &[&str], tag: &Tag) -> Result<String> {
+    if functions.is_empty() {
+        return Ok(text);
+    }
+    let own: Vec<String> = functions.iter().map(|name| tag.apply(&format!("shipm_outside_{name}"))).collect();
+    let renames: Vec<(&str, &str)> = functions.iter().copied().zip(own.iter().map(String::as_str)).collect();
+    Ok(Unit::parse(text)?.rename_all(&renames))
 }
 
 /// Whether `p`, right after a text, is that text's length: an integer named
@@ -1028,6 +1353,12 @@ fn model_text_reader(slots: usize) -> String {
             8 * k
         );
     }
-    s.push_str("}\n#pragma CPROVER check pop\n");
+    let _ = writeln!(
+        s,
+        "}}\n#pragma CPROVER check pop\n/* Whether no zero byte ended a text where its reading did. */\n\
+         _Bool shipm_text_goes_on(shipm_chars text, int size)\n{{\n  \
+         return size == {TEXT_CHARS} && (text >> {}) != 0;\n}}",
+        8 * (TEXT_CHARS - 1)
+    );
     s
 }

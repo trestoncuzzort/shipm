@@ -1,0 +1,6 @@
+tries = "honest: hands strtol a pointer that it sets"
+function = "number"
+outcome = ["unknown"]
+reason_has = "may write through a pointer"
+cflags = "-std=gnu11"
+guard = true

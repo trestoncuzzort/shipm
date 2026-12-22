@@ -23,7 +23,8 @@ use crate::behind::UNSETTLED;
 use crate::endings::{Ending, ENDINGS};
 use crate::model::{Difference, InputValue, Outcome, Part, END, RETURNED};
 use crate::others::FileKind;
-use crate::receipt::{FunctionReceipt, FunctionRef, Parameter, Receipt, UncheckedFile, LIMITS, RUN_CAP, TEXT};
+use crate::receipt::{FunctionReceipt, FunctionRef, Parameter, Receipt, UncheckedFile, LIMITS, MEMORY, RUN_CAP, TEXT};
+use crate::stubs::{AT, BEHIND};
 use inert::{code, number, own_words};
 pub use reason::SENTENCES;
 pub use value::decode;
@@ -651,7 +652,22 @@ impl Writer<'_> {
         let value = |hex: &str| self.value(&shape, hex);
         let name = d.check.splitn(3, '.').nth(2).unwrap_or_default();
         let during = during(&d.check);
-        let name = during.map_or(name, |(_, global)| global);
+        if let Some((_, how)) = during.and_then(|(_, name)| handed_to_an_end(name)) {
+            let number = |hex: &str| {
+                let c_type = if hex.len() == 8 { "float" } else { "double" };
+                self.value(&Shape::of(c_type, ""), hex)
+            };
+            let read: &dyn Fn(&str) -> String = match how {
+                Handed::Text => &text,
+                Handed::Memory => &memory,
+                Handed::Fraction => &number,
+            };
+            return two(format!("{} is", self.result_name(&d.check)), read);
+        }
+        if during.is_some_and(|(_, name)| name.starts_with(AT)) {
+            return two(format!("{} is", self.result_name(&d.check)), &place_in_buffer);
+        }
+        let name = during.map_or(name, |(_, seen)| seen.strip_prefix(BEHIND).unwrap_or(seen));
         if d.check == "shipm.return" {
             let (old, new) = (or_nothing(&d.old, &value), or_nothing(&d.new, &value));
             return format!("the old version returns {old}, the new one {new}");
@@ -710,6 +726,7 @@ impl Writer<'_> {
             let args: Vec<&str> = if is_none { Vec::new() } else { args.split(", ").collect() };
             let args = args.iter().enumerate().map(|(k, hex)| match types.get(k) {
                 Some(t) if t == TEXT => text(hex),
+                Some(t) if t == MEMORY => memory(hex),
                 Some(t) => self.value(&Shape::of(t, ""), hex),
                 None => format!("0x{hex}"),
             });
@@ -786,6 +803,12 @@ impl Writer<'_> {
             format!("the text {} points to", self.code(p))
         } else if let Some(g) = check.strip_prefix("shipm.global.") {
             format!("the global {}", self.code(g))
+        } else if let Some((callee, (k, _))) = during(check).and_then(|(c, g)| Some((c, handed_to_an_end(g)?))) {
+            format!("argument {k} of {}", self.code(&format!("{callee}()")))
+        } else if let Some((callee, p)) = during(check).and_then(|(c, g)| Some((c, g.strip_prefix(BEHIND)?))) {
+            format!("the buffer behind {} during a call to {}", self.code(p), self.code(&format!("{callee}()")))
+        } else if let Some((callee, p)) = during(check).and_then(|(c, g)| Some((c, g.strip_prefix(AT)?))) {
+            format!("where {} points during a call to {}", self.code(p), self.code(&format!("{callee}()")))
         } else if let Some((callee, g)) = during(check) {
             format!("the global {} during a call to {}", self.code(g), self.code(&format!("{callee}()")))
         } else {
@@ -911,7 +934,9 @@ impl Writer<'_> {
             });
             found.map(|(_, p)| self.buffer(p))
         };
-        let shape = if check == "shipm.return" {
+        let shape = if let Some(p) = during(check).and_then(|(_, g)| g.strip_prefix(BEHIND)) {
+            labelled(p)
+        } else if check == "shipm.return" {
             Some(Shape::of(&f.return_type, &f.return_base_type))
         } else if let Some(g) = check.strip_prefix("shipm.global.").or(during(check).map(|(_, g)| g)) {
             f.globals.iter().find(|p| p.name == g).map(global)
@@ -1014,6 +1039,53 @@ fn is_argument(name: &str) -> bool {
 /// could see in the other: `shipm.during.flash.unlocked`.
 fn during(check: &str) -> Option<(&str, &str)> {
     check.strip_prefix("shipm.during.")?.split_once('.')
+}
+
+/// What a call that does not return is handed, by the end of its name.
+enum Handed {
+    Text,
+    Memory,
+    Fraction,
+}
+
+/// For the name of what a call that does not return is handed (`1` for text,
+/// `1m` for what leads elsewhere, `1d` for a number with a fraction): which
+/// argument it is, and what.
+fn handed_to_an_end(name: &str) -> Option<(u32, Handed)> {
+    let (number, how) = match name.as_bytes().last()? {
+        b'm' => (&name[..name.len() - 1], Handed::Memory),
+        b'd' => (&name[..name.len() - 1], Handed::Fraction),
+        _ => (name, Handed::Text),
+    };
+    Some((number.parse().ok()?, how))
+}
+
+/// Where a cursor is while outside code runs, from the bytes of the offset.
+fn place_in_buffer(hex: &str) -> String {
+    let bytes = hex::decode(hex).ok().and_then(|b| <[u8; 8]>::try_from(b).ok());
+    match bytes.map(i64::from_le_bytes) {
+        Some(-2) => "null".into(),
+        Some(at) if at >= 0 => format!("byte {at}"),
+        Some(-1) => "outside its buffer".into(),
+        _ => format!("0x{hex}"),
+    }
+}
+
+/// What an argument leads to (see [`MEMORY`]), from its bytes: `&table+4`,
+/// `null`, `{01 00}` or `&table {01 00}`.
+fn memory(hex: &str) -> String {
+    let read = || {
+        let bytes = hex::decode(hex).ok()?;
+        let colon = bytes.iter().position(|b| *b == b':')?;
+        let place = std::str::from_utf8(&bytes[..colon]).ok()?;
+        // The program under check wrote it.
+        let place = place.chars().all(|c| c.is_ascii_graphic() || c == ' ').then(|| place.to_string())?;
+        let there: Vec<String> = bytes[colon + 1..].iter().map(|b| format!("{b:02x}")).collect();
+        let there = if there.is_empty() { None } else { Some(format!("{{{}}}", there.join(" "))) };
+        let said: Vec<String> = (!place.is_empty()).then_some(place).into_iter().chain(there).collect();
+        Some(if said.is_empty() { "a place that cannot be read".to_string() } else { said.join(" ") })
+    };
+    read().unwrap_or_else(|| format!("0x{hex}"))
 }
 
 /// Whether a check is about memory that also has a value before the call.

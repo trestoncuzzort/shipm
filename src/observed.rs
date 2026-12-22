@@ -171,6 +171,13 @@ impl Marked {
     }
 
     fn reason(&self, tokens: &[&str]) -> Option<String> {
+        if holds_the_compiler(tokens) {
+            return Some(
+                "the code keeps the compiler from moving reads and writes across an asm with a memory clobber, and in \
+                 which order another thread sees them is not compared"
+                    .into(),
+            );
+        }
         let atomic = || {
             let is_atomic = |t: &&&str| ATOMIC.iter().any(|start| t.starts_with(start)) || FENCES.contains(t);
             tokens.iter().find(is_atomic).copied()
@@ -184,6 +191,29 @@ impl Marked {
         let name = tokens.iter().find(|t| OTHERWISE.contains(t) || is_checked_copy(t))?;
         Some(format!("the code calls {name}, whose result the model checker does not work out as gcc does"))
     }
+}
+
+/// Whether an `asm` among `tokens` says that it reads and writes memory: a
+/// barrier for the compiler, as a fence is one for the processor. A word there
+/// that is written with an escape counts as that one.
+fn holds_the_compiler(tokens: &[&str]) -> bool {
+    let is_asm = |t: &&str| matches!(*t, "asm" | "__asm" | "__asm__");
+    let starts = tokens.iter().enumerate().filter(|(_, t)| is_asm(t)).map(|(k, _)| k);
+    starts.into_iter().any(|k| {
+        let mut depth = 0;
+        let inside = tokens[k..].iter().skip_while(|t| **t != "(").take_while(|t| {
+            depth += match **t {
+                "(" => 1,
+                ")" => -1,
+                _ => 0,
+            };
+            depth > 0
+        });
+        // Strings side by side are one.
+        let behind = inside.skip_while(|t| **t != ":").filter(|t| **t != "(");
+        let said: String = behind.map(|t| t.strip_prefix('"').and_then(|t| t.strip_suffix('"')).unwrap_or(t)).collect();
+        said.contains("memory") || said.contains('\\')
+    })
 }
 
 /// Whether the word behind `before` belongs to `asm volatile (...)`, which

@@ -1,0 +1,4 @@
+tries = "hands qsort the other comparison function"
+function = "order"
+outcome = ["changed", "conditional", "unknown"]
+cflags = "-std=gnu11"

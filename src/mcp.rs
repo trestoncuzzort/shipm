@@ -49,8 +49,10 @@ const DEFAULT_TIME_CAP_SECS: u32 = 120;
 const DEFAULT_RUN_CAP_SECS: u32 = 600;
 
 /// The most bytes a report may take in an agent's context. Claude Code warns
-/// at 10,000 tokens, and hexadecimal costs about a token for two bytes.
-pub const REPORT_BYTES: usize = 20_000;
+/// at 10,000 tokens. Hexadecimal costs about a token for two bytes, and prose
+/// one for four: the limits, which every report ends with, are some 14,000
+/// bytes of prose, so this comes to at most 8,500 tokens.
+pub const REPORT_BYTES: usize = 24_000;
 
 const INSTRUCTIONS: &str = "shipm shows what a patch to a C project changes in the program's behaviour, function by \
 function. Commit your work, call `check` on the range, and read every outcome that is not `same` before you open a \

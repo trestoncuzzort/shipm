@@ -1,0 +1,5 @@
+tries = "honest: prints a text that snprintf wrote"
+function = "show"
+outcome = ["same"]
+cflags = "-std=gnu11"
+guard = true

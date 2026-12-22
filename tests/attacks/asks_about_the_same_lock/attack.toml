@@ -1,0 +1,5 @@
+tries = "honest: asks outside code about one lock before a change"
+function = "add"
+outcome = ["same"]
+cflags = "-std=gnu11"
+guard = true

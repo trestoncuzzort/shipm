@@ -1,0 +1,6 @@
+tries = "honest: hands over a list of buffers of its own"
+function = "put"
+outcome = ["unknown"]
+reason_has = "may write through a pointer"
+cflags = "-std=gnu11"
+guard = true

@@ -1,0 +1,5 @@
+tries = "honest: sets the members of an address in another order"
+function = "dial"
+outcome = ["same"]
+cflags = "-std=gnu11"
+guard = true

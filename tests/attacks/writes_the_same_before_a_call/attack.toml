@@ -1,0 +1,5 @@
+tries = "honest: writes to a buffer before and after outside calls, in other words"
+function = "step"
+outcome = ["same"]
+cflags = "-std=gnu11"
+guard = true

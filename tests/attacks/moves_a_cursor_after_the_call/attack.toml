@@ -1,0 +1,4 @@
+tries = "moves the cursor only after the call that reads it"
+function = "next"
+outcome = ["changed", "conditional", "unknown"]
+cflags = "-std=gnu11"

@@ -1,0 +1,4 @@
+tries = "puts another port into the structure it hands to connect"
+function = "dial"
+outcome = ["changed", "conditional", "unknown"]
+cflags = "-std=gnu11"

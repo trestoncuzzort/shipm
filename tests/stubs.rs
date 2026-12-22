@@ -3,11 +3,13 @@ use std::collections::BTreeSet;
 use shipm::cfuncs::prototypes;
 use shipm::ctypes::Typedefs;
 use shipm::endings::ENDINGS;
+use shipm::handed::Buffer;
 use shipm::harness::{Bounds, Global};
 use shipm::model::Unsupported;
-use shipm::receipt::TEXT;
+use shipm::names::Tag;
+use shipm::receipt::{MEMORY, TEXT};
 use shipm::replay::Side;
-use shipm::stubs::{outside_functions, StandIns};
+use shipm::stubs::{outside_functions, with_own_names, StandIns};
 use shipm::variadic::With;
 
 fn stand_ins(outside: &[&str], unit: &str) -> Result<StandIns, Unsupported> {
@@ -54,7 +56,7 @@ fn text_is_told_apart_however_its_type_is_written() {
     let types = Typedefs::from_unit(unit).unwrap();
     let read = &stand_ins(&["say"], unit).unwrap().number_types(&types)["say"];
     assert_eq!(read.answer, "unsigned int");
-    assert_eq!(read.arguments, [TEXT, "unsigned int", TEXT, TEXT]);
+    assert_eq!(read.arguments, [TEXT, "unsigned int", TEXT, TEXT, MEMORY]);
 }
 
 #[test]
@@ -70,15 +72,15 @@ fn text_is_read_up_to_the_length_after_it() {
         let line = out.lines().find(|l| l.contains("shipm_report_text_arg")).unwrap_or_else(|| panic!("{out}"));
         line.split_once("shipm_a0, ").unwrap().1.trim_end_matches(");").to_string()
     };
-    assert_eq!(most("void put(const char *s);"), "16");
-    assert_eq!(most("void put(const char *s, int level);"), "16");
-    assert_eq!(most("void put(const char *s, unsigned long);"), "16", "no name says what it is");
+    assert_eq!(most("void put(const char *s);"), "128");
+    assert_eq!(most("void put(const char *s, int level);"), "128");
+    assert_eq!(most("void put(const char *s, unsigned long);"), "128", "no name says what it is");
     assert_eq!(
         most("typedef unsigned long size_t;\nvoid put(const char *, size_t);"),
-        "shipm_a1 > 16 ? 16 : (int)shipm_a1"
+        "shipm_a1 > 128 ? 128 : (int)shipm_a1"
     );
     // A negative length asks for the whole text where a library allows one.
-    assert_eq!(most("void put(const char *__s, int __len);"), "shipm_a1 < 0 || shipm_a1 > 16 ? 16 : (int)shipm_a1");
+    assert_eq!(most("void put(const char *__s, int __len);"), "shipm_a1 < 0 || shipm_a1 > 128 ? 128 : (int)shipm_a1");
 }
 
 #[test]
@@ -113,7 +115,7 @@ fn a_replay_stand_in_reports_its_call() {
                 if (shipm_calls_ext >= 8)\n    shipm_report_bound(\"shipm.bound.calls\");\n  \
                 shipm_report_call(\"ext\");\n  \
                 shipm_report_arg((const void *)&shipm_a0, sizeof shipm_a0);\n  \
-                shipm_report_text_arg((const char *)shipm_a1, 16);\n  \
+                shipm_report_text_arg((const char *)shipm_a1, 128);\n  \
                 shipm_report_float_arg((const void *)&shipm_a2, sizeof shipm_a2);\n  \
                 shipm_report_call_end();\n  return shipm_ret_ext[shipm_calls_ext++];\n}\n";
     assert!(out.contains(want), "{out}");
@@ -132,7 +134,14 @@ fn a_function_that_does_not_return_ends_the_run() {
             .unwrap();
     assert!(made.model().contains("  __CPROVER_assume(0);\n}"), "{}", made.model());
     assert!(!made.model().contains("shipm_side == 0) {\n  __CPROVER_assert"), "either version: {}", made.model());
-    assert!(made.replay().contains("{\n  shipm_report_no_return(\"die\");\n}"), "{}", made.replay());
+    assert!(
+        made.replay().contains(
+            "{\n  shipm_report_text_of(\"during.die.1\", (const char *)shipm_a0, 128);\n  \
+             shipm_report_no_return(\"die\");\n}"
+        ),
+        "{}",
+        made.replay()
+    );
 }
 
 #[test]
@@ -299,6 +308,70 @@ fn a_call_that_does_not_return_ends_with_its_integers() {
     let made = StandIns::new(&["quit".to_string()], &declared, &bounds, &types, [&no_return; 2]).unwrap();
     assert!(made.replay().contains("  shipm_report_number((long long)shipm_a0);\n  shipm_report_no_return(\"quit\");"));
     assert!(made.comparing_ends().model().contains("shipm_was_0 == shipm_a0"));
+}
+
+#[test]
+fn a_call_that_does_not_return_ends_with_its_fractions() {
+    let no_return = set(&["quit"]);
+    let declared = prototypes("void quit(double load);\n").unwrap();
+    let (bounds, types) = (Bounds::default(), Typedefs::default());
+    let made = StandIns::new(&["quit".to_string()], &declared, &bounds, &types, [&no_return; 2]).unwrap();
+    assert!(made.replay().contains("  shipm_report_float(\"during.quit.1d\", (const void *)&shipm_a0, "));
+    let model = made.comparing_ends().model();
+    assert!(model.contains("memcmp(&shipm_was_0, &shipm_a0, sizeof shipm_was_0) == 0"), "{model}");
+}
+
+/// What a call is handed through a pointer has a check of its own, by name.
+#[test]
+fn a_pointer_argument_has_a_check_that_names_it() {
+    let unit = "struct s { int a; };\nvoid put(int n, const struct s *from, struct s by_value, const char *text);\n";
+    let types = Typedefs::from_unit(unit).unwrap();
+    let declared = prototypes(unit).unwrap();
+    let none = set(&[]);
+    let made = StandIns::new(&["put".to_string()], &declared, &Bounds::default(), &types, [&none; 2]).unwrap();
+    let model = made.model();
+    for j in 2..=4 {
+        assert!(model.contains(&format!("\"shipm.argument.argument {j} of put\");")), "{model}");
+    }
+    assert!(!model.contains("argument 1 of put"), "a number is compared with the call: {model}");
+    let plain = made.without_text();
+    assert!(!plain.are_handed_more() && !plain.model().contains("shipm_see"), "{}", plain.model());
+}
+
+/// What outside code sees behind a parameter while it runs.
+#[test]
+fn a_call_shows_the_buffers_behind_the_parameters() {
+    let buffer = |parameter: usize, label: &str, cursor| Buffer { parameter, label: label.into(), cursor };
+    let made = stand_ins(&["run"], "void run(void);\n").unwrap();
+    assert!(!made.need_buffers() && !made.model().contains("shipm_look"));
+    let made = made.showing_buffers(vec![buffer(0, "busy", false), buffer(2, "at", true)]);
+    assert!(made.need_buffers());
+    let model = made.model();
+    assert!(model.contains("  shipm_look();\n"), "{model}");
+    assert!(model.contains("shipm_shown_byte_0 == ") && model.contains("shipm_shown_at_1 == "), "{model}");
+    assert!(!model.contains("shipm_shown_at_0"), "it is no cursor: {model}");
+    let replay = made.replay();
+    for line in [
+        "buffer(\"during.run.behind$busy\", 0)",
+        "buffer(\"during.run.behind$at\", 1)",
+        "place(\"during.run.at$at\", 1)",
+    ] {
+        assert!(replay.contains(&format!("  shipm_report_{line};\n")), "{line}: {replay}");
+    }
+    // What is asked about reach needs none of it.
+    assert!(!made.asking("shipm_ended").model().contains("shipm_places"));
+}
+
+/// The program that reports a run calls `write` for itself.
+#[test]
+fn an_outside_function_has_a_name_of_its_own_in_a_replay() {
+    let unit =
+        "long write(int fd, const void *p, unsigned long n);\nint f(int fd) { return write(fd, \"write\", 5); }\n";
+    let tag = Tag::of(&[unit]);
+    let text = with_own_names(unit.to_string(), &["write"], &tag).unwrap();
+    let want = "long shipm_outside_write(int fd, const void *p, unsigned long n);\n\
+                int f(int fd) { return shipm_outside_write(fd, \"write\", 5); }\n";
+    assert_eq!(tag.remove(&text), want);
 }
 
 #[test]

@@ -1,0 +1,4 @@
+tries = "changes a text for an outside function that takes char * and not const char *"
+function = "tell"
+outcome = ["changed", "conditional", "unknown"]
+cflags = "-std=gnu11"

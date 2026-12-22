@@ -1,0 +1,4 @@
+tries = "relies on a start of the text that the check always puts at or after the cursor"
+function = "at_start"
+outcome = ["changed", "conditional", "unknown"]
+cflags = "-std=gnu11"

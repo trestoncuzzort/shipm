@@ -11,6 +11,7 @@
 use anyhow::Result;
 
 use crate::cbmc::{CbmcResult, Property, Status};
+use crate::handed::ARGUMENT;
 use crate::model::{InputValue, Outcome};
 use crate::rename::OLD_SUFFIX;
 use crate::replay::{differences, ended, own_names, End, ReplayRun, Side, LAYOUTS};
@@ -99,6 +100,15 @@ pub fn decide(cbmc: &CbmcResult, replays: &[Replay], crash_doubt: Option<&str>) 
         let name = &p.description[UNSEEN.len()..];
         return Outcome::Unknown {
             reason: format!("both versions can point {name} at something outside every buffer, which is not compared"),
+        };
+    }
+    let handed = |p: &&Property| p.failed() && p.description.starts_with(ARGUMENT);
+    if let Some(p) = props.iter().copied().find(handed) {
+        let name = &p.description[ARGUMENT.len()..];
+        return Outcome::Unknown {
+            reason: format!(
+                "{name} may lead to something else in the new version, and no replay shows whether it does"
+            ),
         };
     }
     if let Some(p) = not_reproduced.filter(|p| !p.wrote.is_empty()) {

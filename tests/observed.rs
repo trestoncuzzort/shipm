@@ -35,7 +35,7 @@ fn a_volatile_object_is_seen_however_it_is_reached() {
 fn code_that_reaches_none_is_left_alone() {
     for text in [
         "volatile int pin;\nvoid g(void) { pin = 1; }\nint f(int x) { return x; }",
-        "int f(int x) { __asm__ __volatile__(\"\" : : : \"memory\"); return x; }",
+        "int f(int x) { __asm__ __volatile__(\"\" : : \"r\"(x) : \"cc\"); return x; }",
         "int f(int x) { asm inline volatile(\"\"); return x; }",
         "volatile int pin;\nstruct s { int pin; };\nint f(struct s *a, struct s b) { return a->pin + b.pin; }",
         "struct port { volatile int b; };\nint f(int port) { return port; }",
@@ -44,6 +44,15 @@ fn code_that_reaches_none_is_left_alone() {
     ] {
         assert_eq!(why(text), None, "{text}");
     }
+}
+
+#[test]
+fn a_barrier_for_the_compiler_is_named() {
+    for clobber in [r#""memory""#, r#""cc", "memory""#, r#""mem" "ory""#, r#""\x6demory""#] {
+        let said = why(&format!("void f(void) {{ __asm__ volatile(\"\" : : : {clobber}); }}"));
+        assert!(said.is_some_and(|s| s.contains("a memory clobber")), "{clobber}");
+    }
+    assert_eq!(why("int memory; void f(int x) { __asm__(\"\" : \"+r\"(x)); memory = x; }"), None);
 }
 
 #[test]

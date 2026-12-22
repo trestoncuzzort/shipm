@@ -1,0 +1,4 @@
+tries = "hands over a null pointer where the old version handed a limit"
+function = "prepare"
+outcome = ["changed", "conditional", "unknown"]
+cflags = "-std=gnu11"

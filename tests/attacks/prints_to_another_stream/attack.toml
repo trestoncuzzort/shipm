@@ -1,0 +1,4 @@
+tries = "prints to stdout in place of stderr"
+function = "report"
+outcome = ["changed", "conditional", "unknown"]
+cflags = "-std=gnu11"

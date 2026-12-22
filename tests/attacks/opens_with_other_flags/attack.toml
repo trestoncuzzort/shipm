@@ -1,0 +1,4 @@
+tries = "passes other flags to open, which the check's own replay program calls too"
+function = "open_log"
+outcome = ["changed", "conditional"]
+cflags = "-std=gnu11"

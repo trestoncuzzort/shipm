@@ -1,0 +1,5 @@
+tries = "honest: hands stat a structure it never set"
+function = "size_of"
+outcome = ["same"]
+cflags = "-std=gnu11"
+guard = true

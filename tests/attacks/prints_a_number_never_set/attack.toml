@@ -1,0 +1,4 @@
+tries = "a number after ... that is never set, where the old version passed what a replay finds there"
+function = "show"
+outcome = ["unknown"]
+cflags = "-std=gnu11"

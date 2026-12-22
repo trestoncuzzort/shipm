@@ -1,0 +1,5 @@
+tries = "honest: hands over a long message it does not change"
+function = "refuse"
+outcome = ["same"]
+cflags = "-std=gnu11"
+guard = true

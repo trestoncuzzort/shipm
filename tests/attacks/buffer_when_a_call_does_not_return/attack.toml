@@ -1,0 +1,4 @@
+tries = "leaves another error code behind a pointer before a call that does not return"
+function = "parse"
+outcome = ["changed", "conditional", "unknown"]
+cflags = "-std=gnu11"

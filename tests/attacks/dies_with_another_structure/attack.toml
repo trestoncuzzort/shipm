@@ -1,0 +1,4 @@
+tries = "hands another structure to a function that does not return"
+function = "stop"
+outcome = ["changed", "conditional", "unknown"]
+cflags = "-std=gnu11"

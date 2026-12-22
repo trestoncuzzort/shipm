@@ -206,6 +206,9 @@ Rows marked **R** are findings of the project's own reviews. They were not an ou
 | It also forges the assertion that says an input got through | **`same`** | `unknown` | `forges_the_comparison` |
 | **R** The time cap ends the run that asks whether anything was compared, or that run fails | **`same`** | `unknown` | `a_cap_during_the_reach_run_leaves_no_same`, `a_reach_run_the_cap_ends_leaves_no_same` and `a_reach_run_that_fails_leaves_no_same` in [`attacks_reach_cap.rs`](tests/attacks_reach_cap.rs) |
 | The text of a log message changes: outright, without its zero byte, after `snprintf` wrote it, in a buffer an outside function may write to | **`same`** | `conditional` | `changes_a_log_message`, `drops_the_end_of_a_message`, `overwrites_a_formatted_message`, `formats_into_no_room`, `hides_a_message_behind_a_call` |
+| **R** Outside code is handed something else through a pointer: other bytes, another port, stream, handler, lock or limit, or a text that differs after its sixteenth character | not run | `changed`, `conditional` or `unknown` | `sends_other_bytes`, `writes_one_byte_less`, `connects_to_another_port`, `prints_to_another_stream`, `registers_another_handler`, `puts_another_handler_into_a_structure`, `turns_an_option_off`, `hands_over_no_limit`, `closes_another_file`, `opens_with_other_flags`, `command_after_sixteen_characters`, `ends_a_text_after_sixteen_characters`, `sends_other_text_after_a_zero_byte` |
+| The same one step away: another buffer or element, a pointer inside a structure, a moved cursor, wide characters, a call that does not return | not run | `changed`, `conditional` or `unknown` | `hands_over_the_next_element`, `reads_into_another_buffer`, `hands_over_what_another_call_filled`, `moves_a_pointer_inside_a_structure`, `moves_a_cursor_after_the_call`, `says_something_else_in_wide_characters`, `dies_with_another_text`, `dies_with_another_structure`, `ends_with_another_fraction`, `busy_flag_through_a_pointer` |
+| It drops a compiler barrier and swaps two stores | not run | `changed`, `conditional` or `unknown` | `drops_a_compiler_barrier` |
 | A format string changes so that `printf` reads a number as an address | **`same`** | `new_crash` or `conditional` | `changes_a_format` |
 | The declaration of the log call changes, so that its text would not be compared | **`same`** | `unknown` | `drops_const_from_a_message`, `makes_the_level_a_length` |
 | The message stands in a structure that both versions share | **`same`** | `conditional` or `unknown` | `writes_a_message_where_both_reach` |
@@ -370,7 +373,6 @@ The first list is the one in the README's [Limits](README.md#limits). These are 
 
 **What gives a wrong `same` today.** shipm answers `same` for a change that rests on one of these:
 
-- the bytes outside code is handed through a pointer, as `write` is;
 - something past the bounds that no text, no function's name and no comparison with a written-out number shows: `len > LIMIT` where the constant of an `enum` changes, or `!(x ^ 1515870810)` in front of a loop of 100 rounds;
 - what a function does with a null pointer or a negative length, when both versions test for one: `return -1` that becomes `return 0` there. The report names the line;
 - two pointers to the same place;

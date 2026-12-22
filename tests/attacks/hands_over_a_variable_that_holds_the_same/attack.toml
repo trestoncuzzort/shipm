@@ -1,0 +1,4 @@
+tries = "hands over another variable that holds the same"
+function = "reset"
+outcome = ["changed", "conditional", "unknown"]
+cflags = "-std=gnu11"

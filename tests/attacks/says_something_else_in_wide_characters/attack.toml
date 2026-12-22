@@ -1,0 +1,4 @@
+tries = "changes a text of wide characters"
+function = "tell"
+outcome = ["changed", "conditional", "unknown"]
+cflags = "-std=gnu11"

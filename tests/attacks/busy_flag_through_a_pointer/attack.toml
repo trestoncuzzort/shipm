@@ -1,0 +1,4 @@
+tries = "drops the flag that outside code reads during the call, in memory both can see"
+function = "flush"
+outcome = ["changed", "conditional", "unknown"]
+cflags = "-std=gnu11"

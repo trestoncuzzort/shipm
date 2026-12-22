@@ -273,7 +273,7 @@ These eight cases are three fixes shipm was developed on (in libuv, msgpack-c an
 - A changed build file or `.gitattributes` is named, but both versions are read with the flags the check was given. Any other changed file is counted and not read, even when C code includes it.
 - Global variables start from any value, so an input can start from a state the program never reaches. The report says which values shipm chose. A change to a variable's first value alone is `unknown`.
 - Each pointer parameter has its own buffer of 8 elements and is never NULL. A parameter that is named like a length in both versions (`n`, `len`, `buf_size`) is tried from 0 to 8, and never as negative.
-- Stand-ins for outside code return any value, the same to both versions. That outside code writes behind a `const`, or into memory that no call was handed, is not considered. A text that goes to outside code is compared by its first 16 characters. What other pointers lead to is not compared.
+- Stand-ins for outside code return any value, the same to both versions. That outside code writes behind a `const`, or into memory that no call was handed, is not considered. What a pointer given to outside code leads to is compared: a text up to its zero byte, anything else by what it points into, how far, and the bytes there, of which a replay shows 128 at most; a pointer among those bytes is followed once. Of a text that `snprintf` and the like wrote, only which call wrote it and where the argument starts are compared.
 - One call is compared, not a series. A function that may change a `static` local variable is `unknown`.
 - When both versions end the program (`exit`, `abort`, `die()`), the way it ends, the exit status, the calls before it and the global variables are compared. What buffers hold then is not, and neither is a text handed to `die()`.
 - What another thread or a signal handler sees while the function runs is not looked at.
@@ -284,7 +284,6 @@ These eight cases are three fixes shipm was developed on (in libuv, msgpack-c an
 
 **What gives a wrong `same` today.** shipm answers `same` for a change that rests on one of these:
 
-- the bytes outside code is handed through a pointer, as `write` is;
 - something past the bounds that no text, no function's name and no comparison with a written-out number shows: `len > LIMIT` where the constant of an `enum` changes, or `!(x ^ 1515870810)` in front of a loop of 100 rounds;
 - what a function does with a null pointer or a negative length, when both versions test for one: `return -1` that becomes `return 0` there. The report names the line;
 - two pointers to the same place;
@@ -301,7 +300,7 @@ Each way that was found and closed is a test: [`tests/attacks`](tests/attacks) h
 **What an honest project pays.** Some rules that keep a wrong `same` out also cost right ones. When shipm finds no difference, these are `unknown` even though nothing is wrong:
 
 - a function that keeps a count or a "told you once" flag in a `static` variable;
-- a function that reaches a `volatile` or an atomic variable;
+- a function that reaches a `volatile` or an atomic variable, or an `asm` statement that clobbers memory;
 - a function that other files see differently though no code in it changed, or that uses something they do: a type, visibility, thread storage, a label, `restrict`, `may_alias`, or `static` where another file that git tracks names it. A changed layout of a structure behind a pointer counts. Of 342 functions in 666 commits of libuv and c-ares, 15 more lost their answer to this, nine of them for such a structure;
 - a function that uses `_Generic`, `__builtin_constant_p` on something that is no constant, a `?:` inside `typeof` or `sizeof` that decides the type, `[0 ... 7] = x` in an initializer, or `'\e'`;
 - a function that uses a vector, or computes with a bit-field wider than an `int`. None of 415 functions in libuv and c-ares lost its answer to the comparison of types;
@@ -324,7 +323,7 @@ These are `unknown` in any case:
 - code that includes a tracked file that is changed in your checkout, by the build or by you. The exception is a header that both versions and your checkout's commit hold alike, that lies beside the compared file or where the build looks for headers, when the pull request changes no build file and no template of it: then the changed one is read for both versions;
 - a build that reads a header through a link out of the checkout, other than into `/usr`.
 
-The rules cost time as well: about 20 % more where a function writes a global variable, 0.1 to 0.6 seconds of processor time to compare the types of one function, and 4 to 8 % for keeping a check's tools within 5 GB. The real runs behind a `same` cost the most: on 15 small functions they took the processor time of a check from 19 to 44 seconds.
+The rules cost time as well: about 20 % more where a function writes a global variable, 0.1 to 0.6 seconds of processor time to compare the types of one function, and 4 to 8 % for keeping a check's tools within 5 GB. Comparing what outside calls are handed took 10 to 69 % more processor time on three functions of libuv. The real runs behind a `same` cost the most: on 15 small functions they took the processor time of a check from 19 to 44 seconds.
 
 **What else gives `unknown`, or less than it should.** These are known defects and missing parts:
 

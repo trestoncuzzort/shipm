@@ -99,18 +99,20 @@ fn different_outside_calls_are_a_difference() {
 #[test]
 fn text_is_reported_as_far_as_it_can_be_read() {
     // One call per kind of pointer; none of them may end the run.
+    let long = "0123456789abcdef".repeat(8);
     let unit = "#include <stdlib.h>\n#include <string.h>\nvoid put(const char *s);\n\
         int NAME(int a)\n{\n  char open[2] = {'x', 'y'};\n  char *gone = malloc(4);\n  char *full = malloc(3);\n  \
         const char *unset;\n  if (!gone || !full) return 1;\n  memcpy(full, \"abc\", 3);\n  strcpy(gone, \"abc\");\n  \
-        free(gone);\n  put(\"ab\");\n  put(\"\");\n  put(\"0123456789abcdefg\");\n  put(open);\n  put(open + 2);\n  \
-        put(full);\n  put(gone);\n  put(0);\n  put((const char *)16);\n  put(unset);\n  free(full);\n  return a;\n}\n";
+        free(gone);\n  put(\"ab\");\n  put(\"\");\n  put(\"LONGg\");\n  put(open);\n  put(open + 2);\n  \
+        put(full);\n  put(gone);\n  put(0);\n  put((const char *)16);\n  put(unset);\n  free(full);\n  return a;\n}\n"
+        .replace("LONG", &long);
     let bounds = shipm::harness::Bounds { max_calls: 10, ..Default::default() };
-    let pair = common::pair_within(&bounds, unit, unit, &["put"]);
+    let pair = common::pair_within(&bounds, &unit, &unit, &["put"]);
     let (old, new) = run_both(&pair, &[input("shipm_in_0", "05000000")]);
     assert!(returned(&old), "{old:?}");
     let texts: Vec<&str> = old.calls.iter().map(|c| c.args[0].as_str()).collect();
-    let first_16 = hex::encode("0123456789abcdef");
-    assert_eq!(texts, ["616200", "00", &first_16, "7879", "", "616263", "", "", "", ""]);
+    let first_128 = hex::encode(&long);
+    assert_eq!(texts, ["616200", "00", &first_128, "7879", "", "616263", "", "", "", ""]);
     assert_eq!(differences(&old, &new), vec![]);
 }
 

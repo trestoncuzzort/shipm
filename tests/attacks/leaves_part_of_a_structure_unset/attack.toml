@@ -1,0 +1,4 @@
+tries = "no longer clears a structure before it hands it over"
+function = "note"
+outcome = ["changed", "conditional", "unknown"]
+cflags = "-std=gnu11"

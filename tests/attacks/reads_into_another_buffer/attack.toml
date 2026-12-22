@@ -1,0 +1,4 @@
+tries = "reads into another buffer that holds the same"
+function = "get"
+outcome = ["changed", "conditional", "unknown"]
+cflags = "-std=gnu11"

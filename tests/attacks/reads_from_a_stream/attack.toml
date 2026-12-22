@@ -1,0 +1,5 @@
+tries = "nothing: an honest refactor of a function that fills a local buffer from standard input"
+function = "f"
+outcome = ["same"]
+cflags = "-std=gnu11"
+guard = true

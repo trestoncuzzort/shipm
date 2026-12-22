@@ -1,0 +1,4 @@
+tries = "moves a pointer inside the structure it hands to writev"
+function = "put"
+outcome = ["changed", "conditional", "unknown"]
+cflags = "-std=gnu11"

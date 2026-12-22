@@ -1,0 +1,4 @@
+tries = "writes one byte less with write, which the check's own replay program calls too"
+function = "put"
+outcome = ["changed", "conditional"]
+cflags = "-std=gnu11"

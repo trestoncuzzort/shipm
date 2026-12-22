@@ -1,0 +1,5 @@
+tries = "honest: hands over the address of a member and sets the next one later"
+function = "note"
+outcome = ["same"]
+cflags = "-std=gnu11"
+guard = true

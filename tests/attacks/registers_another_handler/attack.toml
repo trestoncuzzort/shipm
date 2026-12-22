@@ -1,0 +1,4 @@
+tries = "hands atexit another function of the file"
+function = "plan"
+outcome = ["changed", "conditional", "unknown"]
+cflags = "-std=gnu11"

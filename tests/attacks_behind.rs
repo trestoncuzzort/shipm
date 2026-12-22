@@ -58,6 +58,7 @@ fn known(pair: &common::Pair) -> Known {
         target: "f".into(),
         stand_ins: BTreeSet::new(),
         harness_calls: harness::LIBRARY_CALLS.iter().map(|n| n.to_string()).collect(),
+        harness_names: BTreeSet::new(),
         old_assumes: false,
         old_pure: BTreeSet::new(),
         new_pure: BTreeSet::new(),

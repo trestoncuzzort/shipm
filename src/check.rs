@@ -43,6 +43,7 @@ use crate::facts::outside::{self, Difference, Outside};
 use crate::facts::{self, promises, Model};
 use crate::flags::{another_compiler, Flags};
 use crate::git::{ChangedFile, CheckoutFiles, Repo, Sources, TempWorktree};
+use crate::handed::{self, Names as Handed};
 use crate::harness::{self, Bounds, Global, Plan};
 use crate::library::{self, Uses};
 use crate::model::{
@@ -781,22 +782,38 @@ fn replay_caps(left: &(dyn Fn() -> Duration + Sync)) -> (Duration, Duration) {
 
 /// One run of the search: the inputs its harness tries, the stand-ins it has,
 /// and whether every call is as the version wrote it, not one of a stand-in
-/// for what it hands over.
+/// for what it hands over (see [`Wording`]).
 ///
 /// The last run is the wide one, which `same` needs. Whatever else a `same`
 /// has to cover goes into that one: into its harness for more inputs, into its
 /// stand-ins for what outside code does.
 #[derive(Clone, PartialEq)]
 struct Try {
-    as_written: bool,
+    texts: Wording,
     /// It looks at every input that passes a bound; the run about how both
     /// versions end leaves those to the ones before it.
     full: bool,
+    /// The try before found no fault in the same code within the same bounds: no
+    /// check of the code itself can fail.
+    settled: bool,
     harness: Rc<str>,
     stand_ins: String,
     /// The same stand-ins for the other texts, in which the search behind a
     /// shared crash goes on.
     behind: String,
+}
+
+/// Which texts of the two versions a [`Try`] is about.
+#[derive(Clone, Copy, PartialEq)]
+struct Wording {
+    /// The calls are as the version wrote them.
+    as_written: bool,
+    /// Variables a version never sets are filled (see [`handed::filled`]).
+    filled: bool,
+}
+
+impl Wording {
+    const AS_WRITTEN: Wording = Wording { as_written: true, filled: false };
 }
 
 impl Try {
@@ -1266,6 +1283,12 @@ impl Run<'_> {
         // and every variable it defines (plus the tracked globals) is renamed.
         let mut strip = vec![name];
         strip.extend(tracked.iter().copied());
+        // So does what a call may hand over the address of: it is told by its
+        // name (see `handed::objects`).
+        let taken = old_unit.functions_as_values(name);
+        let own_functions = old_unit.defined_functions();
+        strip.extend(reached.iter().filter(|g| old_defined.contains(*g)).map(String::as_str));
+        strip.extend(taken.iter().filter(|f| own_functions.contains(*f)).map(String::as_str));
         let mut renamed: BTreeSet<String> = old_defined.clone();
         renamed.extend(tracked.iter().map(|g| g.to_string()));
         let old_text = Unit::parse(old_unit.strip_static(&strip))?.with_suffix(&tag.apply(OLD_SUFFIX), &renamed);
@@ -1315,6 +1338,7 @@ impl Run<'_> {
             target: name.to_string(),
             stand_ins: BTreeSet::new(),
             harness_calls: harness::LIBRARY_CALLS.iter().map(|n| n.to_string()).collect(),
+            harness_names: BTreeSet::new(),
             old_assumes: false,
             old_pure: old.source.pure(),
             new_pure: new.source.pure(),
@@ -1342,7 +1366,7 @@ impl Run<'_> {
         let mut all_endings = old_endings.clone();
         all_endings.extend(new_endings.iter().filter(|e| !old_endings.contains(e)));
         let none = StandIns::none().with_assert(asserts).with_endings(all_endings.clone());
-        let mut linked = (true, format!("{}{}", new_plan.model(ends_runs), none.model()));
+        let mut linked = (Wording::AS_WRITTEN, format!("{}{}", new_plan.model(ends_runs), none.model()));
         // A call that hands over something after `...` has a name of its own
         // in it, so that it also shows the types of that. Where the names do
         // not compile the calls keep their own, and nothing is `same`.
@@ -1405,10 +1429,6 @@ impl Run<'_> {
             }
         }
         let ends_runs = ends_runs || !all_endings.is_empty();
-        let harness_text: Rc<str> = Rc::from(match has_constructors {
-            true => plan.clone().after_constructors().model(ends_runs),
-            false => plan.model(ends_runs),
-        });
         let outside = stubs::outside_functions(&undefined, &used);
         let library_models = stubs::library_models(&undefined, &used);
         let declared = [(old.prototypes.as_slice(), &old.types), (new.prototypes.as_slice(), types)];
@@ -1420,6 +1440,9 @@ impl Run<'_> {
                 "outside function {name} is declared differently in each version, so its calls cannot be compared"
             )));
         }
+        let uncompared = uncompared.or_else(|| {
+            declared.iter().find_map(|(prototypes, types)| stubs::not_compared(&outside, prototypes, types))
+        });
         if let Some(why) = audit::undeclared_arguments(&program, &outside, [&old.prototypes, &new.prototypes]) {
             return Ok(Compared::unknown(why));
         }
@@ -1440,11 +1463,18 @@ impl Run<'_> {
         let uses = Uses::of(old_unit, name)?.and(Uses::of(new_unit, name)?);
         let library = library::open(&undefined, uses);
         known.stand_ins.extend(library.names.iter().cloned());
+        let objects = handed::objects(name, (old_unit, &old.types), (new_unit, types), &outside, &tracked);
+        known.harness_names = objects.iter().flat_map(|o| o.in_both()).map(|name| tag.apply(name)).collect();
+        // A version that writes through no pointer leaves them as they were.
+        let shown_buffers = if changes.stores { plan.buffers() } else { Vec::new() };
+        let names = Handed { objects, buffers: plan.buffers() };
         let stand_ins = StandIns::new(&outside, &new.prototypes, bounds, types, declared).map(|all| {
             all.with_assert(asserts)
                 .with_endings(all_endings)
                 .showing(&shown, shows_errno, types)
                 .with_library(library, ends_runs)
+                .naming(names.clone())
+                .showing_buffers(shown_buffers.clone())
         });
         let with_more = |all: &StandIns| all.clone().with_more(calls.with(), &new.prototypes, types);
         let (plain_stand_ins, model_stand_ins) = match stand_ins.and_then(|all| Ok((with_more(&all)?, all))) {
@@ -1472,8 +1502,14 @@ impl Run<'_> {
                 let endings = if side == Side::Old { &old_endings } else { &new_endings };
                 let stand_ins = stand_ins(unit)?.with_assert(asserts).with_endings(endings.clone()).in_program_of(side);
                 let plan = plan.clone().with_errno(errno).from_afar(afar);
+                let plan = if stand_ins.may_be_handed_more() || !shown_buffers.is_empty() {
+                    plan.naming_buffers()
+                } else {
+                    plan
+                };
                 let generated = format!("{}{}", plan.replay(side), stand_ins.replay());
-                Ok(format!("{text}{}", tag.apply(&generated)))
+                let text = format!("{text}{}", tag.apply(&generated));
+                stubs::with_own_names(text, &stand_ins.functions(), &tag).map_err(|e| Unsupported(format!("{e:#}")))
             };
             Programs::new(
                 &self.tc,
@@ -1491,7 +1527,9 @@ impl Run<'_> {
                 let outside: Vec<String> = outside.iter().filter(|n| used.contains(*n)).cloned().collect();
                 let all = StandIns::new(&outside, &unit.prototypes, bounds, &unit.types, [&unit.no_return; 2])?
                     .with_more(calls.with(), &unit.prototypes, &unit.types)?
-                    .showing(&shown, shows_errno, &unit.types);
+                    .showing(&shown, shows_errno, &unit.types)
+                    .naming(names.clone())
+                    .showing_buffers(shown_buffers.clone());
                 Ok(if text { all } else { all.without_text() })
             })
         };
@@ -1529,12 +1567,35 @@ impl Run<'_> {
         // One link for each generated text, not for each bound.
         let mut hit = HitBounds::default();
         let typed = [old_model.clone(), new_model.clone()];
+        // A variable that a version never sets holds what the replay has there
+        // in the tries that compare what is handed over. `None` when there is
+        // no such variable.
+        let fill = |texts: &[String; 2]| -> Result<Option<[String; 2]>> {
+            let one = |text: &str, unit: &Unit, suffix: &str, types: &Typedefs| {
+                handed::filled(text, &unit.reachable(name).functions, &tag.apply(suffix), types, &tag)
+            };
+            let filled =
+                [one(&texts[0], old_unit, OLD_SUFFIX, &old.types)?, one(&texts[1], new_unit, NEW_SUFFIX, types)?];
+            let [old, new] = filled.each_ref().map(Option::is_some);
+            let or_as_is = |k: usize, filled: Option<String>| filled.unwrap_or_else(|| texts[k].clone());
+            let [was, is] = filled;
+            Ok((old || new).then(|| [or_as_is(0, was), or_as_is(1, is)]))
+        };
+        let filled = match model_stand_ins.may_be_handed_more() {
+            true => [fill(&as_written)?, fill(&typed)?],
+            false => [None, None],
+        };
+        let has_unset = filled.iter().any(Option::is_some);
         let mut search = |t: &Try| -> Outcome {
             let generated = t.generated();
-            let [was, is] = if t.as_written { &as_written } else { &typed };
-            if (t.as_written, &generated) != (linked.0, &linked.1) {
+            let own = if t.texts.as_written { &as_written } else { &typed };
+            let [was, is] = match &filled[!t.texts.as_written as usize] {
+                Some(filled) if t.texts.filled => filled,
+                _ => own,
+            };
+            if (t.texts, &generated) != (linked.0, &linked.1) {
                 match link([was, is], &generated, &known) {
-                    Ok(Ok(_)) => linked = (t.as_written, generated),
+                    Ok(Ok(_)) => linked = (t.texts, generated),
                     Ok(Err(reason)) => return Outcome::Unknown { reason },
                     Err(e) => return Outcome::Unknown { reason: format!("{e:#}") },
                 }
@@ -1545,7 +1606,8 @@ impl Run<'_> {
                     return time_cap();
                 }
                 let bounds_now = Bounds { unwind, ..*bounds };
-                let mut found = cbmc::run(&self.tc, &model_dir, &tag, &bounds_now, left())?;
+                let run = if t.settled { cbmc::run_settled } else { cbmc::run };
+                let mut found = run(&self.tc, &model_dir, &tag, &bounds_now, left())?;
                 if has_constructors && !found.timed_out && !found.take_started() {
                     return Ok(Outcome::Unknown { reason: NEVER_STARTED.into() });
                 }
@@ -1561,42 +1623,74 @@ impl Run<'_> {
             })
         };
         // One try after the other, each only when the one before found nothing:
-        // text is costlier to compare than a number and shows less, and so is
-        // what a call hands over after `...`, which can be most of what there
-        // is. The last one compares everything and has outside code write what
-        // it can reach, and `same` needs its answer. No replay shows such a
-        // write, so where the last one ends in nothing but that, everything is
-        // compared once more without them.
-        let named = model_stand_ins.without_more();
+        // what a pointer leads to is costlier to compare than a number and shows
+        // less, and so is what a call hands over after `...`, which can be most
+        // of what there is. The last one compares everything and has outside
+        // code write what it can reach, and `same` needs its answer. No replay
+        // shows such a write, so where the last one ends in nothing but that,
+        // everything is compared once more without them.
+        let without_more = model_stand_ins.without_more();
         let writing = match &open {
             Some(_) => model_stand_ins.clone(),
             None => model_stand_ins.writing(Writes::new(tracked_globals, errno), &written),
         };
+        let started = || if has_constructors { plan.clone().after_constructors() } else { plan.clone() };
+        let named = |stand_ins: &StandIns| match stand_ins.need_buffers() {
+            true => started().naming_buffers(),
+            false => started(),
+        };
+        let harness = |stand_ins: &StandIns| -> Rc<str> { named(stand_ins).model(ends_runs).into() };
+        // The text of `stand_ins`, and whether it is for the filled texts: a
+        // try that compares numbers alone looks at every value an unset
+        // variable can hold.
+        let text = |stand_ins: &StandIns| match has_unset && stand_ins.are_handed_more() {
+            true => (stand_ins.clone().in_filled().model(), true),
+            false => (stand_ins.model(), false),
+        };
         // The first two leave the calls as they are written: one stand-in for
         // `printf` costs less than one for each way it is called.
-        let plain = |stand_ins: StandIns, behind: StandIns| Try {
-            as_written: true,
-            full: true,
-            harness: harness_text.clone(),
-            stand_ins: stand_ins.model(),
-            behind: behind.model(),
+        let plain = |stand_ins: StandIns, behind: StandIns| {
+            let (text, filled) = text(&stand_ins);
+            Try {
+                texts: Wording { as_written: true, filled },
+                full: true,
+                // The try before it found no fault in the code.
+                settled: stand_ins.are_handed_more(),
+                harness: harness(&stand_ins),
+                stand_ins: text,
+                behind: behind.model(),
+            }
         };
         let all = |stand_ins: &StandIns| {
-            let text = stand_ins.model();
-            let (as_written, harness) = (calls.with().is_empty(), harness_text.clone());
-            Try { as_written, full: true, harness, behind: text.clone(), stand_ins: text }
+            let (text, filled) = text(stand_ins);
+            Try {
+                texts: Wording { as_written: calls.with().is_empty(), filled },
+                full: true,
+                settled: false,
+                harness: harness(stand_ins),
+                behind: stand_ins.model(),
+                stand_ins: text,
+            }
         };
         let without_writes = |wide: &Try, stand_ins: StandIns| {
-            let text = stand_ins.model();
-            writing.is_writing().then(|| Try { behind: text.clone(), stand_ins: text, ..wide.clone() })
+            let (text, _) = text(&stand_ins);
+            writing.is_writing().then(|| Try { behind: stand_ins.model(), stand_ins: text, ..wide.clone() })
         };
         let mut tries = vec![
-            plain(plain_stand_ins.without_text(), named.without_text()),
-            plain(plain_stand_ins.clone(), named),
-            all(&writing),
+            plain(plain_stand_ins.without_text(), without_more.without_text()),
+            plain(plain_stand_ins.clone(), without_more),
         ];
-        tries.dedup();
-        let still = without_writes(&all(&writing), model_stand_ins.clone()).filter(|t| !tries.contains(t));
+        // What a version does with a variable that neither it nor outside code
+        // set is looked at with the writes too, and with what a call hands over
+        // after `...`, before such variables are filled.
+        let is_first_unfilled = has_unset && (writing.is_writing() || !calls.with().is_empty());
+        if is_first_unfilled {
+            tries.push(all(&writing.without_text()));
+        }
+        tries.push(all(&writing));
+        tries.dedup_by(|b, a| Try { settled: a.settled, ..b.clone() } == *a);
+        let still = without_writes(&all(&writing), model_stand_ins.clone())
+            .filter(|t| !tries.iter().any(|other| Try { settled: t.settled, ..other.clone() } == *t));
         let mut tried = tries.remove(0);
         let mut outcome = search(&tried);
         while matches!(outcome, Outcome::Same { .. }) && !tries.is_empty() {
@@ -1604,7 +1698,8 @@ impl Run<'_> {
             outcome = search(&tried);
         }
         let shows = |found: &Outcome| !matches!(found, Outcome::Unknown { .. } | Outcome::Same { .. });
-        if let (Outcome::Unknown { .. }, true, Some(still)) = (&outcome, tries.is_empty(), still) {
+        let had_writes = tries.len() <= is_first_unfilled as usize;
+        if let (Outcome::Unknown { .. }, true, Some(still)) = (&outcome, had_writes, still) {
             let found = search(&still);
             if shows(&found) {
                 (outcome, tried) = (found, still);
@@ -1617,16 +1712,34 @@ impl Run<'_> {
             Version { unit: new_unit, endings: &new_endings, no_return: &new.no_return },
         ];
         let ends = versions.iter().all(|v| endings::can_end(name, v)).then(|| {
-            let harness = if has_constructors { plan.clone().after_constructors().ends() } else { plan.ends() };
-            Try { harness: harness.into(), full: false, ..all(&writing.clone().comparing_ends()) }
+            let at_ends = |stand_ins: StandIns| {
+                let stand_ins = stand_ins.comparing_ends();
+                Try { harness: named(&stand_ins).ends().into(), full: false, ..all(&stand_ins) }
+            };
+            let ends = at_ends(writing.clone());
+            (has_unset.then(|| at_ends(writing.without_text())).filter(|first| *first != ends), ends)
+        });
+        // The same without the writes, where they may be all that differs.
+        let ends_without_writes = |ends: &Try| without_writes(ends, model_stand_ins.clone().comparing_ends());
+        let ends = ends.map(|(first, ends)| {
+            if let (Outcome::Same { bounded, .. }, Some(first)) = (&outcome, &first) {
+                let bounded = *bounded;
+                outcome = match search(first) {
+                    Outcome::Same { bounded: cut, .. } => Outcome::Same { bounded: bounded || cut, reason: None },
+                    open @ Outcome::Unknown { .. } => {
+                        ends_without_writes(&ends).map(|t| search(&t)).filter(shows).unwrap_or(open)
+                    }
+                    found => found,
+                };
+            }
+            ends
         });
         if let (Outcome::Same { bounded, .. }, Some(ends)) = (&outcome, &ends) {
             let bounded = *bounded;
             outcome = match search(ends) {
                 Outcome::Same { bounded: cut, .. } => Outcome::Same { bounded: bounded || cut, reason: None },
                 open @ Outcome::Unknown { .. } => {
-                    let still = without_writes(ends, model_stand_ins.clone().comparing_ends());
-                    still.map(|t| search(&t)).filter(shows).unwrap_or(open)
+                    ends_without_writes(ends).map(|t| search(&t)).filter(shows).unwrap_or(open)
                 }
                 found => found,
             };
@@ -1677,6 +1790,19 @@ impl Run<'_> {
         }
         if let Some(why) = open {
             outcome = variadic::hold_back(outcome, why);
+        }
+        if found_nothing(&outcome) {
+            let starts = new_plan.ends_of_cursors().filter_map(|k| old_f.params.get(k)).find(|p| !is_end_name(&p.name));
+            let start = starts.map(|p| {
+                let name = if p.name.is_empty() { "the pointer after the cursor" } else { &p.name };
+                format!(
+                    "{name} is only tried as the end of the text the cursor before it goes through, never as its start"
+                )
+            });
+            let text = || handed::unseen(name, old_unit, new_unit).unwrap_or_else(|e| Some(format!("{e:#}")));
+            if let Some(why) = start.or_else(text) {
+                leave_open(&mut outcome, why);
+            }
         }
         if found_nothing(&outcome) {
             let open = self.open_order(name, [old, new], &model_dir, left());
@@ -2132,6 +2258,13 @@ fn found_nothing(outcome: &Outcome) -> bool {
         Outcome::BothMisbehave { reason, .. } => reason.as_deref() == Some(behind::NOTHING_ELSE),
         _ => false,
     }
+}
+
+/// Whether a parameter's name says that it is the end of a buffer.
+fn is_end_name(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name == "e"
+        || ["end", "lim", "last", "stop", "max", "eof", "tail", "bound", "until"].iter().any(|w| name.contains(w))
 }
 
 /// Takes back what [`found_nothing`] is about: `why` it is not known.

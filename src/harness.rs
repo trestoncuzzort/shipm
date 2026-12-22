@@ -18,6 +18,7 @@ use crate::ctypes::{
     declare, global_kind, global_type, is_length_name, is_unsigned, number_text, unqualified, GlobalKind, Kind,
     Typedefs,
 };
+use crate::handed::Buffer;
 use crate::model::{CFunction, Unsupported};
 use crate::names::{NEW_SUFFIX, OLD_SUFFIX};
 use crate::numbers::Numbers;
@@ -214,6 +215,8 @@ pub struct Plan {
     bounds: Bounds,
     after_constructors: bool,
     from_afar: bool,
+    /// Outside code is told the buffers by name (see [`crate::handed`]).
+    naming_buffers: bool,
 }
 
 impl Plan {
@@ -288,6 +291,7 @@ impl Plan {
             bounds: *bounds,
             after_constructors: false,
             from_afar: false,
+            naming_buffers: false,
         })
     }
 
@@ -303,6 +307,28 @@ impl Plan {
     /// works out nothing about either from the other.
     pub fn from_afar(self, afar: bool) -> Plan {
         Plan { from_afar: afar, ..self }
+    }
+
+    /// The same, and with the buffers told by name to what compares the
+    /// arguments of outside calls.
+    pub fn naming_buffers(self) -> Plan {
+        Plan { naming_buffers: true, ..self }
+    }
+
+    /// The buffers of the parameters, in the order `shipm_places` has them.
+    pub fn buffers(&self) -> Vec<Buffer> {
+        let of = |(k, arg): (usize, &Arg)| match arg {
+            Arg::Buffer { label, .. } => Some(Buffer { parameter: k, label: label.clone(), cursor: false }),
+            Arg::Cursor { label, .. } => Some(Buffer { parameter: k, label: label.clone(), cursor: true }),
+            _ => None,
+        };
+        self.args.iter().enumerate().filter_map(of).collect()
+    }
+
+    /// The parameters that are tried as the end of the buffer of the cursor
+    /// before them.
+    pub fn ends_of_cursors(&self) -> impl Iterator<Item = usize> + '_ {
+        self.args.iter().enumerate().filter(|(_, arg)| matches!(arg, Arg::End { .. })).map(|(k, _)| k)
     }
 
     /// The same, and with `errno` compared when `used`: it starts from one
@@ -365,6 +391,14 @@ impl Plan {
                 Arg::End { cursor } => format!("shipm_buf_{cursor}{buf_suffix} + shipm_end_{k}"),
             })
             .collect()
+    }
+
+    fn named_buffers(&self) -> Vec<Buffer> {
+        if self.naming_buffers {
+            self.buffers()
+        } else {
+            Vec::new()
+        }
     }
 
     /// The parameters with a buffer, but `k`: a cursor can end in one of
@@ -496,6 +530,9 @@ impl Plan {
         if self.args.iter().any(|a| matches!(a, Arg::Cursor { text: true, .. })) {
             s.push_str(&model_place_reader());
         }
+        if !self.named_buffers().is_empty() {
+            let _ = writeln!(s, "const void *shipm_places[2][{}];", 2 * self.named_buffers().len());
+        }
         s.push_str("/* 0 while the old copy runs, 1 while the new copy runs. */\nint shipm_side;\n");
         if ends {
             s.push_str("/* 1 while the copy that runs second runs. */\nint shipm_second;\n");
@@ -575,6 +612,14 @@ impl Plan {
         for Global { name, .. } in &self.tracked {
             let _ = writeln!(s, "  memcpy(&{name}{OLD_SUFFIX}, &shipm_init_{name}, sizeof {name});");
             let _ = writeln!(s, "  memcpy(&{name}, &shipm_init_{name}, sizeof {name});");
+        }
+        for (i, Buffer { parameter: k, cursor, .. }) in self.named_buffers().iter().enumerate() {
+            for (side, copy) in ["_old", ""].iter().enumerate() {
+                let _ = writeln!(s, "  shipm_places[{side}][{}] = shipm_buf_{k}{copy};", 2 * i);
+                if *cursor {
+                    let _ = writeln!(s, "  shipm_places[{side}][{}] = (const void *)&shipm_cur_{k}{copy};", 2 * i + 1);
+                }
+            }
         }
         if let Some((before, _)) = asking {
             s.push_str(before);
@@ -719,6 +764,10 @@ impl Plan {
             let _ = writeln!(s, "__typeof__({0}{suffix}) {0}{suffix};", g.name);
         }
 
+        if !self.named_buffers().is_empty() {
+            s.push_str("void shipm_name(const char *name, const void *p);\n");
+            s.push_str("void shipm_buffer(const void *p, unsigned long size, const void *cursor);\n");
+        }
         s.push_str("\nvoid shipm_harness(void)\n{\n");
         for (k, arg) in self.args.iter().enumerate() {
             match arg {
@@ -762,6 +811,14 @@ impl Plan {
         if self.from_afar {
             let function = format!("{}{function_suffix}", self.name);
             let _ = writeln!(s, "  __typeof__({function}) *volatile shipm_far = {function};");
+        }
+        for Buffer { parameter: k, label, cursor } in self.named_buffers() {
+            let own = if cursor { format!("(const void *)&shipm_cur_{k}") } else { "0".to_string() };
+            let _ = writeln!(s, "  shipm_name(\"{label}\", shipm_buf_{k});");
+            let _ = writeln!(s, "  shipm_buffer(shipm_buf_{k}, sizeof shipm_buf_{k}, {own});");
+            if cursor {
+                let _ = writeln!(s, "  shipm_name(\"{label} itself\", (const void *)&shipm_cur_{k});");
+            }
         }
         s.push_str("  shipm_stubs_begin();\n");
         // Right around the call: reading an input or reporting a result can

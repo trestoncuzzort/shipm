@@ -129,6 +129,8 @@ pub struct Typedefs {
 #[derive(Debug, Clone, Default)]
 struct Holds {
     pointer: bool,
+    /// Its last member is an array without a size.
+    open_ended: bool,
     inner: Vec<String>,
 }
 
@@ -168,6 +170,59 @@ impl Typedefs {
             seen.insert(key);
         }
         false
+    }
+
+    /// Whether a structure or union ends in an array without a size, itself or
+    /// in a member, or may: the unit does not define it.
+    pub fn is_open_ended(&self, c_type: &str) -> bool {
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut open = vec![unqualified(c_type)];
+        while let Some(key) = open.pop() {
+            match self.holds.get(&key) {
+                _ if seen.contains(&key) => continue,
+                Some(held) if held.open_ended => return true,
+                Some(held) => open.extend(held.inner.iter().cloned()),
+                None if !self.is_known_number(&key) => return true,
+                None => {}
+            }
+            seen.insert(key);
+        }
+        false
+    }
+
+    /// Whether an argument of this type is a pointer: to anything, by whatever
+    /// name, an array or a function that decays to one among them.
+    pub fn is_pointer(&self, type_text: &str) -> bool {
+        let Some((words, stars)) = split_type(type_text.trim()) else { return true };
+        match self.resolve(&words, 0) {
+            Some((_, added, _)) => stars + added > 0,
+            // A typedef of an array or a function.
+            None => true,
+        }
+    }
+
+    /// What a pointer type leads to, as C writes it without qualifiers, where
+    /// the text itself says so (`struct s *`, `char **`) or a typedef does.
+    pub fn pointee(&self, type_text: &str) -> Option<String> {
+        let (words, stars) = split_type(type_text.trim())?;
+        let (_, added, under) = self.resolve(&words, 0)?;
+        match stars {
+            0 if added == 1 => Some(under.join(" ")),
+            0 => None,
+            _ => Some(format!("{}{}", words.join(" "), " *".repeat(stars - 1))),
+        }
+    }
+
+    /// Whether the unit says what size the type `c_type` has.
+    pub fn has_size(&self, c_type: &str) -> bool {
+        let Some((words, stars)) = split_type(c_type) else { return false };
+        let Some((base, added, under)) = self.resolve(&words, 0) else { return false };
+        match base {
+            _ if stars + added > 0 => true,
+            Base::Int | Base::Float => under.first().is_none_or(|w| w != "enum"),
+            Base::Void => false,
+            Base::Other => self.holds.contains_key(&under.join(" ")),
+        }
     }
 
     /// [`Typedefs::holds_pointer`] for the structure or union with this tag,
@@ -574,7 +629,7 @@ fn collect_holds(tree: &Tree, src: &[u8], out: &mut HashMap<String, Holds>) {
                     let mut c = node.walk();
                     for d in node.children_by_field_name("declarator", &mut c) {
                         if let Some((name, _)) = typedef_declarator(d, src) {
-                            let held = Holds { pointer: base.pointer || has_pointer(d), inner: base.inner.clone() };
+                            let held = Holds { pointer: base.pointer || has_pointer(d), ..base.clone() };
                             out.entry(name).or_insert(held);
                         }
                     }
@@ -611,6 +666,8 @@ fn body_holds(body: Node, src: &[u8]) -> Holds {
             let mut c = field.walk();
             for d in field.children_by_field_name("declarator", &mut c) {
                 held.pointer |= has_pointer(d);
+                held.open_ended |= d.kind() == "array_declarator"
+                    && d.child_by_field_name("size").is_none_or(|size| node_text(size, src) == "0");
             }
         }
     }
@@ -622,7 +679,7 @@ fn body_holds(body: Node, src: &[u8]) -> Holds {
 fn type_holds(ty: Node, src: &[u8]) -> Holds {
     match written_out(ty) {
         Some(body) => body_holds(body, src),
-        None => Holds { pointer: false, inner: named_type(ty, src).into_iter().collect() },
+        None => Holds { inner: named_type(ty, src).into_iter().collect(), ..Holds::default() },
     }
 }
 

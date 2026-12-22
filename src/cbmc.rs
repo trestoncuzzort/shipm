@@ -235,6 +235,25 @@ pub fn run(tc: &Toolchain, workdir: &Path, tag: &Tag, bounds: &Bounds, timeout: 
     run_with(tc, workdir, tag, &flags(bounds), timeout)
 }
 
+/// [`run`] for a program whose own code [`run`] has found no fault in within the
+/// same bounds: only the assertions in the program's text are asked, and
+/// whether a bound was passed.
+pub fn run_settled(
+    tc: &Toolchain,
+    workdir: &Path,
+    tag: &Tag,
+    bounds: &Bounds,
+    timeout: Duration,
+) -> Result<CbmcResult> {
+    let mut flags = flags(bounds);
+    flags.retain(|flag| !flag.ends_with("-check"));
+    flags.push("--no-standard-checks".into());
+    // That turns this one off too.
+    flags.retain(|flag| flag != "--unwinding-assertions");
+    flags.push("--unwinding-assertions".into());
+    run_with(tc, workdir, tag, &flags, timeout)
+}
+
 /// [`run`] with [`reach_flags`]: an assertion fails when an input reaches it,
 /// and comes with that input.
 pub fn reached(tc: &Toolchain, workdir: &Path, tag: &Tag, bounds: &Bounds, timeout: Duration) -> Result<CbmcResult> {

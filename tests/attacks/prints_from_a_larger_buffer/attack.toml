@@ -1,0 +1,5 @@
+tries = "honest: gives a buffer that snprintf writes more room"
+function = "show"
+outcome = ["same"]
+cflags = "-std=gnu11"
+guard = true

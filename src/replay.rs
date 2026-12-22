@@ -279,7 +279,7 @@ fn bytes_differ(name: &str, was: &str, is: &str) -> Difference {
 
 /// The most calls a difference lists, and the most characters of one.
 const LISTED_CALLS: usize = 32;
-const CALL_CHARS: usize = 256;
+const CALL_CHARS: usize = 1024;
 
 fn calls_differ(was: &[Call], is: &[Call]) -> Difference {
     let whole = was.len().max(is.len()) <= LISTED_CALLS;

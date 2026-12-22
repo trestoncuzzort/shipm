@@ -1,0 +1,4 @@
+tries = "changes the tenth word in the list it hands to execv"
+function = "go"
+outcome = ["changed", "conditional", "unknown"]
+cflags = "-std=gnu11"

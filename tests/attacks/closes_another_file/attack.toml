@@ -1,0 +1,4 @@
+tries = "closes another file with close"
+function = "done"
+outcome = ["changed", "conditional"]
+cflags = "-std=gnu11"

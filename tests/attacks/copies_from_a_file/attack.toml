@@ -1,0 +1,5 @@
+tries = "honest: hands read a buffer of its own and copies it on"
+function = "copy"
+outcome = ["same"]
+cflags = "-std=gnu11"
+guard = true

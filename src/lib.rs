@@ -27,6 +27,7 @@ pub mod floats;
 pub mod generated;
 pub mod git;
 pub mod github;
+pub mod handed;
 pub mod harness;
 pub mod library;
 pub mod mcp;

@@ -1,0 +1,4 @@
+tries = "changes the text it hands to a function that does not return"
+function = "check"
+outcome = ["changed", "conditional", "unknown"]
+cflags = "-std=gnu11"

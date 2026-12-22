@@ -198,6 +198,24 @@ impl Unit {
             .map(|f| &self.text[f.span.start..f.span.end])
     }
 
+    /// The text of the initial value of every variable reachable from `root`.
+    pub fn initial_values(&self, root: &str) -> impl Iterator<Item = &str> {
+        let reach = self.reachable(root);
+        self.initial.iter().filter(move |(g, _)| reach.globals.contains(*g)).map(|(_, s)| &self.text[s.start..s.end])
+    }
+
+    /// The names [`Unit::names_used`] gives that are written at least once as
+    /// something else than `name(`: a function whose address is taken.
+    pub fn functions_as_values(&self, root: &str) -> BTreeSet<String> {
+        let reach = self.reachable(root);
+        // The name in a function's own head is followed by `(` too.
+        let functions = self.functions.iter().filter(|f| reach.functions.contains(&f.name)).map(|f| f.span);
+        let values = reach.globals.iter().filter_map(|g| self.initial.get(g)).copied();
+        let idents = functions.chain(values).flat_map(|span| self.idents_in(span));
+        let is_value = |ident: &&Span| !self.text[ident.end..].trim_start().starts_with('(');
+        idents.filter(|i| is_value(i)).map(|ident| self.text[ident.start..ident.end].to_string()).collect()
+    }
+
     /// The text of each definition of `name`.
     pub fn definitions<'a>(&'a self, name: &str) -> impl Iterator<Item = &'a str> {
         let named = self.by_name.get(name).into_iter().flatten().map(|i| &self.functions[*i]);

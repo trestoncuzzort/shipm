@@ -1,0 +1,4 @@
+tries = "drops the barrier that keeps two stores in order, and swaps them"
+function = "publish"
+outcome = ["changed", "conditional", "unknown"]
+cflags = "-std=gnu11"

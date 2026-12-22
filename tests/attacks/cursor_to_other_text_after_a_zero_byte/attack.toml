@@ -1,0 +1,4 @@
+tries = "changes what follows the zero byte of the text a cursor is left at"
+function = "defaults"
+outcome = ["changed", "conditional", "unknown"]
+cflags = "-std=gnu11"

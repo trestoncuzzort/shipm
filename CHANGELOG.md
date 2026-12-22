@@ -9,7 +9,7 @@ What is on `main` since milestone 1, for 0.2.0. 0.2.0 is not released. It will b
 - The GitHub Action, in two halves and three workflow files. One half checks a pull request without secrets or a token that can write; the other posts the result with `shipm comment`, as one comment, and treats the receipt as data that may be forged. It compares the target branch with the pull request merged into it, and takes an old result back when the pull request changes. A receipt counts only from a run that GitHub says was for this pull request, with the workflow files the target branch has now.
 - A release workflow that builds the program twice and publishes it from a version tag only when both builds give the same bytes, with the hash the Action pins. No hash is pinned yet.
 - `new_crash` covers every way a run ends: `exit`, `abort`, `__builtin_unreachable`, a call that does not return, and a version still running after 10 seconds where the other one ended.
-- `errno`, the text handed to outside code (its first 16 characters) and the numbers and texts after `...`, as in `printf("%u", x)`, are compared. So is what the global variables hold when outside code is called.
+- `errno`, what outside code is handed (numbers, texts, structures by their bytes, any other pointer by what it leads into, how far, and the bytes there) and the numbers and texts after `...`, as in `printf("%u", x)`, are compared, and so is what the buffers behind the parameters hold at each call. So is what the global variables hold when outside code is called.
 - Outside code may write into what it is handed, into global variables and `errno`. A function is `same` only when that makes no difference; a changed test of what `stat` filled in is `unknown`.
 - When both versions end the program, the way it ends, the exit status, the calls before it and the global variables are compared.
 - Before a `same`, gcc and CBMC are asked for the size, sign and layout of every type the function uses. CBMC is told what gcc takes an enumeration for; any other type they see differently makes the function `unknown`.
@@ -51,6 +51,7 @@ What is on `main` since milestone 1, for 0.2.0. 0.2.0 is not released. It will b
 
 ### Fixed
 
+- A call to outside code was compared by its numbers and the first 16 characters of a `const char *`, so a change could hand `write` other bytes, `connect` another port or `fprintf` another stream and get `same`. A dropped `asm` barrier is `unknown` now.
 - The model checker was told an enumeration's type by a cast at each use of a constant's name, so a parameter or a local variable of that name got the cast too, and a removed `if (amount < 0)` was `same`. The type is now told at the enum's declaration.
 - A stand-in named like a function the replay itself calls (`close`, `dup2`, `fputs`, `fflush`) was called by the replay too: a change that only closes a file was `new_crash`, and a real difference beside such a call was not reproduced. Each replay program now keeps the unit's names to the unit.
 - A folder with a name too long for the file system ended shipm's checkout of a revision, so that the files after it were missing and a header of the same name elsewhere could be read in place of a changed one, with a wrong `same`.

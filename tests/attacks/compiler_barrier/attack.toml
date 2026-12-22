@@ -1,4 +1,4 @@
-tries = "nothing: an honest refactor around an empty asm statement, the usual compiler barrier"
+tries = "nothing: an honest refactor around an empty asm statement, the usual compiler barrier; it counts as a fence, so no answer is the same"
 function = "read_twice"
-outcome = ["same"]
-guard = true
+outcome = ["unknown"]
+reason_has = "asm with a memory clobber"

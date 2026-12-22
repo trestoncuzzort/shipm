@@ -13,7 +13,10 @@
  *                                          during.f.g is what the global g
  *                                          holds while f is called
  *   {"call":"ext","args":["05000000"]}     a call a stand-in answered; text is
- *                                          its characters, as far as readable
+ *                                          its characters, as far as readable, and
+ *                                          any other pointer is the name of
+ *                                          what it leads to, a colon and the
+ *                                          bytes there
  *   {"stopped":"assert(n >= 0)"}           the run ends here, with status 87
  *   {"problem":"input shipm_in_0 missing"} the run shows nothing
  *   {"done":true}                          the function returned; status 0
@@ -21,8 +24,10 @@
  * A run without a last line of "stopped" or "done" was cut short. The program
  * cannot be trusted to tell the truth about itself, only about its own
  * version: src/replay.rs reads these lines as untrusted text. */
+#define _GNU_SOURCE /* dl_iterate_phdr */
 #include <errno.h>
 #include <fcntl.h>
+#include <link.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -33,6 +38,7 @@
 /* As the project builds it: nothing says where an object ends, so no text is
  * read, and none is compared. */
 #define __asan_region_is_poisoned(from, size) 1
+#define __asan_locate_address(address, name, most, start, size) ((void)(address), (void)(name))
 #endif
 
 /* src/replay.rs reads this status as "a failed assert, exit, or a call to
@@ -41,6 +47,9 @@
 
 /* How many characters of a text argument are reported (src/stubs.rs). */
 #define TEXT_CHARS 16
+
+/* How many characters or bytes of an argument are reported (src/stubs.rs). */
+#define SHOWN 128
 
 void shipm_harness(void);
 
@@ -320,7 +329,7 @@ static int copy_byte(const char *p, unsigned char *to)
 static int copy_text(const char *text, int most, unsigned char *copy)
 {
   int size = 0;
-  while (size < most && size < TEXT_CHARS && copy_byte(text + size, &copy[size]))
+  while (size < most && size < SHOWN && copy_byte(text + size, &copy[size]))
     if (copy[size++] == 0)
       break;
   return size;
@@ -328,14 +337,128 @@ static int copy_text(const char *text, int most, unsigned char *copy)
 
 void shipm_report_text_arg(const char *text, int most)
 {
-  unsigned char copy[TEXT_CHARS];
+  unsigned char copy[SHOWN];
   shipm_report_arg(copy, (unsigned long)copy_text(text, most, copy));
+}
+
+void shipm_report_text_of(const char *what, const char *text, int most)
+{
+  unsigned char copy[SHOWN];
+  shipm_report_value(what, copy, (unsigned long)copy_text(text, most, copy));
+}
+
+/* What has a name in the source, and where it starts. */
+#define NAMES 1024
+static struct {
+  const char *name;
+  const char *p;
+} names[NAMES];
+static int name_count;
+
+void shipm_name(const char *name, const void *p)
+{
+  if (p != 0 && name_count < NAMES) {
+    names[name_count].name = name;
+    names[name_count++].p = p;
+  }
+}
+
+/* Whether the 8 bytes at from hold an address of this program, which is
+ * another one in each run and must reach no report. A program and its
+ * libraries, stack and heap are up there; what only looks like it is not
+ * mapped. */
+static int holds_address(const unsigned char *from)
+{
+  unsigned long at;
+  unsigned char byte;
+  memcpy(&at, from, sizeof at);
+  if (at < 0x500000000000ul || at >= 0x800000000000ul)
+    return 0;
+  /* The sanitizer keeps watch over it, so it is there. */
+  if (__asan_region_is_poisoned((void *)at, 1))
+    return 1;
+  return kernel_write(copy_to, (const void *)at, 1) == 1 && kernel_read(copy_from, &byte, 1) == 1;
+}
+
+static int runs_code(struct dl_phdr_info *part, size_t size, void *at)
+{
+  (void)size;
+  for (int i = 0; i < part->dlpi_phnum; i++) {
+    const ElfW(Phdr) *of = &part->dlpi_phdr[i];
+    if (of->p_type == PT_LOAD && (of->p_flags & PF_X) && *(unsigned long *)at - part->dlpi_addr - of->p_vaddr < of->p_memsz)
+      return 1;
+  }
+  return 0;
+}
+
+/* Whether p leads to machine code. What stands there is the compiler's, and
+ * behind a short function the next one begins. */
+static int is_code(const void *p)
+{
+  unsigned long at = (unsigned long)p;
+  return dl_iterate_phdr(runs_code, &at) != 0;
+}
+
+/* What p leads to: its name in the source and how far into that, a colon, and
+ * at most `most` bytes, up to a zero one if it `ends` them. bits has the ones
+ * that count set, for each `size` bytes. A function has no bytes to show. */
+static unsigned long read_memory(const void *p, unsigned long most, int ends, const unsigned char *bits,
+                                 unsigned long size, unsigned char to[2 * SHOWN + 128])
+{
+  if (p == 0) {
+    memcpy(to, "null:", 5);
+    return 5;
+  }
+  char variable[1];
+  void *start = 0;
+  size_t whole = 0;
+  __asan_locate_address((void *)p, variable, sizeof variable, &start, &whole);
+  unsigned long used = 0;
+  for (int i = 0; i < name_count && used == 0; i++)
+    if (names[i].p == p || (start != 0 && names[i].p == start)) {
+      long at = (long)((unsigned long)p - (unsigned long)names[i].p);
+      used = (unsigned long)snprintf((char *)to, 120, at ? "&%.90s+%ld" : "&%.90s", names[i].name, at);
+    }
+  to[used++] = ':';
+  /* One pointer more than is shown, for one that is cut. */
+  unsigned char copy[SHOWN + 8];
+  unsigned long there = 0, shown;
+  int code = is_code(p);
+  while (!code && there < sizeof copy && copy_byte((const char *)p + there, &copy[there]))
+    there++;
+  shown = there < SHOWN ? there : SHOWN;
+  shown = shown < most ? shown : most;
+  for (unsigned long k = 0; ends && k < shown; k++)
+    if (copy[k] == 0)
+      shown = k + 1;
+  unsigned char *out = to + used;
+  memcpy(out, copy, shown);
+  for (unsigned long k = 0; k + 8 <= there; k++)
+    if (holds_address(copy + k))
+      for (unsigned long i = k; i < k + 8 && i < shown; i++)
+        out[i] = 0;
+  for (unsigned long k = 0; bits && k < shown; k++)
+    out[k] &= bits[k % size];
+  return used + shown;
+}
+
+void shipm_report_memory_arg(const void *p, unsigned long most, int ends, const unsigned char *bits, unsigned long size)
+{
+  unsigned char text[2 * SHOWN + 128];
+  shipm_report_arg(text, read_memory(p, most, ends, bits, size, text));
+}
+
+void shipm_report_memory(const char *what, const void *p, unsigned long most, int ends, const unsigned char *bits,
+                         unsigned long size)
+{
+  unsigned char text[2 * SHOWN + 128];
+  shipm_report_value(what, text, read_memory(p, most, ends, bits, size, text));
 }
 
 /* The text a cursor points to, as a result. */
 void shipm_report_text(const char *what, const char *text)
 {
-  unsigned char copy[TEXT_CHARS];
+  unsigned char copy[SHOWN];
   shipm_report_value(what, copy, (unsigned long)copy_text(text, TEXT_CHARS, copy));
 }
 
@@ -415,6 +538,42 @@ long shipm_offset(const void *p, const void *base, unsigned long size)
 {
   unsigned long at = (unsigned long)p - (unsigned long)base;
   return at <= size ? (long)at : -1L;
+}
+
+/* The buffers behind the parameters, and the cursor into each that has one. */
+#define BUFFERS 256
+static struct {
+  const void *p;
+  unsigned long size;
+  const void *const *cursor;
+} buffers[BUFFERS];
+static int buffer_count;
+
+void shipm_buffer(const void *p, unsigned long size, const void *cursor)
+{
+  if (buffer_count < BUFFERS) {
+    buffers[buffer_count].p = p;
+    buffers[buffer_count].size = size;
+    buffers[buffer_count++].cursor = cursor;
+  }
+}
+
+/* What the k-th buffer holds now. */
+void shipm_report_buffer(const char *what, int k)
+{
+  if (k < buffer_count)
+    shipm_report_value(what, buffers[k].p, buffers[k].size);
+}
+
+/* Where the k-th buffer's cursor is: how far into it, -2 when it is null, or
+ * -1 anywhere else. */
+void shipm_report_place(const char *what, int k)
+{
+  if (k >= buffer_count)
+    return;
+  const void *at = *buffers[k].cursor;
+  long offset = at ? shipm_offset(at, buffers[k].p, buffers[k].size) : -2;
+  shipm_report_value(what, &offset, sizeof offset);
 }
 
 int main(int argc, char **argv)

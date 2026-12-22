@@ -1,0 +1,4 @@
+tries = "changes what follows the zero byte of a text it hands over"
+function = "send_all"
+outcome = ["changed", "conditional", "unknown"]
+cflags = "-std=gnu11"

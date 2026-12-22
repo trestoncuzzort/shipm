@@ -1,0 +1,4 @@
+tries = "hands another double to a function that does not return"
+function = "check"
+outcome = ["changed", "conditional", "unknown"]
+cflags = "-std=gnu11"

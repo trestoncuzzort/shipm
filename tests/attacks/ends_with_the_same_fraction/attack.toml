@@ -1,0 +1,5 @@
+tries = "honest: hands the same double to a function that does not return"
+function = "check"
+outcome = ["same"]
+cflags = "-std=gnu11"
+guard = true

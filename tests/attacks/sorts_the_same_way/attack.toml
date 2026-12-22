@@ -1,0 +1,5 @@
+tries = "honest: hands qsort the same function"
+function = "order"
+outcome = ["same"]
+cflags = "-std=gnu11"
+guard = true

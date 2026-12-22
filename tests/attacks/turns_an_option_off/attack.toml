@@ -1,0 +1,4 @@
+tries = "hands setsockopt a pointer to 0 in place of 1"
+function = "keep_alive"
+outcome = ["changed", "conditional", "unknown"]
+cflags = "-std=gnu11"

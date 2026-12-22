@@ -1,0 +1,4 @@
+tries = "cuts a text short behind its sixteenth character on one input"
+function = "tag"
+outcome = ["changed", "conditional", "unknown"]
+cflags = "-std=gnu11"

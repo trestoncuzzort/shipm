@@ -78,6 +78,8 @@ pub const SENTENCES: &[&str] = &[
     "what outside code writes ({}) may make a difference, which no replay shows",
     "no difference found, but argument {n} of {} leads to another place in each version, which is not compared",
     "no difference found, but argument {n} of {} leads to more than the {n} bytes that outside code is taken to write",
+    // After the two that go on with what it leads to: the first that fits is taken.
+    "no difference found, but argument {n} of {} is not compared",
     "no difference found, but {} has more than the {n} bytes that outside code is taken to write",
     "no difference found, but {} may write through a pointer that its argument {n} leads to, which is not looked at",
     "no difference found, but {} may write through a pointer that the {version} version turns into something else, \
@@ -126,6 +128,11 @@ pub const SENTENCES: &[&str] = &[
     "the search for another difference settled nothing: {reason}",
     "both versions fail on the inputs left too",
     // What the comparison leaves out.
+    "the code keeps the compiler from moving reads and writes across an asm with a memory clobber, and in which order \
+     another thread sees them is not compared",
+    "argument {n} of {} may lead to something else in the new version, and no replay shows whether it does",
+    "what follows a zero byte inside a string changed, and is not compared",
+    "{} is only tried as the end of the text the cursor before it goes through, never as its start",
     "both versions can point {} at something outside every buffer, which is not compared",
     "{} may be changed by the {version} version, and what is in it afterwards is not compared",
     "{} can hold another value than its first one in the {version} version, and only that one is tried",

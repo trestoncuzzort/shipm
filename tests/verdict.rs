@@ -753,6 +753,17 @@ fn a_result_that_cannot_be_compared_is_named() {
 }
 
 #[test]
+fn an_argument_that_no_replay_tells_apart_is_named() {
+    let handed = result(vec![check(1, "shipm.argument.argument 2 of connect", Status::Failure)]);
+    let (outcome, _) = decide_with(&handed, |_, _| Ok(returned("00")));
+    let reason =
+        "argument 2 of connect may lead to something else in the new version, and no replay shows whether it does";
+    assert_eq!(outcome, Outcome::Unknown { reason: reason.into() });
+    let (outcome, _) = decide_with(&handed, |_, side| Ok(returned(if side == Side::Old { "00" } else { "01" })));
+    assert!(matches!(outcome, Outcome::Changed { .. }), "{outcome:?}");
+}
+
+#[test]
 fn outcome_serialises_tagged() {
     let json = serde_json::to_string(&Outcome::Same { bounded: true, reason: None }).unwrap();
     assert_eq!(json, r#"{"outcome":"same","bounded":true,"reason":null}"#);

@@ -1,0 +1,5 @@
+tries = "honest: declares that an outside function only reads what it is handed"
+function = "put"
+outcome = ["same"]
+cflags = "-std=gnu11"
+guard = true

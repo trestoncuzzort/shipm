@@ -1,0 +1,4 @@
+tries = "sends other bytes through write, whose buffer is no const char *"
+function = "answer"
+outcome = ["changed", "conditional", "unknown"]
+cflags = "-std=gnu11"

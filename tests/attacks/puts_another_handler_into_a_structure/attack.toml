@@ -1,0 +1,4 @@
+tries = "puts another function into the structure it hands to sigaction"
+function = "watch"
+outcome = ["changed", "conditional", "unknown"]
+cflags = "-std=gnu11"
