@@ -9,6 +9,7 @@ use clap::{Args, Parser, Subcommand};
 use shipm::check::{self, Options};
 use shipm::eval;
 use shipm::harness::Bounds;
+use shipm::mcp;
 use shipm::report;
 
 #[derive(Parser)]
@@ -30,6 +31,9 @@ enum Commands {
     /// each outcome with what the fix is known to change. Clones each
     /// repository and runs its build commands, with the network.
     Eval(EvalArgs),
+    /// Offer `check` to coding agents: a Model Context Protocol server on
+    /// standard input and output, started by the agent's client.
+    Mcp,
 }
 
 #[derive(Args)]
@@ -99,6 +103,13 @@ fn main() -> ExitCode {
             }
         },
         Commands::Eval(args) => match run_eval(&args) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("shipm: {e:#}");
+                ExitCode::from(2)
+            }
+        },
+        Commands::Mcp => match mcp::run() {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("shipm: {e:#}");

@@ -10,6 +10,7 @@ pub mod diffparse;
 pub mod eval;
 pub mod git;
 pub mod harness;
+pub mod mcp;
 pub mod model;
 pub mod origin;
 pub mod parsed;
