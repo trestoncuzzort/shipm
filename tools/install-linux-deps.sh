@@ -22,11 +22,10 @@ $SUDO apt-get update -qq
 $SUDO apt-get install -y -qq gcc bubblewrap util-linux "$tmp/$CBMC_DEB"
 
 # Ubuntu 24.04 can forbid unprivileged user namespaces through AppArmor, which
-# bubblewrap needs. On a throwaway CI machine, lift that restriction.
+# bubblewrap needs. On a throwaway CI machine, allow them to bubblewrap alone.
 if ! bwrap --unshare-net --ro-bind / / true 2>/dev/null; then
   if [ "${CI:-}" = "true" ]; then
-    $SUDO sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-    bwrap --unshare-net --ro-bind / / true
+    bash "$(dirname "${BASH_SOURCE[0]}")/../action/allow-bwrap.sh"
   else
     echo "bubblewrap cannot create a sandbox here: see kernel.apparmor_restrict_unprivileged_userns" >&2
     exit 1

@@ -1,0 +1,11 @@
+# Lets bubblewrap, and no other program, make user namespaces. Ubuntu 24.04
+# forbids them to programs without such a profile. The form is the one in
+# Ubuntu's 24.04 release notes, "Unprivileged user namespace restrictions".
+abi <abi/4.0>,
+include <tunables/global>
+
+profile bwrap /usr/bin/bwrap flags=(unconfined) {
+  userns,
+
+  include if exists <local/bwrap>
+}

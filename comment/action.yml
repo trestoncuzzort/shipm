@@ -1,0 +1,59 @@
+# Posts the result of a finished shipm check as one comment on its pull
+# request, and updates that comment on every push.
+#
+# This half holds a write token, so it touches no code from the pull request:
+# it checks nothing out and builds nothing. It reads the receipt the first
+# workflow uploaded as data that may be forged, and writes the report anew.
+#
+#     on:
+#       workflow_run:
+#         workflows: [shipm]  # the first workflow's `name`
+#         types: [completed]
+#     permissions: {}
+#     jobs:
+#       comment:
+#         if: github.event.workflow_run.event == 'pull_request'
+#         runs-on: ubuntu-24.04
+#         permissions:
+#           actions: read
+#           contents: read
+#           pull-requests: write
+#         steps:
+#           - uses: trestoncuzzort/shipm/comment@<commit of a release>
+name: shipm comment
+description: Posts the result of a shipm check as one comment on the pull request.
+author: trestoncuzzort
+
+inputs:
+  workflow:
+    description: >-
+      The file of the workflow that runs the check. Any workflow can take the same name, also one that a pull request
+      adds, so the comment trusts the file and not the name.
+    default: .github/workflows/shipm.yml
+  token:
+    description: Reads the receipt and writes the comment. Needs actions read, contents read and pull-requests write.
+    default: ${{ github.token }}
+
+runs:
+  using: composite
+  steps:
+    - name: Check the trigger
+      shell: bash
+      run: |
+        if [ "$GITHUB_EVENT_NAME" != workflow_run ]; then
+          echo "::error::the shipm comment action runs on workflow_run only, not on $GITHUB_EVENT_NAME"
+          exit 1
+        fi
+
+    - name: Install shipm
+      shell: bash
+      run: bash "$GITHUB_ACTION_PATH/../action/install-shipm.sh" "$RUNNER_TEMP/shipm/shipm"
+
+    - name: Comment on the pull request
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        WORKFLOW: ${{ inputs.workflow }}
+      run: |
+        bash "$GITHUB_ACTION_PATH/../action/no-commands.sh" \
+          "$RUNNER_TEMP/shipm/shipm" comment --event "$GITHUB_EVENT_PATH" --workflow "$WORKFLOW"
