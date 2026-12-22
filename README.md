@@ -1,229 +1,373 @@
 # shipm
 
-**Shows what a pull request changes in a C program's behaviour.** For every function a pull request changes, shipm calls the old and the new version with the same inputs and compares what they do. A bounded model checker then either proves that the two versions agree within stated bounds, or finds an input where they differ. Each difference is replayed on real compiled code under sanitizers before it is reported.
+**Shows what a pull request changes in a C program's behaviour.** For every C function a pull request changes, shipm compares the old and the new version on the same inputs. A bounded model checker ([CBMC](https://github.com/diffblue/cbmc)) looks for an input where they differ. shipm then compiles both versions and runs them on that input. Only a difference that shows up in that run is reported as a change.
 
-> **Status: milestone 1 of 9, built in the open.** Milestone 1 is the `shipm check` command for C. It runs end to end. On real merged commits it finds two of three fixes, and on five refactors from other projects it raises no false alarm (see [Evaluation](#evaluation-on-real-merged-commits)). The GitHub Action is next. The table under [How it works](#how-it-works) lists what works. Nothing in this README claims more than that.
+This is a real report, for a change from `i >= 8` to `i > 8`:
 
-## Why
+```markdown
+**shipm** `a3e0fa9bbb8c..078b31884668`: 1 changed.
 
-Maintainers get more pull requests than they can read closely, and more of them are now written by machines: about a quarter of new pull requests are estimated to be AI slop ([Linux Foundation, via Help Net Security](https://helpnetsecurity.com/2026/10/26/linux-foundation-open-source-ai-slop)). Tools that help with triage detect AI use, check policy, or give a risk score. None of them answers the question a reviewer actually has: *what does this change do to the program?* Tests do not answer it either, because they only cover the cases someone thought of. Research systems compare old and new versions of a program, but none is a tool a C maintainer can install. The one pull-request action found that runs a model checker on C ([AProver](https://github.com/agentic-prover/aprover)) checks only the new version, and it needs an API key, so it cannot run on pull requests from forks. [docs/design.md](docs/design.md) has the full design, with the evidence for each gap.
+### Changed
 
-shipm answers a narrower question that can be checked: **for which inputs does the new version of a function behave differently from the old one?** The answer is a proof (within bounds), a concrete input, or an honest "unknown".
+- `clamp_index` in `src/case.c`: the return value differs for `i = 8`: the old version returns `7`, the new one `8`.
+```
 
-## The idea: the old code is the specification
+**What it claims.** `changed` and `new_crash` come with an input, and both versions were run on it. `same` means that the model checker found no difference within the bounds printed in the report: loops unwound 17 times, 8 elements behind each pointer, 8 answers from each outside function. No AI model decides any outcome.
 
-Nobody writes specifications for a pull request. But every pull request comes with one for free: the code it replaces. shipm builds one program that holds both versions of the changed function, gives them the same inputs, and compares their results:
+**What it does not claim.** `same` is not a proof for all inputs. An author who writes code to fool the check can still get one: the ways that are known to work are listed under [Limits](#limits). A function that takes a pointer to a structure is `unknown` today, and most functions in the C projects tried so far do.
 
-- the return value;
-- memory the function can reach through its pointer arguments;
-- file-scope variables the function reads or writes, and `errno`;
-- calls to code outside the file, compared in order and with their arguments.
+**Status: milestone 2 of 9.** Milestone 1, the `shipm check` command for C, is done. Milestone 2 is the GitHub Action for pull requests from forks, with the check hardened against code written to fool or stop it. It is built and in this repository, and it is not released: reviews that set out to break the check still find ways to a wrong `same`. Each one is closed with a test as it is fixed: more than 400 such pull requests run as tests on every push, and the ways still open are listed under [Limits](#limits). Until v0.2.0 is out, the command line and the MCP server work from this repository; the Action downloads a released program, so it works from the release on. [Status and roadmap](#status-and-roadmap) has all nine milestones, and [docs/design.md](docs/design.md) says why this is worth building and what exists already.
 
-[CBMC](https://github.com/diffblue/cbmc) explores every input up to the bounds. If both versions always agree, the function is reported `same` together with its bounds. If CBMC finds a difference, shipm compiles both versions with AddressSanitizer and UndefinedBehaviorSanitizer, runs them on that input in a sandbox, and shows both outputs side by side. **A difference that does not replay is never reported as a change, and no AI model decides any verdict.**
+## Try it
 
-## What a check reports
-
-Each changed function gets one outcome:
-
-| Outcome | Meaning |
-|---|---|
-| `same` | Proved equal for every input within the printed bounds (loop unwinding, buffer sizes, number of outside calls). `bounded: true` means a bound was reached, so paths past it were not explored. |
-| `changed` | An input where the versions differ, replayed for real, with both outputs. `old_crashes: true` marks a fix: the old version fails a sanitizer check on that input and the new one does not. |
-| `conditional` | A difference that replays only with the stand-ins' answers for code outside the file. It is real if that code can return those answers. |
-| `new_crash` | An input where the new version fails a memory-safety or undefined-behaviour check and the old version does not. |
-| `both_misbehave` | Both versions fail the same kind of check on the same input. The change keeps that failure; what each version does after it is not compared, because a replay stops where its version fails. It matters only if a real caller can pass that input, because the harness leaves inputs such as indexes free. |
-| `unknown` | With a reason: an unsupported type, a time cap, missing build information, or a difference that did not replay. |
-
-## Install
-
-On Ubuntu 24.04 (or WSL):
+On Ubuntu 24.04, or WSL with Ubuntu 24.04, with [Rust](https://rustup.rs) installed:
 
 ```sh
-bash tools/install-linux-deps.sh   # CBMC 6.11.0 (SHA-256 checked), gcc, bubblewrap
+git clone https://github.com/trestoncuzzort/shipm && cd shipm
+bash tools/install-linux-deps.sh   # CBMC 6.11.0 (SHA-256 checked), gcc, bubblewrap; uses sudo
 cargo install --path .
 ```
 
-bubblewrap needs unprivileged user namespaces. Ubuntu 24.04 can forbid them through AppArmor (`kernel.apparmor_restrict_unprivileged_userns`). The install script lifts that only on a CI machine and stops with a message elsewhere. shipm itself starts a test sandbox before each check, and stops with exit 2 when the sandbox cannot start.
+[`examples/ringbuf`](examples/ringbuf/README.md) is a small C library to try it on. This commit makes two edits: one keeps the behaviour, the other loses a byte of the queue's room.
 
-## Use
+```sh
+git switch -c try-shipm
+sed -i -e 's/if (n > len)/if (n >= len)/' \
+       -e 's/if (ringbuf_space() == 0)/if (ringbuf_space() <= 1)/' examples/ringbuf/src/ringbuf.c
+git commit -am "try shipm"
+shipm check main..HEAD --cflags "-std=c11 -Iexamples/ringbuf/include"
+```
+
+It takes less than a minute and prints this (your hashes will differ):
+
+```
+examples/ringbuf/src/ringbuf.c: ringbuf_put: changed
+examples/ringbuf/src/ringbuf.c: ringbuf_read: same
+examples/ringbuf/src/ringbuf.c: ringbuf_write: changed (uses ringbuf_put, which changed)
+**shipm** `0904542ad072..a966b0b156f0`: 2 changed, 1 same.
+```
+
+`out/report.md` says what changed:
+
+```markdown
+- `ringbuf_put` in `examples/ringbuf/src/ringbuf.c`: the return value and the global `head` differ for `byte = 99`: the old version returns `1`, the new one `0`; `head` ends as `3633815567` in the old version, `3633815566` in the new one.
+```
+
+The line goes on with the state of the queue that shipm started from. Nobody edited `ringbuf_write`, but it calls `ringbuf_put`, so shipm compared it too and found an input for which it writes one byte less.
+
+If the install script says that bubblewrap cannot create a sandbox, AppArmor forbids unprivileged user namespaces on that machine (`kernel.apparmor_restrict_unprivileged_userns`). shipm runs code from a pull request only inside the sandbox, so it stops with exit code 2 there.
+
+## Use it
+
+### Command line
 
 ```sh
 shipm check main..my-branch --compile-commands build/compile_commands.json
 ```
 
-Projects without a `compile_commands.json` can pass flags instead, as in `--cflags "-std=c11 -Iinclude"`. shipm writes `out/report.md`, `out/receipt.json` and each generated harness under `out/harness/`. It exits with 0 when the check finished, whatever the outcomes, and with 2 on a missing tool, a sandbox that cannot start, or a bad input. With `--fail-on-change`, it exits with 3 when a function changed or newly crashes.
+A project without a `compile_commands.json` passes its flags with `--cflags`. shipm writes `out/report.md`, `out/receipt.json` and the generated harnesses in `out/harness/`. The receipt holds the same facts for machines: commits, tool versions, bounds, limits, the bytes of each input and what each version did with it. shipm writes through no symbolic link, because a pull request can commit one at `out/report.md`.
 
-This is the whole `report.md` for the `off_by_one` fixture, where `i >= 8` became `i > 8`:
+| Exit code | Meaning |
+|---|---|
+| 0 | The check finished, whatever it found. |
+| 2 | No result: a tool is missing, the sandbox cannot start, the input is bad, git did not finish within the run cap, or a link is in the way of the results. A `receipt.json` in the folder is then from something else. |
+| 3 | Only with `--fail-on-change`: a function changed or newly crashes. `unknown` does not count. |
 
-```markdown
-**shipm** `3ba8e63304e3..c080b4f65361`: 1 changed.
+`--run-cap` bounds the whole check, at 600 seconds unless you set it. A function not started by then is `unknown: run cap`. A check that has still not ended 60 seconds later is stopped: the report's first line says so, and every changed `.c` file is listed as not checked. It still ends with exit code 0, or with 3 under `--fail-on-change` when a change was found before the stop. So a check that stops early can let a change through that it never reached.
 
-### Changed
+`shipm check --help` lists the bounds and the time caps.
 
-- `clamp_index` in `src/case.c`: the return value differs for `i = 8`: the old version returns `7`, the new one `8`.
+### GitHub Action
 
-Bounds: loops unwound up to 17 times, 8 elements behind each pointer parameter, 8 answers per outside function per version. "Same" holds within these bounds; "bounded" marks a function where one was reached, so paths past it were not explored.
+The Action is not released yet: `COMMIT` below stands for the commit of the v0.2.0 release. It is two workflows in three files, because code from a stranger must not run beside a token that can write:
 
-<details><summary>Inputs</summary>
+1. **The check** (`shipm.yml`, which calls `shipm-check.yml`) runs on `pull_request` with a read-only token and no secrets. It uploads the receipt.
+2. **The comment** (`shipm-comment.yml`) runs with a token that can comment. It never checks out, builds or runs anything from the pull request. It reads the receipt as data that may be forged, writes the report again from it, and keeps one comment up to date. When the pull request gets a new commit or another target branch, it takes the old result back, even if no new check starts.
 
-`clamp_index` in `src/case.c`:
+All three files are needed. For a pull request from a fork, GitHub does not say which one a run was for, unless the run calls a workflow file of its own repository. Without that call the comment says that there is no result.
 
-- i = `8`
+```yaml
+# .github/workflows/shipm.yml
+name: shipm
 
-</details>
+on:
+  pull_request:
+    # `edited` too: it is the one for a changed target branch, which the
+    # result is about as well.
+    types: [opened, synchronize, reopened, edited]
 
-<details><summary>What "same" does not cover</summary>
+permissions:
+  contents: read
 
-- Changes outside every function in a .c file (macros, global variables, types, and anything in a header) are not traced to the functions that use them; a changed header is named in the report.
-- (17 more lines: every limit of the check, listed in full in each report and receipt.)
+concurrency:
+  group: shipm-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
 
-shipm 0.1.0, CBMC 6.11.0, gcc (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0.
-</details>
+jobs:
+  shipm:
+    # By its path alone, with no branch or commit: only then does GitHub say
+    # which pull request the run was for.
+    uses: ./.github/workflows/shipm-check.yml
 ```
 
-These lines are real reports on the other end-to-end fixtures in `tests/e2e/cases`. CI runs each of them on every push:
+```yaml
+# .github/workflows/shipm-check.yml
+name: shipm check
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      # The same release as in shipm-comment.yml, which refuses a receipt from another.
+      - uses: trestoncuzzort/shipm@COMMIT # v0.2.0
+        with:
+          configure: cmake -B build -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+          compile-commands: build/compile_commands.json
+```
+
+```yaml
+# .github/workflows/shipm-comment.yml
+name: shipm comment
+
+on:
+  workflow_run: # zizmor: ignore[dangerous-triggers] no code or text of the pull request is run here
+    workflows: [shipm]
+    types: [completed]
+  # A commit message ([skip ci]) or a conflict can keep shipm.yml from
+  # starting, but not this one: without it the result for the commit or the
+  # target branch before would stay.
+  pull_request_target: # zizmor: ignore[dangerous-triggers] nothing is checked out or run, and only fixed words are posted
+    types: [synchronize, edited, reopened]
+
+permissions: {}
+
+jobs:
+  comment:
+    if: github.event_name == 'pull_request_target' || github.event.workflow_run.event == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read # ask which pull request the run was for, and download the receipt
+      contents: read # look up the commits it compares, and their workflows
+      pull-requests: write # comment
+    steps:
+      # The same release as in shipm-check.yml: a receipt from another is refused.
+      - uses: trestoncuzzort/shipm/comment@COMMIT # v0.2.0
+        with:
+          workflow: .github/workflows/shipm.yml
+```
+
+Put the project's own command in `configure`, and use the same commit in `shipm-check.yml` and `shipm-comment.yml`: the comment refuses a receipt from another version of shipm. A project without a `compile_commands.json` gives `cflags` in place of `compile-commands`.
+
+- **What it compares.** The target branch as it is, and the pull request merged into it. A result holds for the target branch as it was when the check ran, and the comment names that commit. When the target moves on, the result stays as it is.
+- **What `configure` runs on.** The target branch, so the project's own code, and never the pull request's.
+- **When there is no comment.** GitHub starts no check for a pull request that conflicts with its target branch, or whose last commit message says `[skip ci]`. If a merge must wait for shipm, make `shipm / check` a required status check. The Action does not run in a merge queue (`merge_group`) yet.
+- **After you add or change a workflow.** A check counts only when it ran from the files under `.github/workflows` and `.github/actions` that the target branch has now. If one of them changed since, the comment says so, and a push to the pull request (or GitHub's "Update branch" button) starts a check that counts. Running the old check again does not help, and an edit of the title may not. A result that is already there stays until the check runs again. If that check started from the old files, the comment takes the result back.
+- **Not tested live.** A pull request from a fork needs a second GitHub account to test, and that was not done.
+
+### Coding agents (MCP)
+
+`shipm mcp` is a Model Context Protocol server. It lets a coding agent run the same check on its own commits before it opens a pull request. It has one tool, `check`, which returns the report.
+
+Claude Code, in the project's folder:
+
+```sh
+claude mcp add shipm -- shipm mcp
+```
+
+Cursor, in `.cursor/mcp.json`:
+
+```json
+{
+  "mcpServers": {
+    "shipm": { "type": "stdio", "command": "shipm", "args": ["mcp"] }
+  }
+}
+```
+
+`shipm`, CBMC, gcc and bubblewrap must be on the `PATH` the client starts with.
+
+## What each outcome means
+
+| Outcome | Meaning |
+|---|---|
+| `same` | The model checker found no difference within the printed bounds. If it reached a bound, the report marks the function `bounded`: what lies past the bound was not explored. Changed lines that no input got through within the bounds are named. |
+| `changed` | Both versions ran on the input shown and did different things. This includes a fix: the old version goes wrong there and the new one does not. |
+| `new_crash` | On the input shown, the new version goes wrong and the old one does not: it fails a memory-safety or undefined-behaviour check, ends the program (`exit`, `abort`, a failed `assert`), or is still running after 10 seconds. |
+| `conditional` | They differ only if code outside the file can answer the way shipm's stand-in for it did. |
+| `both_misbehave` | Both versions fail a check on the input shown. The report names each version's failure when they are not the same one; what the versions do after it is not compared. shipm then searches the inputs on which the old version fails none, and the report says what came of it: no other difference, or a search that ran out of time or settled nothing. |
+| `unknown` | Not decided, with the reason. It is not a pass. |
+
+These lines are from real reports, the fifth one under `same`, on the [end-to-end cases](tests/e2e/cases), which CI runs on every push:
 
 ```
-- `clamp_index` in `src/case.c`: the return value differs for `i = 8`: the old version returns `7`, the new one `8`.
-- `add_clamped` in `src/case.c`: a fix. The old version fails `UndefinedBehaviorSanitizer: signed integer overflow: 2080374815 + 133971912 cannot be represented in type 'int' (old.c:3)` for `a = 2080374815`, `b = 133971912`; the new version returns `2147483647`.
-- `get_or_default` in `src/case.c`: the new version fails `AddressSanitizer: SEGV in get_or_default (new.c:5)` for `i = 268435456`; the old version does not.
-- `decode_tail` in `src/case.c`: the return value and where p stops differ for `pe = buffer start + 2`, `a = 255`: the old version returns `2024`, the new one `4294967295`.
-- `print_blob` in `src/case.c`: the return value and the buffer behind buffer differ for `buffer_size = 7`, `o = 0x05000000000000000800002000000081`: the old version returns `0`, the new one `2`.
-- `lookup_masked` in `src/case.c`: the return value differs for `k = 0` with the stand-ins' answers.
-- `read_at` in `src/case.c`: crashes for `k = 0` with the stand-ins' answers: `UndefinedBehaviorSanitizer: index 4 out of bounds for type 'int [4]' (new.c:8)`.
-- `manhattan` in `src/case.c`: unsupported type: parameter p: const struct point *.
+- `add_clamped` in `src/case.c`: a fix. The old version fails `UndefinedBehaviorSanitizer: signed integer overflow: 2080374815 + 133971912 cannot be represented in type 'int' (src/case.c:3)` for `a = 2080374815`, `b = 133971912`; the new version returns `2147483647`.
+- `get_or_default` in `src/case.c`: the new version fails `AddressSanitizer: SEGV in get_or_default (src/case.c:5)` for `i = 268435456`; the old version returns `-1`.
+- `lookup_masked` in `src/case.c`: the return value differs for `k = 0` with the stand-ins' answers: the old version returns `15`, the new one `16`.
+- `clamp_percent` in `src/case.c`: the calls to outside code differ for `v = 101` with the stand-ins' answers: call 1 is `log_error(3, "value too large")` in the old version, `log_error(3, "value too big")` in the new one.
+- `first_or_zero` in `src/case.c`: the bounds never reach code on line 5, so what it does was not compared.
+- `manhattan` in `src/case.c`: unsupported type: parameter `p`: `const struct point *`.
 ```
-
-The first line is an off-by-one (`i >= 8` became `i > 8`). The second is an overflow fix. The third is a bounds check the change removed. The fourth and fifth are shaped like two real fixes this project evaluates on: a UTF-8 decoder that stopped accepting the lead byte `0xFF` (from libuv), and a printer that stopped failing on an empty byte string (from msgpack-c). The fifth calls the real `snprintf` in its replay. The sixth and seventh hold only if the outside function can really give the answer the stand-in gave. The receipt holds the same facts for machines: the commits, the tool versions, the bounds, the limits, each counterexample's input bytes and a SHA-256 of each harness. Two runs on the same commits give the same bytes.
-
-## Evaluation on real merged commits
-
-A merged bug fix changes what its function does for some input, so on the fix's function the right answer is `changed`. A merged refactor keeps what its function does, so the right answer is `same`, and any finding is a false alarm. Fixes alone would only show that shipm finds bugs; a tool that said `changed` to everything would find them all. [Eval run 49236636989](https://github.com/trestoncuzzort/shipm/actions/runs/49236636989) ran `shipm eval` on both kinds, each checked on the project's own code and build flags:
-
-| Fix | shipm | Input found | Seconds |
-|---|---|---|---|
-| [libuv #5414](https://github.com/libuv/libuv/pull/5414): reject truncated UTF-8 | `changed` | lead byte `0xF7` with two bytes left: old `32061`, new `-1` | 1 |
-| [msgpack-c #1209](https://github.com/msgpack/msgpack-c/pull/1209): print an empty BIN object | `changed` | type BIN, size 0: old `0`, new `2` (replayed with glibc's `snprintf`) | 60 |
-| [json-c #992](https://github.com/json-c/json-c/pull/992): compare numbers in JSON Patch tests | `unknown` | pointers to structures are not supported yet | 0 |
-
-| Refactor | shipm | Seconds |
-|---|---|---|
-| [c-ares #583](https://github.com/c-ares/c-ares/pull/583): `~(allflags)` becomes `~allflags` | `same` | 1 |
-| [zlib-ng #2072](https://github.com/zlib-ng/zlib-ng/pull/2072): CRC pre- and post-conditioning folded into one `return` | `same` | 212 |
-| [libuv #4789](https://github.com/libuv/libuv/pull/4789): `sizeof tmp` becomes `sizeof(tmp)` in `inet_pton6` | `both_misbehave`: both overflow the harness's 8-byte buffer alike, so no difference | 65 |
-| [c-ares #583](https://github.com/c-ares/c-ares/pull/583): two identity casts go from `ares__log2` | `unknown: time cap` | 601 |
-| [zlib-ng #2149](https://github.com/zlib-ng/zlib-ng/pull/2149): a cast goes from `adler32_combine_` | `unknown: time cap` | 600 |
-
-No false alarm on five refactors. Both time caps are on functions that multiply or divide 32- and 64-bit values, which a SAT-based checker is known to find hard to prove equal. The three fixes are pull requests by this repository's author, and shipm gained features after reading them, so they are a development set. The refactors are other people's commits, run once with no change to shipm after reading them. Eight cases are not a detection or false-alarm rate. [evals/README.md](evals/README.md) has the details and the case format.
 
 ## How it works
 
-| Step | What happens | Status |
-|---|---|---|
-| 1. Changed functions | `git diff -U0 -M` gives the changed lines. tree-sitter-c maps them to function definitions. Edits that only touch whitespace or comments are skipped, because shipm compares token hashes. | done |
-| 2. Build flags | Reads `compile_commands.json` and keeps only the flags that affect preprocessing. Each revision is preprocessed in its own git worktree with the same flags. glibc's `ctype.h` macros stay function calls, so CBMC uses its models of `isprint` and the like, and the replay uses the C library's own. Each file is preprocessed a second time with other values for `__LINE__`, `__DATE__`, `__TIME__`, `__TIMESTAMP__` and `__FILE__`: a function that depends on one of them, beyond handing it to a log call, is `unknown`. | done |
-| 3. Two copies, one program | Every function and global the old unit defines is renamed with the `__shipm_old` suffix, and every function of the new unit with `__shipm_new`. The renaming works on source text, using the parse tree of the preprocessed unit. In the text the tools read, each generated name also carries a tag computed from the code under check, so the code cannot name what belongs to the check. After linking, shipm audits the program CBMC will read: a function under a name shipm did not give it, an assumption, inline assembly, or anything the compiler acts on and CBMC does not makes the function `unknown`. `__func__` keeps its original value, and the `static` functions and variables the harness needs are made linkable. | done |
-| 4. Differential harness | Generated C, appended to the new unit. For CBMC, it calls both versions on inputs that can take any value and asserts that they did the same. For a replay, it calls one version on concrete inputs and reports what that version did. It reads the C idioms real parsers use: a cursor (`const char **p`) is compared by the buffer's contents and by where it stops, a pointer after it is the buffer's end, an integer named like a length stays within the buffer, and a structure passed by value is input bytes. | done |
-| 5. Outside calls | Functions defined outside the unit become shared stand-ins. For its *k*-th call, the old and the new version get the same answer, and find the same written behind the pointers they hand over, so a difference can only come from the changed code. The calls themselves are compared in order, with their integer, floating-point and text (`const char *`) arguments. C library functions that CBMC models exactly (memory, strings, allocation) keep CBMC's models. | done |
-| 6. Model checking | CBMC 6.11.0, refused at any other version, with flags fixed by a spike whose outputs are committed as test fixtures. CBMC runs with loops unwound 1, 2, 4 and 8 times, then at the full bound. A difference that replays at a small bound is reported at once. `same` needs the full bound. On msgpack-c's printer, the full bound runs out of memory, while one unwinding finds the bug in about a minute. A time cap stops CBMC and everything it started. The cap covers each function's whole comparison after preprocessing: the links, the model checking and the replays. Each counterexample becomes named input bytes, ready for replay. | done |
-| 7. Replay | The old and the new version become two programs, each compiled from its own unit alone with gcc `-fsanitize=address,undefined`, and each runs on the counterexample's inputs inside bubblewrap. The linker drops the functions a program never reaches, so the rest of a real file may call code from other files. gcc also preprocesses both revisions, in the same sandbox: clang cannot compile gcc-preprocessed glibc headers, and CBMC cannot read clang-preprocessed ones. The sandbox has no network. A replayed program sees only its own binary and can write only to an in-memory `/tmp` that ends with it, so the new version cannot touch the old version's run or a file that a later step reads. The compiler and CBMC's tools get one work folder, the only place they can write. Everything else is read-only: the system's program folders, header folders the build names outside the repository, and the headers the build generated in your checkout (a build folder, or an untracked header such as `config.h` beside the sources). The checkout itself, its `.git`, its other untracked files, home folders and keys are not there to read. CBMC runs in the same sandbox. Every tool that reads the pull request's code has its memory capped: the preprocessor, goto-cc and CBMC at 4 GiB of address space, and each replay at 4 GiB of resident memory through the sanitizer's own limit. | done |
-| 8. Verdict | CBMC only proposes inputs. Whichever check it says can fail, the old and the new program run on that input, and what the two do is the finding: a result differs, the change adds a crash or fixes one, or both crash. The old program then runs once more and must do the same, so code that reads the clock shows no difference. A difference that does not replay is never reported as `changed`. Each finding is replayed first against the real C library with no stand-ins, when the code links without them, so a difference that holds with the real `snprintf` is `changed`, not `conditional`. | done |
-| 9. Report and receipt | `shipm check BASE..HEAD` runs steps 1 to 8 for each changed function. It writes a short Markdown report and a JSON receipt with sorted keys and no times or machine paths, so it is byte-identical across runs on the same commits. Thirteen fixture repositories, one or more per outcome, run end to end in CI. | done |
-| 10. Evaluation | `shipm eval` runs the check on real merged C commits: fixes, each with a known changed input, and refactors, where any finding counts as a false alarm. CI runs it on demand and weekly. See [Evaluation](#evaluation-on-real-merged-commits). | done |
+Nobody writes a specification for a pull request, but every pull request comes with one: the code it replaces.
 
-### A generated harness
+1. gcc preprocesses each changed `.c` file at both commits, with the project's own header, macro and language flags. A function is compared when its code differs there, or when something it reaches in that file and its headers does: a macro, a type, a constant, a function it calls.
+2. gcc does so again with the build's other flags (`-O2`, `-march=`) and with other values for `__LINE__` and the like. A function that comes out different is `unknown`.
+3. Both versions go into one program. Its [harness](tests/golden/harness_scalar.c) calls each with the same inputs and compares the return value, the memory behind pointer parameters, the global variables, `errno`, and the calls to code outside the file: their numbers, the start of their texts, those after `...` included, and what the global variables hold at that moment. That code is replaced by stand-ins that give both versions the same answers. An audit of that program makes the function `unknown` when it finds code that touches the harness, that writes what nothing compares, or that gcc and CBMC are known to read differently.
+4. CBMC looks for inputs on which the versions differ or one of them fails a safety check. It only proposes. When it finds none, it looks once more with stand-ins that also write: into what a call is handed, the global variables and `errno`, the same for both versions. A difference that needs such a write is `unknown`. When it still finds none, it is asked once more which changed lines some input gets through. gcc and CBMC are then asked for the size, the sign and the layout of every type the function uses, and the function is `same` only when both give the same answers.
+5. Each version is compiled as a program of its own, with AddressSanitizer and UndefinedBehaviorSanitizer, and runs on the proposed input. What the two programs do is the outcome.
 
-This is real output from the generator (`tests/golden/harness_scalar.c`) for `int add(int a, unsigned b)`:
+The preprocessor, the compiler, CBMC and the programs all run in a bubblewrap sandbox without network, behind a system call filter, and together they hold 5 GB of memory at most. [docs/design.md](docs/design.md) has the details and the reasons.
 
-```c
-void shipm_harness(void)
-{
-  int shipm_in_0;
-  unsigned shipm_in_1;
-  int shipm_out_old;
-  int shipm_out_new;
-  shipm_stubs_begin();
-  shipm_side = 0;
-  shipm_out_old = add__shipm_old(shipm_in_0, shipm_in_1);
-  shipm_side = 1;
-  shipm_out_new = add__shipm_new(shipm_in_0, shipm_in_1);
-  __CPROVER_assert(shipm_out_old == shipm_out_new, "shipm.return");
-  __CPROVER_assert(shipm_calls_equal(), "shipm.calls");
-}
-```
+## Evaluation
 
-CBMC treats a local that nothing assigns as any value, so this covers every input. The new version's replay program holds this instead (`tests/golden/replay_scalar.c`), and the old version's program has the same with `add__shipm_old`:
+`shipm eval` runs the check on code whose right answer is known: merged fixes, where the right answer is a difference, and changes that keep the behaviour, where any finding is a false alarm.
 
-```c
-void shipm_harness(void)
-{
-  int shipm_in_0;
-  shipm_read_input("shipm_in_0", &shipm_in_0, sizeof shipm_in_0);
-  unsigned shipm_in_1;
-  shipm_read_input("shipm_in_1", &shipm_in_1, sizeof shipm_in_1);
-  shipm_stubs_begin();
-  int shipm_out = add__shipm_new(shipm_in_0, shipm_in_1);
-  shipm_report_value("return", &shipm_out, sizeof shipm_out);
-}
-```
+<!-- results -->
+<!-- Written by `shipm eval readme` from results.json. Do not edit. -->
 
-It reads each input by name from the command line (`shipm_in_0=05000000`) and prints every result as a line of JSON, which shipm compares with the other program's. A counterexample therefore becomes a replay with no translation step in between.
+**Of 5 changes that keep what a function does, shipm judged 2 the same, found both versions failing alike in 1 and raised 0 false alarms.**
 
-The test suite runs this end to end on Linux. Take a function that updates a global and change one expression in it, from `(a & 7)` to `(a & 7) + 1`. CBMC then fails exactly `shipm.global.counter` and `shipm.return`, and it proves the other checks.
+From [eval run 49236636989](https://github.com/trestoncuzzort/shipm/actions/runs/49236636989) at commit [`51d7500`](https://github.com/trestoncuzzort/shipm/commit/51d750030c8821a602e7430cd8e6bab1666a1f5f), 8 cases in 1 job, with a time cap of 600 seconds per function. Each case was checked once. "Same" holds within the bounds: loops unwound up to 17 times, 8 elements behind each pointer parameter, 8 answers per outside function. Tools: shipm 0.1.0, CBMC 6.11.0, `gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0`.
 
-## Design decisions
+| Set | Right answer | Cases | Not run | Right | Old crash shown | False alarms | Missed: `unknown` | Missed: no difference reported | Missed: other |
+|---|---|---|---|---|---|---|---|---|---|
+| `fixes-dev` | a difference | 3 | 0 | 2 | - | - | 1 | 0 | 0 |
+| `refactors` | no difference | 5 | 0 | 3 | - | 0 | 2 | - | 0 |
 
-- **The whole translation unit goes in each copy.** A callee in the same file runs as real code. If the pull request also changed that callee, the old copy calls the old callee and the new copy calls the new one.
-- **Renaming works on source text, not on CBMC's goto programs.** The harness then compiles with ordinary C compilers, so CBMC and the sanitizer replay build the very same text.
-- **Equality rules favour precision.** Memory is compared by contents, never by address. Floating-point values compare bit for bit, except that any NaN equals any NaN. Read-only globals keep their own initializers in each copy and are not compared.
-- **The toolchain is pinned.** CBMC is installed from its release package and checked against a SHA-256 hash. The CBMC flags are fixed by a spike whose JSON outputs are committed as test fixtures, so the parser is tested against real tool output.
-- **Untrusted code runs without network.** The command-line tool runs pull-request code only inside bubblewrap. The sandbox does not see the rest of the machine. The tools get one work folder to write in, and a replayed program gets none. Everything else is read-only: the system's program folders, header folders outside the repository, and the headers the build generated. The planned GitHub Action uses GitHub's two-workflow pattern, so code from a fork never runs near a write token or a secret.
+Reasons for `unknown`, over all sets: `time cap` 2, `unsupported type` 1.
 
-## Current limits
+Every case, with shipm's answer: [evals/results.md](evals/results.md).
+<!-- /results -->
 
-These limits are stated here so that they are never hidden in a result. A function outside them gets `unknown: unsupported type ...`; shipm never guesses. Every receipt also lists the limits of what its `same` covers, in full.
+These eight cases are three fixes shipm was developed on (in libuv, msgpack-c and json-c) and five refactors by other people (in c-ares, zlib-ng and libuv), too few for a rate. The run over every set is published with the release. It adds three held-out sets, [chosen by rule](evals/README.md) before shipm ran on them: merged fixes, commits that claim no functional change, and the C pairs of EqBench.
 
-- A change outside every function (a macro, a global variable, a type) is not yet traced to the functions that use it.
+**What "held out" means here.** A defect that these sets show is fixed before the published run only when it made shipm answer `same` where there is a difference, or let a change pass unseen. Their first trial runs showed such defects (`errno` was not compared, for one), and those are fixed. Every other defect stays in v0.2.0 and is fixed afterwards, with the numbers before and after. The known ones are [below](#limits). One rehearsal run of the three sets, at commit `6090bc2`, was read before the published run. shipm was not changed because of it; what changed after that commit came from reviews of the code.
 
-- Parameters and return values can be integers, enums, `bool`, `float` and `double`, or pointers to those types. Parameters can also be pointers to such pointers (cursors) and structures or unions passed by value. Typedefs are resolved, so `u8` and `uint32_t` work too.
-- A pointer parameter points to a buffer of 8 elements and is never NULL. A plain `char *` buffer ends with a zero byte, unless an end pointer bounds it. A cursor starts at the front of its own buffer.
-- An integer parameter named like a length (`n`, or a name ending in `len`, `length`, `size`, `count`, `cap`, `capacity`, `bytes` or `sz`) is at most 8 when the function has a buffer, and at least 0 when its type is signed. A change in how a negative length is handled is not seen.
-- A structure passed by value holds arbitrary bytes, pointers inside it included, and a counterexample shows it as those bytes.
-- Supported globals are integer and floating-point variables and arrays of them.
-- An outside function may write what its pointer arguments lead to, global variables and `errno`. A function is `same` only if that makes no difference: both versions get the same new content at each call. If it does make one, as when a check of what `stat` filled in changes, the function is `unknown`, because a replay cannot show it. It is also `unknown` when outside code could write something shipm does not follow, such as what a pointer inside a structure leads to. Nothing is taken to be written behind a `const`, or in a buffer the function never hands over.
-- The arguments of an outside call are compared: its integer and floating-point arguments, and the first 16 characters of a `const char *`; so is what a call hands over after `...`, as `printf("%d", x)` does. Other pointers and structures are not. A function that hands one over after `...`, or a `va_list`, is never `same`: it is `unknown` when no difference is found.
-- A version's run ends at `exit`, `_exit`, `quick_exit`, `abort`, `__builtin_trap`, `__builtin_unreachable`, a failed `assert`, or a call to an outside function it declares not to return (`_Noreturn` or `__attribute__((noreturn))`, such as `die()`). If only one version ends that way on an input the other returns from, that is a finding: a new crash, or a fix. Inputs on which both versions end that way count as the same, whatever each did before it ended; when their ending calls are not the same ones, the function is `unknown`.
-- A version that still runs after 10 seconds of replay, on an input where the other one ended, is reported as "still running after 10 s". That is what was measured: a slow machine can make a slow function look like one that never ends.
-- A function that reaches a `cleanup` attribute is `unknown` when no difference is found, because CBMC does not run the cleanup.
-- Not yet supported: pointers to structures, returned structures, function pointers, `long double`, functions that return a pointer, and concurrency.
-- Every `same` holds within its bounds: loops unwound 17 times, 8 elements per buffer, and 8 calls per outside function.
+## Limits
+
+**What the check does not look at.** These follow from the design, and every report lists them in full:
+
+- Only the `.c` files a pull request touches are read. What a changed header does in the other files is not checked; the header is named in the report.
+- The code is read as gcc 13 reads it for x86-64 Linux. When the build uses another compiler, "no difference" becomes `unknown`.
+- A changed build file or `.gitattributes` is named, but both versions are read with the flags the check was given. Any other changed file is counted and not read, even when C code includes it.
+- Global variables start from any value, so an input can start from a state the program never reaches. The report says which values shipm chose. A change to a variable's first value alone is `unknown`.
+- Each pointer parameter has its own buffer of 8 elements and is never NULL. A parameter that is named like a length in both versions (`n`, `len`, `buf_size`) is tried from 0 to 8, and never as negative.
+- Stand-ins for outside code return any value, the same to both versions. That outside code writes behind a `const`, or into memory that no call was handed, is not considered. A text that goes to outside code is compared by its first 16 characters. What other pointers lead to is not compared.
+- One call is compared, not a series. A function that may change a `static` local variable is `unknown`.
+- When both versions end the program (`exit`, `abort`, `die()`), the way it ends, the exit status, the calls before it and the global variables are compared. What buffers hold then is not, and neither is a text handed to `die()`.
+- What another thread or a signal handler sees while the function runs is not looked at.
+- The search stops at the first bound with a finding, so a loop that runs one step too far can show as `changed` and not as `new_crash`.
+- Two runs on the same commits write the same receipt, byte for byte, unless one comes near a time cap.
+
+**What gives a wrong `same` today.** shipm answers `same` for a change that rests on one of these:
+
+- what outside code is handed through a pointer: the bytes for `write`, the function for `qsort`, a text after its 16th character, the text of `die()`;
+- something past the bounds: a name of 8 characters or more (`strcmp(user, "maintainer")`), a test for `len > 64`, the thirtieth round of a loop;
+- a null pointer, a negative length, or two pointers to the same place;
+- a part of a line that no tried input reaches, such as one side of an `||`, or a check that was removed. At best the report names a line;
+- a declaration that changes while no function does: a function or a variable becomes `static`, a `typedef` loses its sign;
+- what only the optimizer acts on, such as an `int` written through a `float *`, or whether two arrays lie side by side;
+- a header that git tracks and the build changes (the committed one is read), or two committed headers that hold the same, of which `#import` skips one;
+- a file that the check finds where the build does not, or the other way round. Eight such ways are known, among them a path that climbs out of the checkout and back in (`#if __has_include("../../tree/src/a.c")`, since shipm's own checkout is always a folder named `tree`), a header beside the checkout or behind a link in a header folder, a project's own `ctype.h`, a committed precompiled header, and a copy of a header that keeps its time stamp;
+- a function the pull request defines under a name gcc calls by itself, such as `__popcountdi2` for `__builtin_popcountl`;
+- a variable that has the name of a constant of a 64-bit enumeration;
+- the order of writes that another thread can see.
+
+Each way that was found and closed is a test: [`tests/attacks`](tests/attacks) holds one folder for each pull request that was written to fool or stop the check, beside about a hundred honest ones that must keep their answer, and the `tests/attacks_*.rs` files hold those that need more than two files.
+
+**What an honest project pays.** Some rules that keep a wrong `same` out also cost right ones. When shipm finds no difference, these are `unknown` even though nothing is wrong:
+
+- a function that keeps a count or a "told you once" flag in a `static` variable;
+- a function that reaches a `volatile` or an atomic variable;
+- a function that uses `_Generic`, `__builtin_constant_p` on something that is no constant, a `?:` inside `typeof` or `sizeof` that decides the type, `[0 ... 7] = x` in an initializer, or `'\e'`;
+- a function that uses a vector, or computes with a bit-field wider than an `int`. None of 415 functions in libuv and c-ares lost its answer to the comparison of types;
+- a function whose result could depend on an order C leaves open, such as `size += count(&b)` where `count` is in another file and could change `size`. In 14 files of four C projects this was 15 of 534 functions;
+- a function that hands outside code a structure, a pointer to a pointer, as `strtol(s, &end, 10)` does, or more than 1,024 bytes to fill;
+- a function that calls something like `die("bad %d", x)`, or hands `printf` a pointer.
+
+These are `unknown` in any case:
+
+- every function of a file built with `-fwrapv`, `-fno-strict-overflow` or another flag that changes what code means; the Linux kernel's style of C needs them;
+- a function that uses `long double`, a 16-bit float or a complex number;
+- a function that uses a pointer as a number, to test its alignment or to hash it;
+- a function that runs before or after `main` (`constructor`, `destructor`);
+- code that includes a generated file whose name does not end like a header's (`table.txt`, a generated `.c`), or a generated header in a folder git tracks nothing in, when the build names only a folder above it (`-I.` for `gen/version.h`): add `-Igen`;
+- a build that reads its headers through a symbolic link the project commits (`-Iinc`, where `inc` leads to `src`): name the real folder instead;
+- code that includes a committed file where your checkout has another that git does not track, because the build writes over it or another branch left it there;
+- a build that reads a header through a link out of the checkout, other than into `/usr`.
+
+The rules cost time as well: about 20 % more where a function writes a global variable, 0.1 to 0.6 seconds of processor time to compare the types of one function, and 4 to 8 % for keeping a check's tools within 5 GB.
+
+**What else gives `unknown`, or less than it should.** These are known defects and missing parts:
+
+- Pointers to structures, returned structures, returned pointers, function pointers and concurrency are not supported.
+- A change to code that reads a `_Bool` through a pointer can read as `both_misbehave`: the model checker fills the buffer with bytes that are no `_Bool`, and both versions fail on them.
+- A change that shows only on an input where both versions fail a check, such as a shift that is too wide, is `both_misbehave`. The report says only that what the versions do after the failure is not compared.
+- A function that has outside code fill in a local variable it did not set first (`struct stat st; stat(path, &st);`, a buffer for `read`) is `unknown: not reproduced`, or `conditional` after a real change. shipm looks first with stand-ins that write nothing, and there the variable holds anything. With `struct stat st = {0};` it gets its answer.
+- A function that calls `memchr`, `strstr` or `strnlen` is `unknown`: CBMC has no body for them. So is one with its parameters declared in the old style, `int f(x) int x;`.
+- Two calls to functions of the math library in another order (`sin(a)` and `cos(b)`) read as `conditional`. The replay is not linked with that library (`-lm`), so a real difference in such code is at best `conditional` too.
+- CBMC has no body for `strtoul`, `strtoll` and `strtoull`, with the same effect.
+- A change to the flags of `open` reads as `both_misbehave`, because the replay uses `open` itself.
+- An `extern inline` function is `unknown` when it is the one compared. As a helper it is fine.
+- `__attribute__((...))` between a function's return type and its name can be taken for the name, and what uses that function is then `unknown`.
+- A member name inside `offsetof` can be renamed with the old version's names, and the file then does not compile.
+- A type spelled another way (`struct S` to a typedef of it) counts as a changed signature, and a structure whose tag differs between the versions gives CBMC's raw error as the reason.
+- A `main` that may end without a `return` is `unknown`.
+- A function with long loops or heavy arithmetic can reach the time cap (120 seconds unless `--time-cap` sets another), and CBMC sometimes ends with an error of its own. Both are `unknown`, with that reason.
+- shipm's own memory has no cap, only that of its tools. It reads no source file over 32 MB, and one near that size makes it hold about 2 GB.
 
 ## Status and roadmap
 
-shipm is at milestone 1 of 9. The GitHub Action is next.
+shipm is at **milestone 2 of 9**.
 
-1. **Command line for C** (this one): `shipm check BASE..HEAD` on a local repository with `compile_commands.json`, evaluated on real merged fixes and refactors.
-2. **GitHub Action for fork pull requests:** a digest-pinned container with no network after the build. It comes with a public suite of attacks that runs in shipm's own CI: prompt-injection text and hostile build scripts. Then a larger equivalence set, grown from the five refactors milestone 1 started with, to measure false alarms on commits that claim to change nothing.
-3. **A small local model on the CI machine** that drafts preconditions and stand-ins where the deterministic path cannot. Every draft is checked, and every assumption it adds is printed in the report. The model never decides a verdict.
-4. **shipm-bench:** coding agents fix real bugs, and shipm grades each fix by comparing it with the merged human fix.
-5. **Embedded C:** Zephyr (`native_sim`), Betaflight and INAV.
-6. **Rust with Kani** (old against new for `unsafe` code), and an MCP server, so a coding agent can check its own patch before it opens a pull request.
-7. **C++ (the subset CBMC handles), PX4 and ArduPilot**, through their SITL builds.
-8. **QLoRA:** tune the small model on replay-checked preconditions, and publish the result either way.
-9. **Real users:** receipts on the author's own outgoing pull requests, then offers to maintainers.
+| | Milestone | State |
+|---|---|---|
+| 1 | **Command line for C.** `shipm check BASE..HEAD` on a repository with its own build flags, evaluated on merged fixes and refactors. | done |
+| 2 | **GitHub Action for pull requests from forks.** Two workflows, so a stranger's code never runs beside a token that can write; a released program pinned by its hash; the check hardened against code written to fool or stop it, with those pull requests as a public test suite; a larger evaluation. | built, not released: it ends with v0.2.0 |
+| 3 | **A small local model on the runner.** It drafts preconditions and stand-ins where the fixed rules cannot. Every draft is checked and printed, and the model never decides an outcome. | not started |
+| 4 | **shipm-bench.** Coding agents fix real bugs, and shipm grades each fix against the merged human fix. | not started |
+| 5 | **Embedded C.** Zephyr (`native_sim`), Betaflight and INAV. | not started |
+| 6 | **Rust with Kani,** old against new for `unsafe` code, and an MCP server. | the MCP server is done, ahead of its turn ([`shipm mcp`](#coding-agents-mcp)); Rust is not started |
+| 7 | **C++,** the subset CBMC handles, with PX4 and ArduPilot through their SITL builds. | not started |
+| 8 | **QLoRA.** Tune the small model on preconditions that a replay checked, and publish the result either way. | not started |
+| 9 | **Real users.** Receipts on the author's own outgoing pull requests, then offers to maintainers. | not started |
+
+**What is left of milestone 2:**
+
+1. Close the known ways to a wrong `same`, [listed above](#limits), each with its test.
+2. Run the evaluation over every set and publish the numbers here, with a written look at each false alarm.
+3. Release v0.2.0: the program and its hash, the Action's workflow files at work on this repository, and pull requests that show the comment.
+
+**After the release, before milestone 3:**
+
+1. Pointers to structures. Most `unknown` answers on real projects have this reason.
+2. The defects above, each with the evaluation's numbers before and after.
+3. `-fwrapv`, applied to the model and to the replay.
+
+[docs/design.md](docs/design.md#milestones) has the longer plan.
 
 ## Building and testing
 
 ```sh
 cargo build
-cargo test --all
+cargo test --all --no-fail-fast
 ```
 
-The unit tests run on any OS. On Linux, the suite also compiles the generated harnesses with `cc` and `goto-cc` and runs CBMC and the replay binary, so it needs those tools installed. On Ubuntu 24.04, `tools/install-linux-deps.sh` installs CBMC 6.11.0 (with its SHA-256 checked), gcc and bubblewrap. CI runs the whole suite on every push, including `shipm check` end to end on the fixture repositories.
+The tests need Linux with the tools from `tools/install-linux-deps.sh`. Without them they fail; they do not skip.
 
 ## Related work
 
-Comparing two versions of a program is an old research idea. shipm builds on it: regression verification (Godlin and Strichman), SymDiff (Lahiri et al.), under-constrained symbolic execution of patches in UC-KLEE (Ramos and Engler), and shadow symbolic execution (Palikareva, Kuchta and Cadar). shipm's contribution is to make the idea practical: a tool a maintainer runs on an ordinary pull request with the project's own build flags, which replays every difference before reporting it and leaves a receipt that anyone can check.
+Comparing two versions of a program is an old research idea: regression verification (Godlin and Strichman), SymDiff (Lahiri et al.), patch checking with UC-KLEE (Ramos and Engler), and shadow symbolic execution (Palikareva, Kuchta and Cadar). shipm applies it to an ordinary pull request with the project's own build flags, and runs each difference before it reports it.
 
 ## License
 
