@@ -1,8 +1,8 @@
 //! `shipm comment` against a fake `gh`, first on `PATH`. It records every
 //! call, so a test can name each request made to GitHub, in order. It keeps
-//! the pull request's comments as files, which two jobs can share, and
-//! answers its n-th other call with the n-th canned answer. No test touches
-//! the network.
+//! the pull request's comments as files, which two jobs can share, says that
+//! the target branch has a commit unless a test says otherwise, and answers its
+//! n-th other call with the n-th canned answer. No test touches the network.
 #![cfg(unix)]
 
 mod common;
@@ -48,6 +48,9 @@ const MARK: &str = "<!-- shipm-comment run=500 attempt=1 \
     head=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb target=0d6e4079e36703eb -->";
 const UPDATE: &str = "--method PATCH repos/o/r/issues/comments/90 --input BODY";
 
+/// Whether the target branch has the commit the receipt compares from.
+const ON_MAIN: &str = "repos/o/r/compare/dddddddddddddddddddddddddddddddddddddddd...refs/heads/main?per_page=1";
+
 fn compare() -> String {
     format!("repos/o/r/compare/{TIP}...{HEAD}?per_page=1")
 }
@@ -69,6 +72,8 @@ store() {
   { printf '{"id":%s,"user":{"login":"github-actions[bot]","type":"Bot"},' "$1"; sed 's/^{//' "$input"; } > "$here/new"
   mv "$here/new" "$all/$1"
   cat "$all/$1"
+  # Another job that writes over it each time.
+  if [ -f "$here/over" ]; then cp "$here/over" "$all/$1"; fi
 }
 missing() { echo "gh: Not Found (HTTP 404)" >&2; exit 1; }
 canned() {
@@ -109,6 +114,20 @@ case "$line" in
 *"/git/commits/"*) [ -f "$here/commit-${line##*/}" ] || missing; cat "$here/commit-${line##*/}" ;;
 *"/actions/runs/"*"/artifacts?"*) canned ;;
 *"/actions/runs/"*) [ -f "$here/run-${line##*/}" ] || missing; cat "$here/run-${line##*/}" ;;
+*"...refs/heads/"*)
+  old=${line##*/compare/} old=${old%%...*}
+  if [ -f "$here/shared" ]; then old=$(cat "$here/shared"); fi
+  echo "{\"merge_base_commit\":{\"sha\":\"$old\"},\"files\":[]}" ;;
+# Once the job wrote something: as it was last, or as a test says it is then.
+*/pulls/7)
+  if [ -f "$here/posted" ]; then
+    n=$(($(cat "$here/looks") + 1))
+    echo $n > "$here/looks"
+    while [ $n -gt 0 ] && [ ! -f "$here/pull-$n" ]; do n=$((n - 1)); done
+    cat "$here/pull-$n"
+  else
+    canned
+  fi ;;
 *) canned ;;
 esac
 "#;
@@ -168,7 +187,9 @@ impl Job {
         let dir = tempfile::tempdir().unwrap();
         let at = |name: &str| dir.path().join(name);
         common::script(&at("gh"), FAKE_GH);
-        for (name, text) in [("count", "0"), ("lists", "0"), ("calls", ""), ("event.json", &event.to_string())] {
+        for (name, text) in
+            [("count", "0"), ("lists", "0"), ("looks", "0"), ("calls", ""), ("event.json", &event.to_string())]
+        {
             fs::write(at(name), text).unwrap();
         }
         for name in ["comments", "ids", "gone", "barrier"] {
@@ -177,14 +198,13 @@ impl Job {
         for (n, answer) in answers.iter().enumerate() {
             fs::write(at(&format!("answer-{}", n + 1)), answer).unwrap();
         }
+        fs::write(at("pull-0"), answers.last().map_or(&[][..], |a| a)).unwrap();
         let job = Job(dir);
         job.has_commit(MERGE, &[TIP, HEAD]);
-        for id in [500, 501] {
-            let mut run = event["workflow_run"].clone();
-            if run.is_object() {
-                (run["id"], run["run_attempt"]) = (json!(id), json!(2));
-                job.has_run(id, &run);
-            }
+        for id in [499, 500, 501] {
+            let mut run = check_run(id);
+            run["run_attempt"] = json!(2);
+            job.has_run(id, &run);
         }
         job
     }
@@ -198,6 +218,16 @@ impl Job {
     /// GitHub knows the run `id`.
     fn has_run(&self, id: u64, run: &Value) {
         fs::write(self.0.path().join(format!("run-{id}")), run.to_string()).unwrap();
+    }
+
+    /// From the look after the n-th write on, the pull request is this.
+    fn is_after(&self, n: u32, pull: &Value) {
+        fs::write(self.0.path().join(format!("pull-{n}")), pull.to_string()).unwrap();
+    }
+
+    /// The target branch does not have the receipt's old commit: they share `sha`.
+    fn target_shares(&self, sha: &str) {
+        fs::write(self.0.path().join("shared"), sha).unwrap();
     }
 
     /// Another job stores `comment` right after this one read its n-th list.
@@ -258,17 +288,22 @@ fn pull(number: u64, head: &str) -> Value {
     })
 }
 
+/// A run of the check for the pull request's commit.
+fn check_run(id: u64) -> Value {
+    json!({
+        "id": id, "run_attempt": 1, "name": "shipm", "path": ".github/workflows/shipm.yml",
+        "event": "pull_request", "conclusion": "success", "head_sha": HEAD, "head_branch": "fix/ring",
+        "head_repository": {"id": 2, "full_name": "forker/r", "owner": {"login": "forker"}},
+        "pull_requests": [],
+    })
+}
+
 fn world(receipt: &[u8]) -> World {
     World {
         event: json!({
             "action": "completed",
             "repository": {"full_name": "o/r"},
-            "workflow_run": {
-                "id": 500, "run_attempt": 1, "name": "shipm", "path": ".github/workflows/shipm.yml",
-                "event": "pull_request", "conclusion": "success", "head_sha": HEAD, "head_branch": "fix/ring",
-                "head_repository": {"id": 2, "full_name": "forker/r", "owner": {"login": "forker"}},
-                "pull_requests": [],
-            },
+            "workflow_run": check_run(500),
         }),
         pulls: json!([pull(7, HEAD)]),
         files: json!([{"filename": "src/ring.c"}]),
@@ -441,6 +476,21 @@ fn no_result(ran: &Ran, why: &str) {
     assert_eq!(ran.body.as_deref(), Some(NO_RESULT), "{}", ran.log);
 }
 
+/// The same for a run that compared with something else than the target branch.
+fn not_compared(ran: &Ran, why: &str) {
+    assert_eq!(ran.code, 2, "{}", ran.log);
+    assert!(ran.log.contains("shipm: error: ") && ran.log.contains(why), "{}", ran.log);
+    assert_eq!(ran.body, Some(not_compared_text()), "{}", ran.log);
+}
+
+/// The notice then: the usual one, and what a maintainer can do.
+fn not_compared_text() -> String {
+    NO_RESULT.trim_end().to_string()
+        + " That run did not compare with the branch this pull request targets now. This can happen when the target \
+           branch was changed just before: GitHub may still start the check from the old one. The next push, or an \
+           edit of the pull request's title, starts a new check; running this one again does not help.\n"
+}
+
 fn silent(ran: &Ran, why: &str) {
     assert_eq!(ran.code, 0, "{}", ran.log);
     assert!(ran.log.contains("nothing to post: ") && ran.log.contains(why), "{}", ran.log);
@@ -461,7 +511,7 @@ fn creates_a_comment() {
         ran.calls,
         [
             &[PULLS, &compare(), TREE_BASE, TREE_HEAD, PULL, COMMIT_MERGE, TREE_TIP, TREE_MERGE][..],
-            &[ARTIFACTS, ZIP, COMMIT_MERGE, PULL, COMMENTS, CREATE, COMMENTS],
+            &[ARTIFACTS, ZIP, ON_MAIN, PULL, COMMENTS, CREATE, PULL, COMMENTS],
         ]
         .concat(),
         "every request, in order"
@@ -513,7 +563,7 @@ fn its_own_comment_is_found_behind_a_hundred_others() {
     let ran = w.run();
     let second = "repos/o/r/issues/7/comments?per_page=100&page=2";
     let update = UPDATE.replace("90", "190");
-    assert_eq!(ran.calls[11..], [PULL, COMMENTS, second, &update, COMMENTS, second], "{}", ran.log);
+    assert_eq!(ran.calls[11..], [PULL, COMMENTS, second, &update, PULL, COMMENTS, second], "{}", ran.log);
 }
 
 #[test]
@@ -565,7 +615,7 @@ fn a_receipt_is_about_the_target_branch_as_it_was_or_later() {
     assert!(body.contains("`eeeeeeeeeeee..cccccccccccc`: 1 same") && body.contains("as of commit `eeeeeeeeeeee`"));
     // An old state of it, or another branch: from before a change of target.
     for shared in [OLDER, BASE] {
-        no_result(&merged_into(OLDER, shared), "does not have the target branch's dddd");
+        not_compared(&merged_into(OLDER, shared), "does not have the target branch's dddd");
     }
 }
 
@@ -624,7 +674,7 @@ fn a_push_while_the_comment_job_runs_is_seen() {
 fn an_older_run_does_not_overwrite_a_newer_one() {
     let mut w = world(&honest());
     for (run, attempt) in [(501, 1), (500, 2)] {
-        w.comments = json!([own_comment(run, attempt)]);
+        w.comments = json!([result_comment(90, run, attempt, HEAD)]);
         silent(&w.run(), &format!("the comment has the result of run {run}, attempt {attempt}"));
     }
     // Run ids are numbers, not text; the same attempt again is no older.
@@ -651,7 +701,7 @@ fn a_changed_workflow_makes_the_receipt_prove_nothing() {
         let trees = ["repos/o/r/git/trees/g1", "repos/o/r/git/trees/g2"];
         assert_eq!(
             ran.calls,
-            [PULLS, &compare(), TREE_BASE, TREE_HEAD, trees[0], trees[1], PULL, COMMENTS, CREATE, COMMENTS],
+            [PULLS, &compare(), TREE_BASE, TREE_HEAD, trees[0], trees[1], PULL, COMMENTS, CREATE, PULL, COMMENTS],
             "{}",
             ran.log
         );
@@ -993,7 +1043,7 @@ fn a_run_without_a_result_replaces_an_older_result() {
     w.comments = json!([own_comment(499, 1)]);
     let ran = w.run_without_artifact();
     no_result(&ran, "pull request 7: comment updated: run 500 has no artifact shipm-receipt-7-");
-    assert_eq!(ran.calls[8..], [ARTIFACTS, PULL, COMMENTS, UPDATE, COMMENTS]);
+    assert_eq!(ran.calls[8..], [ARTIFACTS, PULL, COMMENTS, UPDATE, PULL, COMMENTS]);
 }
 
 #[test]
@@ -1097,7 +1147,8 @@ fn a_job_whose_comment_is_not_the_oldest_gives_it_up() {
     let job = Job::new(&w.event, &w.answers(), &stored);
     job.stored_after(1, &result_comment(90, 499, 1, HEAD));
     let ran = job.run();
-    assert_eq!(ran.calls[12..], [COMMENTS, CREATE, COMMENTS, UPDATE, COMMENTS, &delete(1000)], "{}", ran.log);
+    let calls = [COMMENTS, CREATE, PULL, COMMENTS, UPDATE, PULL, COMMENTS, &delete(1000)];
+    assert_eq!(ran.calls[12..], calls, "{}", ran.log);
     let (id, body) = stored.only();
     assert!(id == 90 && body.starts_with(MARK), "{body}");
     // This run is older: it only takes its own away.
@@ -1106,7 +1157,7 @@ fn a_job_whose_comment_is_not_the_oldest_gives_it_up() {
     job.stored_after(1, &result_comment(90, 501, 1, HEAD));
     let ran = job.run();
     let run = "repos/o/r/actions/runs/501";
-    assert_eq!(ran.calls[12..], [COMMENTS, CREATE, COMMENTS, run, &delete(1000)], "{}", ran.log);
+    assert_eq!(ran.calls[12..], [COMMENTS, CREATE, PULL, COMMENTS, run, &delete(1000)], "{}", ran.log);
     assert!(stored.only().1.contains("run=501"));
 }
 
@@ -1165,7 +1216,7 @@ fn a_comment_that_is_gone_or_not_listed_yet_is_no_error() {
     let job = Job::new(&w.event, &w.answers(), &stored);
     job.gone_after(1, 1000);
     let ran = job.run();
-    assert_eq!(ran.calls[12..], [COMMENTS, CREATE, COMMENTS], "{}", ran.log);
+    assert_eq!(ran.calls[12..], [COMMENTS, CREATE, PULL, COMMENTS], "{}", ran.log);
     assert_eq!(ran.code, 0);
 }
 
@@ -1203,7 +1254,7 @@ fn a_comment_about_an_earlier_state_gives_way_to_a_notice() {
     for outdated in [own_comment(499, 1), retargeted, earlier_notice, own_text(90, "<!-- shipm-comment ? -->")] {
         let (ran, stored) = look(&json!([outdated]));
         assert_eq!((ran.code, &*ran.log), (0, "shipm: pull request 7: comment updated\n"));
-        assert_eq!(ran.calls, [PULL, PULL, COMMENTS, UPDATE, COMMENTS]);
+        assert_eq!(ran.calls, [PULL, PULL, COMMENTS, UPDATE, PULL, COMMENTS]);
         assert_eq!(stored.only(), (90, WAITING.to_string()));
     }
 }
@@ -1364,7 +1415,7 @@ fn a_pull_request_that_cannot_be_merged_has_no_result() {
 #[test]
 fn only_a_real_run_of_the_check_counts_as_newer() {
     let mut w = world(&honest());
-    let newer = |attempt: u64| json!([own_comment(501, attempt)]);
+    let newer = |attempt: u64| json!([result_comment(90, 501, attempt, HEAD)]);
     let run = |comments: &Value, change: &dyn Fn(&mut Value)| {
         let stored = Stored::new(comments);
         let job = Job::new(&w.event, &w.answers(), &stored);
@@ -1381,7 +1432,8 @@ fn only_a_real_run_of_the_check_counts_as_newer() {
         run(&newer(1), &|r| r["head_branch"] = json!("other")),
         run(&newer(1), &|r| r["head_repository"]["id"] = json!(3)),
         run(&newer(1), &|r| r["head_repository"] = Value::Null),
-        run(&json!([own_comment(502, 1)]), &|_| {}),
+        run(&newer(1), &|r| r["head_sha"] = json!(OLDER)),
+        run(&json!([result_comment(90, 502, 1, HEAD)]), &|_| {}),
     ] {
         assert_eq!((ran.code, wrote(&ran)), (0, UPDATE), "{}", ran.log);
         assert!(ran.body.unwrap().starts_with(MARK));
@@ -1422,4 +1474,154 @@ fn a_control_character_written_as_text_by_gh_leaves_a_receipt() {
     assert_ne!(sent, r.to_json());
     let ran = world(sent.as_bytes()).run();
     assert!(ran.body.unwrap_or_default().contains("1 new_crash"), "{}", ran.log);
+}
+
+#[test]
+fn a_receipt_from_a_commit_that_is_not_on_the_target_branch_is_refused() {
+    // Also when it is the very commit GitHub names as the base, and when the
+    // merge GitHub has now is still the one into the other branch.
+    let w = world(&honest());
+    let why = "compares from dddddddddddddddddddddddddddddddddddddddd, which is not on the target branch";
+    let run = |w: &World, comments: &Value| {
+        let stored = Stored::new(comments);
+        let job = Job::new(&w.event, &w.answers(), &stored);
+        job.target_shares(BASE);
+        job.run()
+    };
+    not_compared(&run(&w, &json!([])), why);
+    // It ends an older result, and a result for the same commit and target stays.
+    not_compared(&run(&w, &json!([own_comment(499, 1)])), why);
+    refused(&run(&w, &json!([result_comment(90, 499, 1, HEAD)])), "the comment has the result of run 499");
+    // The notice stays when only the title was edited, and the next result replaces it.
+    let notice = json!([own_text(90, &not_compared_text())]);
+    silent(&look(&notice).0, "the comment says already that there is no result");
+    let ran = comment(&w.event, &w.answers(), &notice);
+    assert!(wrote(&ran) == UPDATE && ran.body.unwrap().starts_with(MARK), "{}", ran.log);
+}
+
+#[test]
+fn the_target_branch_is_asked_for_by_its_full_name() {
+    let mut w = world(&honest());
+    let mut now = pull(7, HEAD);
+    now["base"]["ref"] = json!("fix#1/a%2e&b?");
+    (w.pulls, w.pull_now) = (json!([now]), now);
+    // The receipt is named after the branch too.
+    let mut answers = w.answers();
+    let at = answers.len() - 3;
+    let name = "shipm-receipt-7-TARGET.json";
+    answers[at] = artifacts(json!([{"id": 31, "name": name, "size_in_bytes": 9, "expired": false}]));
+    let hash = <sha2::Sha256 as sha2::Digest>::digest(b"fix#1/a%2e&b?");
+    let hash: String = hash[..8].iter().map(|b| format!("{b:02x}")).collect();
+    answers[at] = String::from_utf8(answers[at].clone()).unwrap().replace("TARGET", &hash).into_bytes();
+    let ran = comment(&w.event, &answers, &json!([]));
+    let asked = ON_MAIN.replace("heads/main", "heads/fix%231/a%252e%26b%3F");
+    assert!(ran.code == 0 && ran.calls.contains(&asked), "{}{:?}", ran.log, ran.calls);
+}
+
+#[test]
+fn a_write_that_came_too_late_ends_as_the_notice() {
+    // The other job's notice was there before this one wrote over it, and
+    // that job has ended. A push, and a change of target.
+    let mut release = pull(7, HEAD);
+    release["base"]["ref"] = json!("release");
+    let mut closed = pull(7, LATER);
+    closed["state"] = json!("closed");
+    let of_main = WAITING.replace(HEAD, LATER).replace("bbbbbbbbbbbb", "cccccccccccc");
+    let w = world(&honest());
+    let looks = [pull(7, HEAD), pull(7, HEAD)].map(|v| v.to_string().into_bytes()).to_vec();
+    for (now, notice) in
+        [(pull(7, LATER), of_main.clone()), (release, WAITING.replace(MAIN, "a4d451ec23463726")), (closed, of_main)]
+    {
+        // With a result, without one, and when the late job itself only looked.
+        for (event, answers) in [
+            (&w.event, w.answers()),
+            (&w.event, w.answers_without_artifact()),
+            (&changed_event("synchronize"), looks.clone()),
+        ] {
+            let stored = Stored::new(&json!([own_comment(499, 1)]));
+            let job = Job::new(event, &answers, &stored);
+            job.stored_after(1, &own_text(90, &notice));
+            job.is_after(1, &now);
+            let ran = job.run();
+            assert_eq!(stored.only(), (90, notice.clone()), "{}", ran.log);
+            assert!(ran.log.contains("it moved on from bbbb"), "{}", ran.log);
+            let end = [UPDATE, PULL, COMMENTS, UPDATE, PULL, COMMENTS];
+            assert_eq!(ran.calls[ran.calls.len() - 6..], end, "{}", ran.log);
+        }
+    }
+}
+
+#[test]
+fn a_late_job_leaves_the_result_for_the_later_commit() {
+    // The check of the later commit was quicker than this job's second look.
+    let w = world(&honest());
+    let stored = Stored::new(&json!([]));
+    let job = Job::new(&w.event, &w.answers(), &stored);
+    let mut run = check_run(501);
+    run["head_sha"] = json!(LATER);
+    job.has_run(501, &run);
+    job.is_after(1, &pull(7, LATER));
+    let result = result_comment(1001, 501, 1, LATER);
+    job.stored_after(1, &result);
+    let ran = job.run();
+    assert_eq!(ran.code, 0, "{}", ran.log);
+    assert_eq!(stored.only(), (1000, result["body"].as_str().unwrap().to_string()), "{}", ran.log);
+}
+
+#[test]
+fn the_last_thing_a_job_does_is_not_to_write_a_result() {
+    // Another job takes its text away each time, until this one gives up. A
+    // result written then would have no look after it.
+    let w = world(&honest());
+    let stored = Stored::new(&json!([own_comment(499, 1)]));
+    let job = Job::new(&w.event, &w.answers(), &stored);
+    fs::write(job.0.path().join("over"), own_comment(498, 1).to_string()).unwrap();
+    let ran = job.run();
+    assert!(ran.code == 2 && ran.log.contains("other jobs kept changing the comment"), "{}", ran.log);
+    assert_eq!(ran.calls.iter().filter(|c| *c == UPDATE).count(), 4);
+    assert_eq!(ran.calls[ran.calls.len() - 3..], [UPDATE, PULL, COMMENTS]);
+}
+
+#[test]
+fn a_made_up_mark_keeps_nothing_away() {
+    let words = "**shipm**: 9 same";
+    let marked = |run: u64, attempt: u64| {
+        json!([own_text(
+            90,
+            &format!("<!-- shipm-comment run={run} attempt={attempt} head={HEAD} target={MAIN} -->\n{words}")
+        )])
+    };
+    let mut earlier = check_run(499);
+    earlier["head_sha"] = json!(OLDER);
+    let mut echo = check_run(499);
+    echo["path"] = json!(".github/workflows/echo.yml");
+    // No run at all, one of the check for an earlier commit, one of another
+    // workflow, an attempt there was not, and the marks of the two notices.
+    for (comments, known) in [
+        (marked(1, 1), None),
+        (marked(499, 1), Some(&earlier)),
+        (marked(499, 1), Some(&echo)),
+        (marked(499, 3), None),
+        (marked(0, 0), None),
+        (marked(0, 1), None),
+        (marked(0, 9), None),
+    ] {
+        // To the job that looks, and to the one after a run without a receipt.
+        let w = world(&honest());
+        let looks = [pull(7, HEAD), pull(7, HEAD)].map(|v| v.to_string().into_bytes()).to_vec();
+        for (event, answers, left) in
+            [(&changed_event("edited"), looks, WAITING), (&w.event, w.answers_without_artifact(), NO_RESULT)]
+        {
+            let stored = Stored::new(&comments);
+            let job = Job::new(event, &answers, &stored);
+            known.iter().for_each(|run| job.has_run(499, run));
+            let ran = job.run();
+            assert_eq!(stored.only(), (90, left.to_string()), "{comments} {}", ran.log);
+        }
+    }
+    // Words after those of a real notice are not shipm's either.
+    for notice in [WAITING.to_string(), NO_RESULT.to_string(), not_compared_text()] {
+        let (ran, stored) = look(&json!([own_text(90, &format!("{notice}{words}"))]));
+        assert_eq!(stored.only(), (90, WAITING.to_string()), "{}", ran.log);
+    }
 }

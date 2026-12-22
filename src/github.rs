@@ -1,6 +1,7 @@
 //! What `shipm comment` asks of GitHub, each question one `gh api` call. gh
-//! holds the token; shipm never reads it. Commits are always named by SHA,
-//! so an answer about one cannot change while the comment is being made.
+//! holds the token; shipm never reads it. Commits are named by SHA, so an
+//! answer about one cannot change while the comment is being made. The one
+//! question about a branch is whether it has a commit.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -188,6 +189,12 @@ impl GitHub {
         }
     }
 
+    /// The commit `sha` and the newest one of the repository's own `branch`.
+    pub fn compare_with_branch(&self, sha: &str, branch: &str) -> Result<Comparison> {
+        // In full, so that no tag of the same name is meant.
+        self.compare(sha, &format!("refs/heads/{}", in_path(branch)))
+    }
+
     pub fn compare(&self, base: &str, head: &str) -> Result<Comparison> {
         #[derive(Deserialize)]
         struct Answer {
@@ -323,6 +330,12 @@ impl GitHub {
         }
         Ok(done.output.stdout)
     }
+}
+
+/// A branch's name as part of an address: it can hold a `#` or a `%`.
+fn in_path(branch: &str) -> String {
+    let plain = |b: u8| b.is_ascii_alphanumeric() || b"-_./".contains(&b);
+    branch.bytes().map(|b| if plain(b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
 }
 
 /// Whether gh failed because GitHub has no such thing.
