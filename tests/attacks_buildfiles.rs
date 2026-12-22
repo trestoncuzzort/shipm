@@ -72,6 +72,20 @@ fn one_of_two_builds_has_other_code() {
     assert_eq!(built(FAST_F, &["gcc -std=c11 -DFAST", "gcc -std=c11"]).outcome("f"), "changed");
 }
 
+/// The text is the same in both, and in one of them `inline` leaves the
+/// function to another file.
+#[test]
+fn one_of_two_builds_gives_inline_its_old_meaning() {
+    let inline = format!("inline {SAME_F}");
+    assert_eq!(built(&inline, &["gcc -std=gnu89", "gcc -std=gnu90 -O2"]).outcome("f"), "same");
+    for old in ["gcc -std=gnu89", "gcc -std=gnu11 -fgnu89-inline"] {
+        let run = built(&inline, &[old, "gcc -std=gnu11"]);
+        assert_eq!(run.outcome("f"), "unknown", "{old}: {:#}", run.function("f"));
+        let reason = run.reason("f");
+        assert!(reason.contains("in 2 ways") && reason.contains("may be the one that runs"), "{old}: {reason}");
+    }
+}
+
 /// Both builds have the same code, but one of them is no build a check knows.
 #[test]
 fn one_of_two_builds_cannot_be_checked() {

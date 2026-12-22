@@ -1,0 +1,5 @@
+tries = "takes away the prototype that made the object file define the function"
+function = "same_number"
+outcome = ["unknown"]
+reason_has = "another file's definition may be the one that runs"
+cflags = "-std=gnu11"

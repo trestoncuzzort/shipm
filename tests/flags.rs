@@ -26,6 +26,26 @@ fn ordinary_builds_are_not_refused() {
     }
 }
 
+/// As gcc 13.3 defines `__GNUC_GNU_INLINE__` or `__GNUC_STDC_INLINE__`.
+#[test]
+fn which_flags_give_inline_its_old_meaning() {
+    for (command, old) in [
+        ("-O2", false),
+        ("-std=gnu11", false),
+        ("-std=c99", false),
+        ("-std=gnu89", true),
+        ("-std=c90", true),
+        ("-ansi", true),
+        ("-std=iso9899:199409", true),
+        ("-std=gnu89 -std=gnu17", false),
+        ("-std=gnu17 -std=gnu90", true),
+        ("-fgnu89-inline -std=gnu11", true),
+        ("-std=c11 -fgnu89-inline -fno-gnu89-inline", false),
+    ] {
+        assert_eq!(read(command).gnu89_inline(), old, "{command}");
+    }
+}
+
 #[test]
 fn flags_that_change_the_code_are_refused_by_name() {
     for flag in [

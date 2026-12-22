@@ -1,0 +1,5 @@
+tries = "declares the function extern where that does not count, in a body"
+function = "two_more"
+outcome = ["unknown"]
+reason_has = "another file's definition may be the one that runs"
+cflags = "-std=gnu11"

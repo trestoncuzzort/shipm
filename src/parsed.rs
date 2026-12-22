@@ -45,6 +45,8 @@ pub struct ParsedUnit {
     pub probe: Probe,
     /// What the text says that the linked program does not show.
     pub source: Source,
+    /// `inline` has gcc's old meaning, the opposite of C's (`-std=gnu89`).
+    pub gnu89_inline: bool,
     /// What each part of an expression reads and writes: filled when the
     /// first `same` in this unit asks for it.
     pub order: OnceLock<Order>,
@@ -68,6 +70,7 @@ impl ParsedUnit {
             types: Typedefs::from_tree(&tree, &text),
             no_return: no_return_names_in(&tree, &text),
             source: Source::read(&text),
+            gnu89_inline: false,
             unit: Unit::from_tree(text, &tree),
             origins,
             probe: Probe::default(),

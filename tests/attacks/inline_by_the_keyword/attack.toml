@@ -1,0 +1,5 @@
+tries = "leaves the function out of the object file, so that callers run the one another file has"
+function = "same_number"
+outcome = ["unknown"]
+reason_has = "another file's definition may be the one that runs"
+cflags = "-std=gnu11"

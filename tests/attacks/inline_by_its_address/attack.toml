@@ -1,0 +1,5 @@
+tries = "calls a helper through a pointer, which leads to the definition of another file"
+function = "two_more"
+outcome = ["unknown"]
+reason_has = "another file's definition may be the one that runs"
+cflags = "-std=gnu11"

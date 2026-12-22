@@ -25,7 +25,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use crate::behind::ASSUMING;
 use crate::names::{Tag, NEW_SUFFIX, OLD_SUFFIX};
 
-pub use attributes::attribute_objection;
+pub use attributes::{attribute_objection, inline_definitions};
 pub use order::Order;
 pub use source::{link_objection, Names, Source};
 pub use unseen::{undeclared_arguments, unseen, Variables};

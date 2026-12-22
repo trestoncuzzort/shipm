@@ -1,0 +1,5 @@
+tries = "is honest: inline alone, which defines the function before C99"
+function = "same_number"
+outcome = ["same"]
+cflags = "-std=gnu89"
+guard = true

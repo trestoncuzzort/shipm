@@ -1,0 +1,5 @@
+tries = "leaves the function out of the object file with extern inline and the flag that gives it the old meaning"
+function = "same_number"
+outcome = ["unknown"]
+reason_has = "another file's definition may be the one that runs"
+cflags = "-std=gnu11 -fgnu89-inline"

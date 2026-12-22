@@ -1326,7 +1326,9 @@ impl Run<'_> {
                     }
                 }
                 match same {
-                    true => probe::depends(name, &read[0], &read[1]),
+                    // The same text, but `inline` may mean something else.
+                    true => probe::depends(name, &read[0], &read[1])
+                        .or_else(|| audit::attribute_objection(name, &read[0], &read[1])),
                     false => Some("its code is not the code that was compared".into()),
                 }
             });
@@ -1378,6 +1380,7 @@ impl Run<'_> {
             .context("with other values for __LINE__, __DATE__, __TIME__, __TIMESTAMP__ and __FILE__")?;
         let texts = texts.map_err(|_| anyhow!("preprocessing {path} as the build does stopped"))??;
         let (mut unit, parse) = ParsedUnit::with_tree(checked.text, checked.origins)?;
+        unit.gnu89_inline = flags.gnu89_inline();
         let mut probe = Probe::read(&unit, &parse, &other.text, &mut || {
             for (values, name) in [(Values::OtherCtype, "__NO_CTYPE"), (Values::OtherPath, "__FILE__")] {
                 if !probe::same_code(unit.unit.text(), &read(values)?.text) {

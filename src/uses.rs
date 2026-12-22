@@ -14,6 +14,7 @@ use std::ops::Range;
 use sha2::{Digest, Sha256};
 use tree_sitter::{Node, Tree};
 
+use crate::audit::inline_definitions;
 use crate::cfuncs::next_node;
 use crate::changed::is_file;
 use crate::definitions::Definition;
@@ -639,7 +640,7 @@ pub fn spread(old: (&ParsedUnit, &str), new: (&ParsedUnit, &str)) -> Spread {
         }
     }
     let marked = marked_differently(old.0, new.0);
-    for name in &marked {
+    for (name, _) in &marked {
         changed.entry((false, name)).or_insert("");
     }
     let mut out = Spread { assembly, differs, ..Spread::default() };
@@ -669,9 +670,8 @@ pub fn spread(old: (&ParsedUnit, &str), new: (&ParsedUnit, &str)) -> Spread {
     for (name, why) in same_code.into_iter().filter(|(name, _)| live.contains(name)) {
         out.functions.insert(name.to_string(), Reached { distance: 1, why: why.to_string() });
     }
-    for name in marked.into_iter().filter(|name| live.contains(name)) {
-        let why = "carries an attribute that changed".to_string();
-        out.functions.insert(name.to_string(), Reached { distance: 1, why });
+    for (name, why) in marked.into_iter().filter(|(name, _)| live.contains(name)) {
+        out.functions.insert(name.to_string(), Reached { distance: 1, why: why.to_string() });
     }
     let of_all = hidden.contains("");
     for name in live.iter().filter(|name| of_all || hidden.contains(**name)) {
@@ -795,13 +795,18 @@ pub fn type_names(unit: &ParsedUnit) -> BTreeSet<&str> {
 }
 
 /// The functions both units define that carry other attributes in one than in
-/// the other, on whichever declaration: one on a prototype changes the
-/// function, and none of its own tokens.
-fn marked_differently<'a>(old: &ParsedUnit, new: &'a ParsedUnit) -> Vec<&'a str> {
+/// the other, or are an inline definition in one alone, and which of the two:
+/// what a prototype says changes the function, and none of its own tokens.
+fn marked_differently<'a>(old: &ParsedUnit, new: &'a ParsedUnit) -> Vec<(&'a str, &'static str)> {
+    let (was_inline, is_inline) = (inline_definitions(old), inline_definitions(new));
     let (was, is) = (old.source.marks(), new.source.marks());
     let before: HashSet<&str> = old.functions.iter().map(|f| f.name.as_str()).collect();
     let both = new.functions.iter().map(|f| f.name.as_str()).filter(|name| before.contains(name));
-    both.filter(|name| was.get(name) != is.get(name)).collect()
+    both.filter_map(|name| match was_inline.contains(name) == is_inline.contains(name) {
+        false => Some((name, "is declared inline in another way")),
+        true => (was.get(name) != is.get(name)).then_some((name, "carries an attribute that changed")),
+    })
+    .collect()
 }
 
 /// The functions that code outside the unit can reach.

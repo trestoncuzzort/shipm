@@ -14,7 +14,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::mem::take;
 
-use super::attributes::{Place, Placed, ASKS};
+use super::attributes::{Declared, Place, Placed, ASKS};
 use super::shown;
 use crate::flags::machine_objection;
 
@@ -25,6 +25,7 @@ pub struct Source {
     links: Vec<Link>,
     attributes: Vec<Placed>,
     switches: bool,
+    declared: Vec<Declared>,
 }
 
 /// A declaration, or a line, that changes what a name stands for.
@@ -87,6 +88,11 @@ impl Source {
     /// The attributes that can change what the code does.
     pub fn attributes(&self) -> &[Placed] {
         &self.attributes
+    }
+
+    /// The functions declared at file scope, and all that says `inline`.
+    pub(super) fn declared(&self) -> &[Declared] {
+        &self.declared
     }
 
     /// The same by the names they may stand on, each with its arguments.
@@ -199,6 +205,9 @@ pub struct Attribute {
     /// Between `[[` and `]]`, and there behind this name: `gnu::`.
     pub in_brackets: bool,
     pub scope: Option<String>,
+    /// Inside the declaration's parentheses, so on a parameter and not on the
+    /// function.
+    pub in_parentheses: bool,
     /// The text of its string arguments.
     pub text: Vec<u8>,
     /// Its arguments, token by token, without the parentheses around them.
@@ -362,8 +371,10 @@ impl Reader {
 
     fn take(&mut self, token: Token) {
         let after_bracket = take(&mut self.after_bracket);
-        self.now.start.get_or_insert(self.at);
-        self.now.begun |= !matches!(token, Token::Directive(_));
+        if !matches!(token, Token::Directive(_)) {
+            self.now.start.get_or_insert(self.at);
+            self.now.begun = true;
+        }
         match token {
             Token::Text(text) => self.text(&text),
             Token::Word(word) => {
@@ -490,7 +501,8 @@ impl Reader {
             return;
         }
         list.current = Some(self.now.attributes.len());
-        let attribute = Attribute { name, written, in_brackets: list.in_brackets, ..Attribute::default() };
+        let (in_brackets, in_parentheses) = (list.in_brackets, list.parens > 0);
+        let attribute = Attribute { name, written, in_brackets, in_parentheses, ..Attribute::default() };
         self.now.attributes.push(attribute);
     }
 
@@ -591,6 +603,7 @@ impl Reader {
     fn declared(&mut self, body: bool) {
         let done = take(&mut self.now);
         self.placed(&done);
+        self.declares(&done);
         for attribute in &done.attributes {
             if let Some(why) = attribute_objection(attribute) {
                 return self.refuse(why);
@@ -628,6 +641,22 @@ impl Reader {
                 at_file_scope: self.around.is_empty(),
             };
             self.out.attributes.extend(Placed::read(attribute, place));
+        }
+    }
+
+    /// Keeps what a declaration at file scope says about how its function is
+    /// linked.
+    fn declares(&mut self, done: &Declaration) {
+        let says = |spellings: &[&str]| done.words.iter().any(|w| spellings.contains(&w.as_str()));
+        let is_inline = says(&["inline", "__inline", "__inline__"]);
+        if self.around.is_empty() && (is_inline || done.is_function) {
+            self.out.declared.push(Declared {
+                names: self.names(done),
+                is_inline,
+                is_extern: says(&["extern"]),
+                is_static: says(&["static"]),
+                is_function: done.is_function,
+            });
         }
     }
 

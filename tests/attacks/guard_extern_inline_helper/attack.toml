@@ -1,0 +1,5 @@
+tries = "is honest: a helper that is extern inline, which defines it in C"
+function = "two_more"
+outcome = ["same"]
+cflags = "-std=gnu11"
+guard = true

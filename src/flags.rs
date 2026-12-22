@@ -178,6 +178,18 @@ impl Flags {
         }
     }
 
+    /// Whether `inline` has the meaning it had in gcc before C99: `extern
+    /// inline` is then the one that leaves no definition in the object file.
+    pub fn gnu89_inline(&self) -> bool {
+        const BEFORE_C99: &[&str] = &["c89", "c90", "gnu89", "gnu90", "iso9899:1990", "iso9899:199409"];
+        let said = self.compared.iter().rfind(|f| f.ends_with("gnu89-inline"));
+        let standard = self.applied.iter().rfind(|f| f.starts_with("-std=") || *f == "-ansi");
+        match said {
+            Some(flag) => flag == "-fgnu89-inline",
+            None => standard.is_some_and(|f| f.strip_prefix("-std=").is_none_or(|std| BEFORE_C99.contains(&std))),
+        }
+    }
+
     /// Whether the language is ISO C and not gcc's dialect of it.
     pub fn iso_c(&self) -> bool {
         let last = self.applied.iter().rfind(|f| f.starts_with("-std=") || *f == "-ansi");

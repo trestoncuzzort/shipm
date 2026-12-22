@@ -1,6 +1,6 @@
 //! Which attributes a comparison can stand beside, by place and spelling.
 
-use shipm::audit::attribute_objection;
+use shipm::audit::{attribute_objection, inline_definitions};
 use shipm::origin::Origins;
 use shipm::parsed::ParsedUnit;
 
@@ -205,4 +205,64 @@ fn a_declaration_the_parser_cannot_read_counts_by_its_own_name() {
                 (*s)(const struct dirent *)) __asm__(\"\" \"scandir64\") __attribute__((__nonnull__(1, 2)));\nint f(struct \
                 dirent d) { return d.n; }\n";
     passes(unit);
+}
+
+/// The functions of `text` that leave no definition in the object file, in
+/// C and in what gcc had before C99.
+fn inline_in(text: &str) -> [Vec<String>; 2] {
+    let mut unit = unit(text);
+    [false, true].map(|before_c99| {
+        unit.gnu89_inline = before_c99;
+        inline_definitions(&unit).into_iter().collect()
+    })
+}
+
+/// Each line was compiled with gcc 13.3, `-std=gnu11` and `-std=gnu89`, and
+/// its symbols read with nm A static one nothing calls is left out too, but
+/// no other file's can take its place.
+#[test]
+fn an_inline_definition_is_one_that_gcc_leaves_out() {
+    const G: &str = "int g(int x) { return x; }";
+    for (before, says, behind, in_c, before_c99) in [
+        ("", "", "", false, false),
+        ("", "inline", "", true, false),
+        ("", "__inline__", "", true, false),
+        ("", "__inline", "inline int g(int);", true, false),
+        ("", "inline", "int g(int);", false, false),
+        ("", "inline", "extern int g(int);", false, false),
+        ("", "inline", "extern inline int g(int);", false, false),
+        ("extern int g(int);", "inline", "", false, false),
+        ("typedef int t; t g(t);", "inline", "", false, false),
+        ("inline int g(int);", "", "", false, false),
+        ("static int g(int);", "inline", "", false, false),
+        ("", "static inline", "", false, false),
+        ("", "extern inline", "", false, true),
+        ("", "extern __inline", "int g(int);", false, true),
+        ("", "extern inline", "inline int g(int);", false, false),
+        // A declaration in a body does not count, nor one of something else.
+        ("", "inline", "int h(int x) { extern int g(int); return g(x); }", true, false),
+        ("struct g;", "inline", "struct g *h(int); int i(int (*g)(int));", true, false),
+        ("", "inline", "int h(int); __typeof__(g(1)) __h(int);", true, false),
+    ] {
+        let text = format!("{before}\n{says} {G}\n{behind}\n");
+        let found = inline_in(&text).map(|names| names == ["g"]);
+        assert_eq!(found, [in_c, before_c99], "{text}");
+    }
+}
+
+#[test]
+fn a_function_only_there_to_be_inlined_is_no_value() {
+    let marks = "__attribute__((__gnu_inline__, __always_inline__))";
+    let g = format!("extern __inline __m {marks} g(__m x) {{ return x; }}");
+    let text = |f: &str| format!("typedef int __m;\n#pragma GCC push_options\n{g}\n{f}\n");
+    let call = text("int f(int x) { return g(x); }");
+    passes(&call);
+    assert_eq!(inline_in(&call), [Vec::<String>::new(), Vec::new()]);
+    // A parameter or a variable can have the name of another one's.
+    passes(&text("int f(int x) { return g(x) + x; }"));
+    refused(&text("int f(int x) { int (*p)(int) = g; return p(x); }"), "gnu_inline");
+    refused(&text("static int (*const p)(int) = g; int f(int x) { return p(x); }"), "gnu_inline");
+    let elsewhere =
+        "extern inline __attribute__((gnu_inline)) int g(int x __attribute__((always_inline))) { return x; }";
+    refused(&format!("{elsewhere} int f(int x) {{ return g(x); }}"), "gnu_inline");
 }

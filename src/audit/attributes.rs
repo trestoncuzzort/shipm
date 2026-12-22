@@ -25,6 +25,7 @@ use std::ops::RangeInclusive;
 
 use super::shown;
 use super::source::{Attribute, Token, Tokens};
+use crate::definitions::Definition;
 use crate::endings::ENDINGS;
 use crate::floats::KNOWN_MODES;
 use crate::parsed::ParsedUnit;
@@ -102,7 +103,7 @@ const MEANING: &[&str] = &[
     "copy",
     "destructor",
     "fastcall",
-    "gnu_inline",
+    GNU_INLINE,
     "interrupt",
     "ms_abi",
     "naked",
@@ -120,6 +121,8 @@ const MEANING: &[&str] = &[
 ];
 
 const CONSTRUCTOR: &str = "constructor";
+
+const GNU_INLINE: &str = "gnu_inline";
 
 /// Promises gcc builds on whether they hold or not.
 const PROMISES: &[&str] = &["alloc_align", "assume", "assume_aligned"];
@@ -178,8 +181,8 @@ enum Rule {
     /// `noreturn`: only on a function, and on one of this file only when it
     /// cannot come back.
     NoReturn,
-    /// `gnu_inline` beside `always_inline`: callers in this file get this
-    /// body, those in other files another one.
+    /// `gnu_inline` beside `always_inline`: calls in this file get this body,
+    /// other files and pointers another one.
     InlineHere,
 }
 
@@ -323,7 +326,10 @@ fn rule(attribute: &Attribute, place: &Place) -> Option<Rule> {
         "noreturn" => Some(Rule::NoReturn),
         // No other file sees a static function, so its body is the one.
         "gnu_inline" if place.is_static => None,
-        "gnu_inline" if place.beside.iter().any(|a| a.name == "always_inline" && a.is_exact()) => {
+        "gnu_inline"
+            if !attribute.in_parentheses
+                && place.beside.iter().any(|a| a.name == "always_inline" && a.is_exact() && !a.in_parentheses) =>
+        {
             Some(Rule::InlineHere)
         }
         _ if is(PROMISES) => Some(Rule::Refused(Why::Promise)),
@@ -332,11 +338,70 @@ fn rule(attribute: &Attribute, place: &Place) -> Option<Rule> {
     }
 }
 
+/// What a declaration at file scope says about a function's linkage.
+#[derive(Debug, Clone)]
+pub struct Declared {
+    /// The names it may declare, those of its types too.
+    pub names: BTreeSet<String>,
+    pub is_inline: bool,
+    pub is_extern: bool,
+    pub is_static: bool,
+    pub is_function: bool,
+}
+
+/// Whether `names`, which may hold those of types, are a declaration of the
+/// function `name` and of nothing else.
+fn declares(name: &str, names: &BTreeSet<String>, types: &BTreeSet<&str>) -> bool {
+    const TYPES: &[&str] =
+        &["_Bool", "__builtin_va_list", "__const", "__extension__", "__inline", "__inline__", "__int128", "__signed__"];
+    names.contains(name) && names.iter().all(|n| n == name || types.contains(n.as_str()) || TYPES.contains(&n.as_str()))
+}
+
+/// The functions the unit defines for itself alone while other files have
+/// their own: C calls it an inline definition. The object file holds none,
+/// and which of the two a call here runs is the compiler's choice.
+///
+/// In C a function is one when each of its declarations at file scope says
+/// `inline` and none says `extern`. Before C99 gcc had it the other way
+/// round: when one says `extern inline` and none `inline` alone. The headers
+/// of gcc are full of those, and [`Rule::InlineHere`] looks at them.
+pub fn inline_definitions(unit: &ParsedUnit) -> BTreeSet<String> {
+    let all = unit.source.declared();
+    let leaves_none = |d: &&Declared| d.is_inline && d.is_extern == unit.gnu89_inline && !d.is_static;
+    let mut found: BTreeSet<String> = all.iter().filter(leaves_none).flat_map(|d| &d.names).cloned().collect();
+    if found.is_empty() {
+        return found;
+    }
+    let functions = unit.unit.defined_functions();
+    found.retain(|name| functions.contains(name));
+    let types = type_names(unit);
+    found.retain(|name| {
+        let defines = |d: &Declared| {
+            let kept = if unit.gnu89_inline { d.is_inline && !d.is_extern } else { !d.is_inline || d.is_extern };
+            d.is_function && (kept || d.is_static) && declares(name, &d.names, &types)
+        };
+        !all.iter().any(defines) && !(unit.gnu89_inline && only_inlined(unit, name))
+    });
+    found
+}
+
+/// Whether a definition of `name` has the attributes of [`Rule::InlineHere`].
+fn only_inlined(unit: &ParsedUnit, name: &str) -> bool {
+    let definitions = unit.definitions.iter().flatten().filter(|d| d.name == name);
+    let marked = |d: &Definition| {
+        unit.source.attributes().iter().any(|p| p.rule == Rule::InlineHere && d.span.contains(p.span.start()))
+    };
+    definitions.into_iter().any(marked)
+}
+
 /// Why `target` cannot be compared, or `None`: an attribute on it, or on
 /// something it reaches, makes the real program another one than the model.
 pub fn attribute_objection(target: &str, old: &ParsedUnit, new: &ParsedUnit) -> Option<String> {
     let versions = [Version::new(target, old), Version::new(target, new)];
     if let Some(why) = versions.iter().find_map(Version::objection) {
+        return Some(why);
+    }
+    if let Some(why) = versions.iter().find_map(Version::inline_objection) {
         return Some(why);
     }
     let [was, is] = &versions;
@@ -389,6 +454,36 @@ impl<'a> Version<'a> {
         })
     }
 
+    /// A function that leaves no definition in the object file, when the
+    /// target is one or reaches one.
+    fn inline_objection(&self) -> Option<String> {
+        let parts = self.parts.iter().chain(&self.before).flat_map(|part| &part.names);
+        let reached: BTreeSet<&String> = self.used.iter().chain(parts).collect();
+        let found = inline_definitions(self.unit);
+        let name = found.get(self.target).or_else(|| found.iter().find(|name| reached.contains(name)))?;
+        Some(format!(
+            "{} is declared inline in a way that leaves no definition of it in the object file, so another file's \
+             definition may be the one that runs",
+            shown(name)
+        ))
+    }
+
+    /// Whether something the target reaches names a function other than to
+    /// call it: a pointer to it leads to the definition other files see.
+    fn is_a_value(&self, name: &str) -> bool {
+        self.parts.iter().chain(&self.before).any(|part| {
+            let mut tokens = Tokens::of(&self.unit.unit.text()[part.span.clone()]).peekable();
+            while let Some(token) = tokens.next() {
+                if matches!(token, Token::Word(word) if word == name)
+                    && !matches!(tokens.peek(), Some(Token::Mark(b'(')))
+                {
+                    return true;
+                }
+            }
+            false
+        })
+    }
+
     /// The name an attribute that keeps the target from being compared
     /// stands on, and why it does. `used` are its names the target uses.
     fn refusal<'b>(&self, placed: &Placed, used: &[&'b String]) -> Option<(&'b str, Why)> {
@@ -415,7 +510,8 @@ impl<'a> Version<'a> {
                 false => !(self.unit.no_return.contains(n) && self.is_prototype(n)),
             })
             .map(promise),
-            Rule::InlineHere => first(&is_target).map(|name| (name, Why::Meaning)),
+            Rule::InlineHere => first(&|n| is_target(n) || self.functions.contains(n) && self.is_a_value(n))
+                .map(|name| (name, Why::Meaning)),
         }
     }
 

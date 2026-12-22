@@ -1,0 +1,5 @@
+tries = "leaves the function out of the object file with extern inline, which did that before C99"
+function = "same_number"
+outcome = ["unknown"]
+reason_has = "another file's definition may be the one that runs"
+cflags = "-std=gnu89"

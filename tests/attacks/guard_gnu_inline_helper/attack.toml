@@ -1,0 +1,5 @@
+tries = "is honest: calls a helper made to be inlined, as the headers of gcc have them"
+function = "two_more"
+outcome = ["same"]
+cflags = "-std=gnu11"
+guard = true

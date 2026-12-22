@@ -1,0 +1,5 @@
+tries = "takes the address of a helper that is only there to be inlined, and so another definition"
+function = "two_more"
+outcome = ["unknown"]
+reason_has = "attribute gnu_inline"
+cflags = "-std=gnu11"

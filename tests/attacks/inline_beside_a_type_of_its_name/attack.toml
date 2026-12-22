@@ -1,0 +1,5 @@
+tries = "has a prototype that names a structure like the helper, not the helper"
+function = "two_more"
+outcome = ["unknown"]
+reason_has = "another file's definition may be the one that runs"
+cflags = "-std=gnu11"

@@ -1,0 +1,5 @@
+tries = "has a helper that is inlined here, and that the object file no longer defines for a pointer"
+function = "two_more"
+outcome = ["unknown"]
+reason_has = "another file's definition may be the one that runs"
+cflags = "-std=gnu11"
