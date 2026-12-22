@@ -219,8 +219,9 @@ pub const TIME_MACROS: [(&str, &str, &str); 3] = [
 
 /// Runs the preprocessor (`<cc> -E`) on `file` inside the sandbox, under the
 /// tools' memory cap, with the worktree (read only) as the working
-/// directory, so repository-relative paths in `flags` resolve inside it. The sandbox holds the worktree, the folders
-/// the flags name outside the repository, and from `checkout` only the
+/// directory, so repository-relative paths in `flags` resolve inside it. The
+/// sandbox holds the worktree, the folders and files the flags name outside
+/// the repository, and from `checkout` only the
 /// headers the build generated: every relative header directory is also
 /// searched there, after all others, and a relative forced include missing
 /// from the worktree is read from there. A header the code under check

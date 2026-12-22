@@ -109,8 +109,9 @@ pub fn decide(cbmc: &CbmcResult, replays: &[Replay], crash_doubt: Option<&str>) 
 /// comes with an input that passes it, and that input is replayed.
 ///
 /// `None`: on each of those inputs both versions ended and did the same, or
-/// the version run first did not end in time, so there is nothing to compare. `unknown`: whether the new version ends could not
-/// be seen, which may be what it was written for.
+/// the version run first did not end in time, so there is nothing to
+/// compare. `unknown`: whether the new version ends could not be seen, which
+/// may be what it was written for.
 pub fn past_the_bounds(cbmc: &CbmcResult, replays: &[Replay], crash_doubt: Option<&str>) -> Option<Outcome> {
     let is_old = |p: &Property| p.function.ends_with(OLD_SUFFIX);
     let mut passed: Vec<&Property> = cbmc.properties.iter().filter(|p| p.failed() && p.is_bound()).collect();

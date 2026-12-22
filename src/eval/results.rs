@@ -327,6 +327,11 @@ impl Tally {
     }
 }
 
+/// shipm's answer was `both_misbehave`.
+fn fail_alike(r: &CaseResult) -> bool {
+    r.outcome == "both_misbehave"
+}
+
 /// The worst miss: shipm reported no difference where there is one.
 fn no_difference(r: &CaseResult) -> bool {
     r.expect != Expect::Same && matches!(r.outcome.as_str(), "same" | "both_misbehave")
@@ -352,9 +357,17 @@ pub fn headline(eval: &Evaluation) -> String {
     if keep.ran() > 0 {
         let n = count(keep.ran(), "change");
         let verb = if keep.ran() == 1 { "keeps" } else { "keep" };
+        // `both_misbehave` is a right answer here, and it is not `same`:
+        // shipm found an input both versions fail on, and no difference.
+        let alike =
+            results.iter().filter(|r| r.expect == Expect::Same && r.verdict == Verdict::Match && fail_alike(r)).count();
+        let both = match alike {
+            0 => String::new(),
+            _ => format!(", found both versions failing alike in {alike}"),
+        };
         parts.push(format!(
-            "Of {n} that {verb} what a function does, shipm judged {} the same and raised {}.",
-            keep.matched,
+            "Of {n} that {verb} what a function does, shipm judged {} the same{both} and raised {}.",
+            keep.matched - alike,
             count(keep.false_alarms, "false alarm")
         ));
     }

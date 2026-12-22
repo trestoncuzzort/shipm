@@ -319,6 +319,17 @@ fn the_overview_counts_each_kind_of_answer_apart() {
         "Of 4 changes that alter what a function does, shipm found 1. \
          Of 2 changes that keep what a function does, shipm judged 1 the same and raised 1 false alarm."
     );
+    // `both_misbehave` is right where nothing changed, and is not counted as `same`.
+    let alike = evaluation(vec![
+        result("pairs/e", Same, "same", Verdict::Match),
+        result("pairs/f", Same, "both_misbehave", Verdict::Match),
+        result("pairs/g", Same, "unknown", Verdict::Miss),
+    ]);
+    assert_eq!(
+        headline(&alike),
+        "Of 3 changes that keep what a function does, shipm judged 1 the same, found both versions failing alike in 1 \
+         and raised 0 false alarms."
+    );
     for line in [
         "| `fixes` | a difference | 2 | 1 | 1 | - | - | 0 | 0 | 0 |",
         "| `fixes-dev` | a difference | 1 | 0 | 1 | - | - | 0 | 0 | 0 |",
