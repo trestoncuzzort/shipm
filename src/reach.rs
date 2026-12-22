@@ -211,11 +211,6 @@ impl Questions {
         Questions { unit: text, asks, compared, ended, tag, lines }
     }
 
-    /// Whether any mark is in the unit.
-    pub fn has_marks(&self) -> bool {
-        self.lines.iter().flatten().any(|l| !l.marks.is_empty())
-    }
-
     /// What the model checker answered; `None` when it did not finish.
     pub fn read(&self, found: &CbmcResult) -> Option<Answer> {
         // An assertion that fails is a place some input reaches.

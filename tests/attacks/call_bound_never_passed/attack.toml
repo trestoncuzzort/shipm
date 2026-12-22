@@ -1,0 +1,4 @@
+tries = "every input calls an outside function once more than its stand-in answers, so no input gets to the comparison"
+function = "f"
+outcome = ["unknown"]
+reason_has = "within the bounds (8 answers per outside function)"

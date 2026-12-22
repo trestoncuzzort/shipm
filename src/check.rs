@@ -4,7 +4,8 @@
 //! revisions (inside the sandbox), rename the old unit so it links beside
 //! the new one, append the harness and the stand-ins to the new unit, run
 //! CBMC, run each version as a program of its own on the inputs it proposes,
-//! and decide by what the two programs do.
+//! and decide by what the two programs do. After a `same`, CBMC is asked once
+//! more, for the changed lines no input reached.
 
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
