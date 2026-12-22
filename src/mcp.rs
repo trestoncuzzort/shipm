@@ -78,20 +78,19 @@ pub fn run() -> Result<()> {
 }
 
 /// Holds this process, and the git commands a check starts, to what the
-/// server promises: temporary files in one folder of its own, no network and
-/// no hooks. The sandbox does the same for everything that reads the code
-/// under check. One thing git still runs outside it: a checkout filter, when
-/// the user's own git settings name one.
+/// server promises: temporary files in one folder of its own and no network.
+/// The sandbox does the same for everything that reads the code under check,
+/// and [`crate::git`] keeps git from starting any program of its own (hooks,
+/// filters, a file system monitor).
 ///
 /// Only for a process that has started no thread yet.
 fn keep_to_scratch() -> Result<tempfile::TempDir> {
     let scratch = tempfile::Builder::new().prefix("shipm-mcp-").tempdir().context("making a scratch folder")?;
     env::set_var("TMPDIR", scratch.path());
-    // A partial clone would fetch what it lacks, and git-lfs what a pointer
-    // names; a checkout would run the post-checkout hook.
-    env::set_var("GIT_LFS_SKIP_SMUDGE", "1");
+    // A partial clone would fetch the objects it lacks. `shipm check` lets
+    // it; this server promises no network at all.
     let set = env::var("GIT_CONFIG_COUNT").ok().and_then(|n| n.parse::<usize>().ok()).unwrap_or(0);
-    let ours = [("protocol.allow", "never"), ("core.hooksPath", "/dev/null"), ("core.fsmonitor", "false")];
+    let ours = [("protocol.allow", "never")];
     for (k, (key, value)) in ours.iter().enumerate() {
         env::set_var(format!("GIT_CONFIG_KEY_{}", set + k), key);
         env::set_var(format!("GIT_CONFIG_VALUE_{}", set + k), value);
