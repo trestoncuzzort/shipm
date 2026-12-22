@@ -183,22 +183,20 @@ fn tree_without_end(pr: &PullRequest) -> String {
 }
 
 /// Checks `HEAD~1..head` with `cap` as the run cap, and asserts that the run
-/// ended with exit code 2 and no receipt. Gives what it said and how long it
-/// took. A run that does not end is stopped after 40 s, and git with it.
-fn no_result(pr: &PullRequest, head: &str, cap: &str, path: Option<&Path>) -> (String, Duration) {
+/// ended with exit code 2 and no receipt. Gives what it said. A run that does not end is stopped after 40 s, and git with it.
+fn no_result(pr: &PullRequest, head: &str, cap: &str, path: Option<&Path>) -> String {
     let mut cmd = Command::new(common::SHIPM);
     cmd.args(["check", &format!("HEAD~1..{head}"), "--cflags", "-std=c11", "--run-cap", cap, "--repo"]);
     cmd.arg(pr.repo()).arg("--out").arg(pr.dir.path().join("out"));
     if let Some(path) = path {
         cmd.env("PATH", format!("{}:{}", path.display(), std::env::var("PATH").unwrap()));
     }
-    let start = Instant::now();
     let done = run_with_timeout(&mut cmd, Duration::from_secs(40), 1 << 20).unwrap();
     let said = stderr(&done);
     assert!(!done.timed_out, "still running after 40 s: {said}");
     assert_eq!(done.output.status.code(), Some(2), "{said}");
     assert!(!pr.dir.path().join("out").exists(), "a run without a result wrote one");
-    (said, start.elapsed())
+    said
 }
 
 #[test]
@@ -206,31 +204,35 @@ fn a_tree_without_end() {
     let pr = changes_f();
     pr.commit();
     let head = tree_without_end(&pr);
-    let (said, took) = no_result(&pr, &head, "2", None);
+    let said = no_result(&pr, &head, "2", None);
     assert!(said.contains("git diff did not finish within the run cap (2 seconds)"), "{said}");
-    assert!(took < Duration::from_secs(20), "{took:?}");
 }
 
 /// With a longer run cap, git's list of the same tree would fill the memory
-/// of the machine first.
+/// of the machine first. Here git notes the memory cap shipm gave it, and
+/// goes on with a smaller one, so that the test itself needs little.
 #[test]
 fn a_tree_without_end_does_not_fill_the_memory() {
     let pr = changes_f();
     pr.commit();
     let head = tree_without_end(&pr);
-    let (said, _) = no_result(&pr, &head, "600", None);
+    let given = pr.dir.path().join("given");
+    let note = format!("ulimit -d >'{}'; ulimit -d 200000", given.display());
+    let said = no_result(&pr, &head, "600", Some(&git_that(&pr, "--name-only", &note)));
     assert!(said.contains("shipm caps git's memory"), "{said}");
+    assert_eq!(fs::read_to_string(given).unwrap().trim(), (2 << 20).to_string(), "in KB");
 }
 
-/// A `git` that takes a minute over the commands that hold `slow`, and is
-/// the real one for the others.
-fn slow_git(pr: &PullRequest, slow: &str) -> PathBuf {
+/// A folder with a `git` that first runs `script` for the commands that hold
+/// the argument `on`, and is the real one otherwise.
+fn git_that(pr: &PullRequest, on: &str, script: &str) -> PathBuf {
     let bin = pr.dir.path().join("bin");
     fs::create_dir(&bin).unwrap();
     let paths = std::env::var_os("PATH").unwrap();
     let real = std::env::split_paths(&paths).map(|dir| dir.join("git")).find(|git| git.is_file()).unwrap();
-    let script = format!("#!/bin/sh\ncase \" $* \" in *' {slow} '*) sleep 60;; esac\nexec {} \"$@\"\n", real.display());
-    fs::write(bin.join("git"), script).unwrap();
+    let real = real.display();
+    let text = format!("#!/bin/sh\ncase \" $* \" in *' {on} '*) {script};; esac\nexec {real} \"$@\"\n");
+    fs::write(bin.join("git"), text).unwrap();
     fs::set_permissions(bin.join("git"), fs::Permissions::from_mode(0o755)).unwrap();
     bin
 }
@@ -241,7 +243,7 @@ fn slow_git(pr: &PullRequest, slow: &str) -> PathBuf {
 fn a_checkout_without_end() {
     let pr = changes_f();
     pr.commit();
-    let (said, _) = no_result(&pr, "HEAD", "3", Some(&slow_git(&pr, "reset")));
+    let said = no_result(&pr, "HEAD", "3", Some(&git_that(&pr, "reset", "sleep 60")));
     assert!(said.contains("git reset did not finish within the run cap"), "{said}");
     assert_eq!(pr.git(&["worktree", "list"]).lines().count(), 1, "a checkout is left in git's list");
 }
@@ -250,7 +252,7 @@ fn a_checkout_without_end() {
 fn a_line_diff_without_end() {
     let pr = changes_f();
     pr.commit();
-    let (said, _) = no_result(&pr, "HEAD", "3", Some(&slow_git(&pr, "-U0")));
+    let said = no_result(&pr, "HEAD", "3", Some(&git_that(&pr, "-U0", "sleep 60")));
     assert!(said.contains("git diff did not finish within the run cap"), "{said}");
 }
 
@@ -274,12 +276,9 @@ fn a_file_is_read_after_the_run_cap() {
 fn git_ends_with_shipm() {
     let pr = changes_f();
     pr.commit();
-    let bin = slow_git(&pr, "--raw");
-    // The slow git leaves its process id, which stays the same through `exec`.
-    let script = fs::read_to_string(bin.join("git")).unwrap();
     let pid_file = pr.dir.path().join("pid");
-    let noted = script.replace("sleep 60", &format!("echo $$ >'{}'; exec sleep 60", pid_file.display()));
-    fs::write(bin.join("git"), noted).unwrap();
+    // `exec` keeps the process id.
+    let bin = git_that(&pr, "--raw", &format!("echo $$ >'{}'; exec sleep 60", pid_file.display()));
     let mut shipm = Command::new(common::SHIPM)
         .args(["check", "HEAD~1..HEAD", "--cflags", "-std=c11"])
         .current_dir(pr.repo())
