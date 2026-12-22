@@ -402,11 +402,23 @@ impl Writer<'_> {
             // The harness may have passed an input no real caller does (an
             // index it leaves free): say the change keeps it, not that both
             // are wrong.
-            Outcome::BothMisbehave { sanitizer, reason, .. } => format!(
-                ": {}{on}; not a difference, and it matters only if a caller can pass this input.{}",
-                self.one_hangs(f).unwrap_or_else(|| format!("both versions fail {}", self.code(sanitizer))),
-                reason.as_ref().map(|why| format!(" Beyond that, {}.", self.beyond(f, why))).unwrap_or_default()
-            ),
+            Outcome::BothMisbehave { sanitizer, reason, .. } => {
+                // The runs had the stand-ins' answers too, and may fail on
+                // one of those: `ask() + 1` when `ask()` gives the largest int.
+                let answered = o.inputs().iter().any(|i| i.name.starts_with("shipm_rets_"));
+                let (with, and) = match answered {
+                    true => (" with the stand-ins' answers", " and the outside code can answer so"),
+                    false => ("", ""),
+                };
+                let (what, so) = match self.told_apart(f) {
+                    Some(each) => (each, "one failure is not compared with another"),
+                    None => (format!("both versions fail {}", self.code(sanitizer)), "not a difference"),
+                };
+                format!(
+                    ": {what}{on}{with}; {so}, and it matters only if a caller can pass this input{and}.{}",
+                    reason.as_ref().map(|why| format!(" Beyond that, {}.", self.beyond(f, why))).unwrap_or_default()
+                )
+            }
             Outcome::Unknown { reason } => format!(": {}.", self.unknown(f, reason)),
             Outcome::Same { bounded, reason } => {
                 let mut notes = Vec::new();
@@ -677,6 +689,17 @@ impl Writer<'_> {
             .then(|| format!("the old version {} and the new one {}", self.fails(old), self.fails(new)))
     }
 
+    /// What each version did, when both went wrong and not in one way. One
+    /// word for both would say of a failure only the new version has that
+    /// the old one had it too. Two failures are one when their words differ
+    /// in the place alone, which every edit moves.
+    fn told_apart(&self, f: &FunctionReceipt) -> Option<String> {
+        let (old, new) = ended(f.outcome.differences())?;
+        let alike = !is_hang(old) && !is_hang(new) && without_place(old) == without_place(new);
+        (old != RETURNED && new != RETURNED && !alike)
+            .then(|| format!("the old version {} and the new one {}", self.fails(old), self.fails(new)))
+    }
+
     /// "the return value differs", "the buffer behind buf and the global
     /// count differ".
     fn differ(&self, checks: &[String]) -> String {
@@ -907,6 +930,12 @@ impl Writer<'_> {
 /// How two runs ended, when that differs.
 fn ended(differences: &[Difference]) -> Option<(&str, &str)> {
     differences.iter().find(|d| d.check == END).map(|d| (d.old.as_str(), d.new.as_str()))
+}
+
+/// A failure's words without its place: `(src/a.c:7)` at the end, as
+/// [`crate::replay::ReplayRun::located`] writes it.
+fn without_place(end: &str) -> &str {
+    end.strip_suffix(')').and_then(|rest| rest.rsplit_once(" (")).map_or(end, |(what, _)| what)
 }
 
 /// Whether `end` says that a version never ended, in [`crate::replay::ended`]'s

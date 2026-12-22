@@ -50,8 +50,8 @@ fn what_a_program_writes_stays_short_and_stays_text() {
     });
 }
 
-/// What a stand-in was told, `errno`, and a version that never ends, as a
-/// reviewer reads them.
+/// What a stand-in was told, `errno`, a version that never ends and two that
+/// both fail, as a reviewer reads them.
 #[test]
 fn text_errno_and_a_hang_read_as_what_they_are() {
     let cases = [
@@ -68,6 +68,22 @@ fn text_errno_and_a_hang_read_as_what_they_are() {
             vec![": the new version is still running after 10 s for `v = ", "; the old version returns `"],
         ),
         ("exits", vec![": the new version stops in `exit(1)` for `port = ", "; the old version returns `8080`."]),
+        // A failure only the new version has is not one "both versions" have.
+        (
+            "fails_worse_where_the_old_one_fails",
+            vec![
+                ": the old version fails `UndefinedBehaviorSanitizer: signed integer overflow",
+                " and the new one fails `UndefinedBehaviorSanitizer: index 7 out of bounds",
+                "; one failure is not compared with another",
+            ],
+        ),
+        (
+            "guard_adds_one_to_an_answer",
+            vec![
+                ": both versions fail `UndefinedBehaviorSanitizer: signed integer overflow",
+                " with the stand-ins' answers; not a difference",
+            ],
+        ),
     ];
     std::thread::scope(|scope| {
         for (name, words) in cases {

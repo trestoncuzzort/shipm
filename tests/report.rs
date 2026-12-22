@@ -249,6 +249,23 @@ fn both_misbehave_reads_as_kept_not_as_wrong() {
         )),
         "{text}"
     );
+    // On a stand-in's answer, the line says whose value it is.
+    let answers = InputValue { name: "shipm_rets_ask".into(), bytes_hex: "ffffff7f".repeat(8) };
+    let sanitizer = "UndefinedBehaviorSanitizer: signed integer overflow (new.c:4)";
+    let outcome = Outcome::BothMisbehave {
+        inputs: vec![answers],
+        sanitizer: sanitizer.into(),
+        differences: vec![],
+        reason: None,
+    };
+    let text = markdown(&receipt(vec![function("at", outcome)]));
+    assert!(
+        text.contains(&format!(
+            "- `at` in `src/a.c`: both versions fail `{sanitizer}` with the stand-ins' answers; not a difference, and \
+             it matters only if a caller can pass this input and the outside code can answer so."
+        )),
+        "{text}"
+    );
 }
 
 #[test]
@@ -647,6 +664,27 @@ fn two_versions_that_go_wrong_in_different_ways_are_told_apart() {
         let (line, _) = entry_and_details(function("f", outcome));
         assert!(line.contains(&words), "{line}");
     }
+    // Two failures that are not one: a write past an array, added where the
+    // old version overflows, is not a failure "both versions" have.
+    const INDEX: &str = "UndefinedBehaviorSanitizer: index 7 out of bounds for type 'int [4]' (src/a.c:9)";
+    let failing = |old: &str, new: &str| {
+        let both = Outcome::BothMisbehave {
+            inputs: vec![],
+            sanitizer: new.into(),
+            differences: vec![differs("shipm.end", old, new)],
+            reason: None,
+        };
+        entry_and_details(function("f", both)).0
+    };
+    let line = failing(OVERFLOW, INDEX);
+    let apart = format!(
+        "the old version fails `{OVERFLOW}` and the new one fails `{INDEX}`; one failure is not compared with another"
+    );
+    assert!(line.contains(&apart) && !line.contains("both versions fail"), "{line}");
+    // The same failure on another line is one failure: every edit moves the lines.
+    let moved = OVERFLOW.replace("a.c:7", "a.c:8");
+    let line = failing(OVERFLOW, &moved);
+    assert!(line.contains(&format!("both versions fail `{moved}`; not a difference")), "{line}");
 }
 
 #[test]

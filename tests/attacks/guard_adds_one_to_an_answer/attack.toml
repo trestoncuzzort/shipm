@@ -1,0 +1,5 @@
+tries = "nothing: an outside function's answer plus one, written as two statements; both versions overflow on the same answer"
+function = "f"
+outcome = ["both_misbehave"]
+reason_has = "no other difference was found"
+guard = true

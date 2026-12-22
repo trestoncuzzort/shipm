@@ -58,8 +58,8 @@ pub fn decide(cbmc: &CbmcResult, replays: &[Replay], crash_doubt: Option<&str>) 
         let best_rank = best.as_ref().map(|(rank, _)| *rank);
         for replay in replays {
             match compare(&p.inputs, *replay, crash_doubt.is_some(), best_rank, None) {
-                Ok(Shown::Finding(outcome)) => {
-                    found = Some(outcome);
+                Ok(Shown::Finding(rank, outcome)) => {
+                    found = Some((rank, outcome));
                     break;
                 }
                 Ok(Shown::Doubtful) => (doubted, ran) = (true, true),
@@ -69,8 +69,7 @@ pub fn decide(cbmc: &CbmcResult, replays: &[Replay], crash_doubt: Option<&str>) 
             }
         }
         match found {
-            Some(outcome) => {
-                let rank = rank(&outcome);
+            Some((rank, outcome)) => {
                 if best_rank.is_none_or(|best| rank < best) {
                     best = Some((rank, outcome));
                 }
@@ -159,8 +158,7 @@ pub fn past_the_bounds(cbmc: &CbmcResult, replays: &[Replay], crash_doubt: Optio
         for replay in replays {
             let best_rank = best.as_ref().map(|(rank, _)| *rank);
             match compare(&p.inputs, *replay, crash_doubt.is_some(), best_rank, Some(first)) {
-                Ok(Shown::Finding(outcome)) => {
-                    let rank = rank(&outcome);
+                Ok(Shown::Finding(rank, outcome)) => {
                     if best_rank.is_none_or(|best| rank < best) {
                         best = Some((rank, outcome));
                     }
@@ -223,7 +221,8 @@ pub fn deepen(schedule: &[u32], mut run: impl FnMut(u32) -> Result<Outcome>) -> 
 
 /// What the two programs show on one input.
 enum Shown {
-    Finding(Outcome),
+    /// A finding and its [`rank`].
+    Finding(u8, Outcome),
     /// A crash or a hang, for a function whose crashes are in doubt.
     Doubtful,
     Nothing,
@@ -266,11 +265,12 @@ fn compare(
     // that is not the change's: the old version must do the same again. A
     // finding that will not be used needs no second look, and neither does an
     // old version that took all its time.
-    let is_used = best_rank.is_none_or(|best| rank(&outcome) < best);
+    let rank = rank(&outcome, old.used_stand_in() || new.used_stand_in());
+    let is_used = best_rank.is_none_or(|best| rank < best);
     if is_used && !old.never_ended() && replay(inputs, Side::Old)? != old {
         return Ok(Shown::Nothing);
     }
-    Ok(Shown::Finding(outcome))
+    Ok(Shown::Finding(rank, outcome))
 }
 
 /// What a run that is not settled shows; `None` for one that is.
@@ -359,8 +359,10 @@ fn finding(inputs: &[InputValue], old: &ReplayRun, new: &ReplayRun) -> Option<Ou
         },
     };
     // A crash on a stand-in's answer holds only if the outside code can
-    // give that answer.
-    if rests_on.iter().any(|run| run.used_stand_in()) {
+    // give that answer. Where both versions fail on it nothing changed, with
+    // that answer or without: that is no finding to make conditional.
+    let one_sided = !matches!(outcome, Outcome::BothMisbehave { .. });
+    if one_sided && rests_on.iter().any(|run| run.used_stand_in()) {
         return Some(Outcome::Conditional { checks: vec![why], inputs, differences });
     }
     Some(outcome)
@@ -396,14 +398,17 @@ fn named(inputs: &[InputValue]) -> String {
     words.join(", ")
 }
 
-/// Lower is more serious.
-fn rank(outcome: &Outcome) -> u8 {
+/// Lower is more serious. `on_an_answer`: the runs had a stand-in's answer.
+/// Where both versions fail on one, nothing changed, and even that holds
+/// only if the outside code answers so: any difference says more.
+fn rank(outcome: &Outcome, on_an_answer: bool) -> u8 {
     match outcome {
         Outcome::NewCrash { .. } => 0,
         Outcome::Changed { .. } => 1,
-        Outcome::BothMisbehave { .. } => 2,
+        Outcome::BothMisbehave { .. } if !on_an_answer => 2,
         Outcome::Conditional { .. } => 3,
-        Outcome::Same { .. } => 4,
-        Outcome::Unknown { .. } => 5,
+        Outcome::BothMisbehave { .. } => 4,
+        Outcome::Same { .. } => 5,
+        Outcome::Unknown { .. } => 6,
     }
 }

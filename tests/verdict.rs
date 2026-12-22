@@ -520,11 +520,39 @@ fn crash_that_needs_a_stand_in_is_conditional() {
     assert!(matches!(outcome, Outcome::NewCrash { .. }), "{outcome:?}");
 }
 
+/// `return ask() + 1;` written as two statements overflows on the same
+/// answer as before. Nothing changed, so it is not "changed if the outside
+/// code can answer so".
 #[test]
-fn crash_in_both_with_a_stand_in_is_conditional() {
+fn crash_in_both_with_a_stand_in_is_no_change() {
     let cbmc = result(vec![overflow()]);
     let outcome = decide_pair(&cbmc, crashed("UBSan: overflow"), on_an_answer(crashed("UBSan: overflow")));
-    assert!(matches!(outcome, Outcome::Conditional { .. }), "{outcome:?}");
+    assert!(matches!(outcome, Outcome::BothMisbehave { .. }), "{outcome:?}");
+    let both = decide_pair(&cbmc, on_an_answer(crashed("UBSan: overflow")), on_an_answer(crashed("UBSan: overflow")));
+    assert!(matches!(both, Outcome::BothMisbehave { .. }), "{both:?}");
+}
+
+/// A difference on a stand-in's answer says more than a failure both
+/// versions have on one, whichever the model checker proposes first.
+#[test]
+fn a_difference_on_an_answer_comes_before_a_crash_in_both_on_one() {
+    for crash_first in [true, false] {
+        // Proposals are tried in the order of their ids.
+        let (crash, differ) =
+            if crash_first { ("a.overflow.1", "b.assertion.1") } else { ("b.overflow.1", "a.assertion.1") };
+        let cbmc = result(vec![
+            prop(crash, "arithmetic overflow on signed + in t + 1", "f", Status::Failure),
+            prop(differ, "shipm.return", "shipm_harness", Status::Failure),
+        ]);
+        let (outcome, _) = decide_with(&cbmc, |id, side| {
+            Ok(on_an_answer(match (id == crash, side) {
+                (true, _) => crashed(OVERFLOW),
+                (false, Side::Old) => returned("00"),
+                (false, _) => returned("01"),
+            }))
+        });
+        assert!(matches!(outcome, Outcome::Conditional { .. }), "crash first: {crash_first}: {outcome:?}");
+    }
 }
 
 /// Old returns 0; new returns 1.
