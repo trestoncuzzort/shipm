@@ -1,4 +1,11 @@
 //! A thin wrapper over the `git` command line.
+//!
+//! git reads the commits of a stranger here, outside the sandbox, and a
+//! user's configuration can have it start programs while it does: hooks,
+//! filters, a file system monitor. Where such a setting names a path inside
+//! the repository (`core.hooksPath=.husky`), the program is the pull
+//! request's own. So every git command goes through [`Git`], which turns
+//! them all off.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -7,28 +14,99 @@ use anyhow::{bail, Context, Result};
 
 use crate::model::ChangeStatus;
 
-/// Settings that make git's output the same whatever the user's own
-/// configuration says (prefixes, colour, quoting, external diff tools).
-const STABLE_CONFIG: &[&str] = &[
-    "-c",
+/// Settings every git command gets, whatever the user's configuration says.
+const SETTINGS: &[&str] = &[
+    // The same output everywhere: prefixes, quoting, colour.
     "diff.noprefix=false",
-    "-c",
     "diff.mnemonicPrefix=false",
-    "-c",
     "core.quotePath=false",
-    "-c",
     "color.ui=false",
+    // No program started: writing an index runs `post-index-change`, moving
+    // a ref `reference-transaction`, and reading an index asks the monitor.
+    "core.hooksPath=/dev/null",
+    "core.fsmonitor=false",
+    // A checkout stays out of the submodules a pull request names.
+    "submodule.recurse=false",
 ];
+
+/// Environment variables that hold the values `--config-env` reads.
+const EMPTY: (&str, &str) = ("SHIPM_GIT_EMPTY", "");
+const FALSE: (&str, &str) = ("SHIPM_GIT_FALSE", "false");
+
+/// Runs git in one folder, with nothing the configuration there names
+/// started.
+#[derive(Debug, Clone)]
+struct Git {
+    dir: PathBuf,
+    /// Options that turn off what is configured by a name of its own.
+    off: Vec<String>,
+}
+
+impl Git {
+    /// Reads which filters and hooks are configured for `dir`. A pull
+    /// request's `.gitattributes` chooses the files that go through a filter,
+    /// and Git LFS's asks the server the pull request's `.lfsconfig` names.
+    /// Hooks can have names too (`hook.<name>.command`, since git 2.54), and
+    /// `core.hooksPath` says nothing about those.
+    fn at(dir: &Path) -> Result<Git> {
+        let mut git = Git { dir: dir.to_path_buf(), off: Vec::new() };
+        let keys = git.bytes(&["config", "--list", "--name-only", "-z"])?;
+        let mut off = Vec::new();
+        for key in keys.split(|b| *b == 0) {
+            let of = |section: &[u8]| key.starts_with(section);
+            let values: &[(&str, &str)] = if of(b"filter.") {
+                &[("smudge", EMPTY.0), ("process", EMPTY.0), ("required", FALSE.0)]
+            } else if of(b"hook.") {
+                &[("enabled", FALSE.0)]
+            } else {
+                continue;
+            };
+            let key =
+                std::str::from_utf8(key).context("a filter or hook in git's configuration is not named in UTF-8")?;
+            let Some((named, _)) = key.rsplit_once('.').filter(|(named, _)| named.contains('.')) else { continue };
+            // Not `-c`: that takes a name up to its first `=`, and a filter
+            // can be named `a=b`.
+            off.extend(values.iter().map(|(what, value)| format!("--config-env={named}.{what}={value}")));
+        }
+        off.sort();
+        off.dedup();
+        git.off = off;
+        Ok(git)
+    }
+
+    fn bytes(&self, args: &[&str]) -> Result<Vec<u8>> {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&self.dir)
+            .args(SETTINGS.iter().flat_map(|setting| ["-c", setting]))
+            .args(&self.off)
+            .args(args)
+            .envs([EMPTY, FALSE])
+            .output()
+            .context("running git (is it installed?)")?;
+        if !out.status.success() {
+            bail!("git {} failed: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim());
+        }
+        Ok(out.stdout)
+    }
+
+    fn text(&self, args: &[&str]) -> Result<String> {
+        Ok(String::from_utf8_lossy(&self.bytes(args)?).into_owned())
+    }
+}
 
 pub struct Repo {
     root: PathBuf,
+    git: Git,
 }
 
 impl Repo {
     pub fn open(path: &Path) -> Result<Repo> {
-        let out = run_git(path, &["rev-parse", "--show-toplevel"])
+        let out = Git::at(path)
+            .and_then(|git| git.text(&["rev-parse", "--show-toplevel"]))
             .with_context(|| format!("{} is not inside a git repository", path.display()))?;
-        Ok(Repo { root: PathBuf::from(out.trim()) })
+        let root = PathBuf::from(out.trim());
+        Ok(Repo { git: Git::at(&root)?, root })
     }
 
     pub fn root(&self) -> &Path {
@@ -38,29 +116,11 @@ impl Repo {
     /// The full commit SHA a revision names.
     pub fn resolve(&self, rev: &str) -> Result<String> {
         let spec = format!("{rev}^{{commit}}");
-        let out = run_git(&self.root, &["rev-parse", "--verify", "--quiet", &spec])
+        let out = self
+            .git
+            .text(&["rev-parse", "--verify", "--quiet", &spec])
             .with_context(|| format!("unknown revision {rev}"))?;
         Ok(out.trim().to_string())
-    }
-
-    /// `git diff -U0 -M` between two revisions, limited to `*.c` files.
-    pub fn diff_u0(&self, base: &str, head: &str) -> Result<String> {
-        run_git(
-            &self.root,
-            &[
-                "diff",
-                "-U0",
-                "-M",
-                "--no-color",
-                "--no-ext-diff",
-                "--src-prefix=a/",
-                "--dst-prefix=b/",
-                base,
-                head,
-                "--",
-                "*.c",
-            ],
-        )
     }
 
     /// Every `*.c` file the range changes, as git lists them (`--raw -z`):
@@ -68,7 +128,7 @@ impl Repo {
     /// nothing after this asks git for a file by a name a pull request chose.
     pub fn changed_c_files(&self, base: &str, head: &str) -> Result<Vec<ChangedFile>> {
         let args = ["diff", "--raw", "-z", "-M", "--no-abbrev", "--no-ext-diff", base, head, "--", "*.c"];
-        let out = run_git_bytes(&self.root, &args)?;
+        let out = self.git.bytes(&args)?;
         let mut fields = out.split(|b| *b == 0);
         let mut files = Vec::new();
         while let Some(meta) = fields.next().filter(|f| !f.is_empty()) {
@@ -107,40 +167,24 @@ impl Repo {
     /// otherwise give "Binary files differ" and hide every changed line.
     pub fn diff_blobs(&self, old_id: &str, new_id: &str) -> Result<String> {
         let args = ["diff", "-U0", "--inter-hunk-context=0", "--text", "--no-color", "--no-ext-diff", "--no-textconv"];
-        run_git(&self.root, &[&args[..], &[old_id, new_id]].concat())
+        self.git.text(&[&args[..], &[old_id, new_id]].concat())
     }
 
     /// The bytes of a blob, or an error when there are more than `cap`.
     pub fn blob(&self, id: &str, cap: u64) -> Result<Vec<u8>> {
-        let size: u64 = run_git(&self.root, &["cat-file", "-s", id])?.trim().parse().context("the size of a blob")?;
+        let size: u64 = self.git.text(&["cat-file", "-s", id])?.trim().parse().context("the size of a blob")?;
         if size > cap {
             bail!("larger than {} MB", cap >> 20);
         }
-        run_git_bytes(&self.root, &["cat-file", "blob", id])
+        self.git.bytes(&["cat-file", "blob", id])
     }
 
     /// Every file the range changes, by its path in `head`, sorted.
     pub fn changed_files(&self, base: &str, head: &str) -> Result<Vec<String>> {
-        let out = run_git(&self.root, &["diff", "--name-only", "-M", "-z", "--no-ext-diff", base, head])?;
+        let out = self.git.text(&["diff", "--name-only", "-M", "-z", "--no-ext-diff", base, head])?;
         let mut files: Vec<String> = out.split('\0').filter(|p| !p.is_empty()).map(str::to_string).collect();
         files.sort();
         Ok(files)
-    }
-
-    /// A file's contents at a revision.
-    pub fn show(&self, rev: &str, path: &str) -> Result<String> {
-        let spec = format!("{rev}:{path}");
-        let out = Command::new("git")
-            .arg("-C")
-            .arg(&self.root)
-            .args(STABLE_CONFIG)
-            .args(["show", &spec])
-            .output()
-            .context("running git")?;
-        if !out.status.success() {
-            bail!("git show {spec}: {}", String::from_utf8_lossy(&out.stderr).trim());
-        }
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     }
 
     /// What the user's checkout holds: the files git tracks (submodules
@@ -149,7 +193,7 @@ impl Repo {
     pub fn checkout_files(&self) -> Result<CheckoutFiles> {
         // `-s`: "<mode> <object> <stage>\t<path>", to leave out submodules
         // (mode 160000), whose files are not the superproject's.
-        let staged = run_git(&self.root, &["ls-files", "-s", "-z"])?;
+        let staged = self.git.text(&["ls-files", "-s", "-z"])?;
         let tracked = staged
             .split('\0')
             .filter_map(|entry| {
@@ -157,7 +201,7 @@ impl Repo {
                 (!meta.starts_with("160000")).then(|| path.to_string())
             })
             .collect();
-        let others = run_git(&self.root, &["ls-files", "--others", "-z"])?;
+        let others = self.git.text(&["ls-files", "--others", "-z"])?;
         let untracked = others.split('\0').filter(|p| !p.is_empty() && !p.ends_with('/')).map(str::to_string).collect();
         Ok(CheckoutFiles { tracked, untracked })
     }
@@ -170,13 +214,13 @@ impl Repo {
         let dir = tempfile::Builder::new().prefix("shipm-wt-").tempdir()?;
         let path = dir.path().join("tree");
         let path_str = path.to_string_lossy().into_owned();
-        run_git(&self.root, &["worktree", "add", "--no-checkout", "--detach", "--quiet", &path_str, rev])
+        self.git
+            .text(&["worktree", "add", "--no-checkout", "--detach", "--quiet", &path_str, rev])
             .with_context(|| format!("checking out {rev}"))?;
-        let tree = TempWorktree { repo: self.root.clone(), path, _dir: dir };
-        let off = self.filters_off()?;
-        let mut args: Vec<&str> = off.iter().flat_map(|setting| ["-c", setting.as_str()]).collect();
-        args.extend(["reset", "--hard", "--quiet"]);
-        if let Err(e) = run_git(&tree.path, &args) {
+        let tree = TempWorktree { repo: self.git.clone(), path, _dir: dir };
+        // Asked again there: a configuration can include a file for some
+        // folders only.
+        if let Err(e) = Git::at(&tree.path)?.text(&["reset", "--hard", "--quiet"]) {
             // git goes on past a file it cannot write and fails at the end.
             // With nothing written, the checkout itself is what failed.
             let wrote = std::fs::read_dir(&tree.path)?.flatten().any(|f| f.file_name() != ".git");
@@ -185,22 +229,6 @@ impl Repo {
             }
         }
         Ok(tree)
-    }
-
-    /// Settings that turn off every filter the user's configuration defines.
-    /// A pull request's `.gitattributes` chooses which files go through one,
-    /// and Git LFS's asks the server the pull request's `.lfsconfig` names.
-    fn filters_off(&self) -> Result<Vec<String>> {
-        // Exit code 1, with nothing printed: there is no filter.
-        let listed = run_git(&self.root, &["config", "--name-only", "-z", "--get-regexp", r"^filter\."]);
-        let mut off = Vec::new();
-        for key in listed.unwrap_or_default().split('\0') {
-            let Some((filter, _)) = key.rsplit_once('.') else { continue };
-            off.extend(["smudge=", "process=", "required=false"].map(|setting| format!("{filter}.{setting}")));
-        }
-        off.sort();
-        off.dedup();
-        Ok(off)
     }
 }
 
@@ -244,7 +272,7 @@ pub struct CheckoutFiles {
 
 /// A checkout made by [`Repo::worktree`]; git forgets it when this is dropped.
 pub struct TempWorktree {
-    repo: PathBuf,
+    repo: Git,
     path: PathBuf,
     _dir: tempfile::TempDir,
 }
@@ -258,25 +286,7 @@ impl TempWorktree {
 impl Drop for TempWorktree {
     fn drop(&mut self) {
         let path = self.path.to_string_lossy().into_owned();
-        let _ = run_git(&self.repo, &["worktree", "remove", "--force", &path]);
-        let _ = run_git(&self.repo, &["worktree", "prune"]);
+        let _ = self.repo.text(&["worktree", "remove", "--force", &path]);
+        let _ = self.repo.text(&["worktree", "prune"]);
     }
-}
-
-fn run_git(dir: &Path, args: &[&str]) -> Result<String> {
-    Ok(String::from_utf8_lossy(&run_git_bytes(dir, args)?).into_owned())
-}
-
-fn run_git_bytes(dir: &Path, args: &[&str]) -> Result<Vec<u8>> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(STABLE_CONFIG)
-        .args(args)
-        .output()
-        .context("running git (is it installed?)")?;
-    if !out.status.success() {
-        bail!("git {} failed: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim());
-    }
-    Ok(out.stdout)
 }

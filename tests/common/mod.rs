@@ -1,6 +1,8 @@
 //! Helpers shared by the Linux tests.
 #![allow(dead_code)]
 
+pub mod pull_request;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
