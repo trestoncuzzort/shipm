@@ -22,6 +22,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use tempfile::TempDir;
 
 use crate::build::{is_header, link, Checkout};
+use crate::tools;
 
 /// The most files and folders of the checkout that are looked at in one check,
 /// and the most bytes of headers that are copied.
@@ -79,7 +80,7 @@ impl Generated {
 impl Copy {
     fn of(checkout: &Checkout) -> Result<Copy> {
         // Its name is random and long, so no code can hold it.
-        let to = tempfile::Builder::new().prefix("shipm-generated-").rand_bytes(20).tempdir();
+        let to = tools::folder(tempfile::Builder::new().prefix("shipm-generated-").rand_bytes(20));
         Ok(Copy {
             root: checkout.root.canonicalize().unwrap_or_else(|_| checkout.root.to_path_buf()),
             to: to.context("making a folder for generated headers")?,

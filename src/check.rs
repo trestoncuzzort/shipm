@@ -12,8 +12,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::rc::Rc;
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -21,7 +23,7 @@ use sha2::{Digest, Sha256};
 
 use crate::asbuilt::{self, BuildMacros, Texts};
 use crate::asks::{self, Folders};
-use crate::attributes::Rewritten;
+use crate::attributes::{self, Rewritten};
 use crate::audit::{self, Function, Known, Names, Order, Variables};
 use crate::behind::{self, Behind};
 use crate::build::{self, BuildInfo, Cflags, CompileDb, Preprocessed, Preprocessor, Values};
@@ -48,7 +50,7 @@ use crate::parsed::ParsedUnit;
 use crate::probe::{self, Probe};
 use crate::reach::{self, Questions};
 use crate::receipt::{
-    FunctionReceipt, FunctionRef, Parameter, Receipt, StandInTypes, Tools, UncheckedFile, LIMITS, SCHEMA,
+    FunctionReceipt, FunctionRef, Parameter, Receipt, StandInTypes, Tools, UncheckedFile, LIMITS, RUN_CAP, SCHEMA,
 };
 use crate::rename::Unit;
 use crate::replay::{self, Programs, Side};
@@ -57,7 +59,7 @@ use crate::stubs::{self, StandIns};
 use crate::text::{
     self, log_line, shorten, without_backtrace, without_own_folders, without_program_folders, without_temp_names,
 };
-use crate::tools::{Toolchain, PINNED_CBMC};
+use crate::tools::{self, Started, Toolchain, PINNED_CBMC};
 use crate::uses::Differs;
 use crate::variadic::{self, Calls};
 use crate::verdict::{deepen, settle, unwind_schedule, Replay};
@@ -70,9 +72,16 @@ const SOURCE_CAP_BYTES: u64 = 32 << 20;
 /// writes it for the preprocessor. The base revision has no limit, because
 /// its files are the project's own.
 const CHECKOUT_CAP_BYTES: u64 = 1 << 30;
-/// How long after the run cap files are still read, to name the functions
-/// that were not compared. Reading an ordinary file takes milliseconds.
+/// How long after the run cap a check that has not ended is given up (see
+/// [`given_up`]).
 const NAMING_GRACE: Duration = Duration::from_secs(60);
+/// How long before that no other file is read, and a function's time ends.
+/// Until then files are read past the run cap, to name the functions that
+/// were not compared: reading an ordinary file takes milliseconds.
+const LAST_FILE: Duration = Duration::from_secs(15);
+/// The stack of the thread that checks, as large as the one a program starts
+/// with. Nothing a pull request holds decides how deep shipm's own calls go.
+const STACK_BYTES: usize = 8 << 20;
 const PREPROCESS_CAP: Duration = Duration::from_secs(120);
 const REPLAY_BUILD_CAP: Duration = Duration::from_secs(120);
 /// For asking gcc and CBMC about the types a function uses.
@@ -119,10 +128,131 @@ pub struct Checked {
     pub harnesses: Vec<(FunctionRef, String)>,
 }
 
+/// What a check has found so far.
+#[derive(Default)]
+struct Found {
+    functions: Vec<FunctionReceipt>,
+    added: Vec<FunctionRef>,
+    removed: Vec<FunctionRef>,
+    harnesses: Vec<(FunctionRef, String)>,
+}
+
+/// What the range changes, listed before any of it is read.
+struct Listed {
+    repo: Repo,
+    base: String,
+    head: String,
+    tools: Tools,
+    entries: Vec<ChangedFile>,
+    c_files: Vec<ChangedFile>,
+    headers: Vec<String>,
+}
+
+/// What the thread that checks leaves for the one that waits for it.
+#[derive(Default)]
+struct Shared {
+    listed: OnceLock<Listed>,
+    found: Mutex<Found>,
+}
+
+impl Shared {
+    fn found(&self) -> MutexGuard<'_, Found> {
+        self.found.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
 /// Runs the check. An error means a tool or an input is missing or wrong, or
 /// git did not finish within the run cap (no receipt); anything that goes
 /// wrong for one function becomes that function's `unknown`.
+///
+/// No cap ends shipm's own reading of a file, so another thread does the
+/// work, and this one waits for it until [`NAMING_GRACE`] after the run cap.
+/// Then the check is given up: its programs are killed, its folders removed,
+/// and the receipt says of every changed `.c` file that it was not checked.
+/// The other thread cannot be ended. It starts nothing more, and is gone when
+/// the process ends or its reading does.
 pub fn check(opts: &Options, progress: &mut dyn FnMut(&str)) -> Result<Checked> {
+    let (since, wait) = (Instant::now(), opts.run_cap.saturating_add(NAMING_GRACE));
+    let (shared, started) = (Arc::new(Shared::default()), Started::default());
+    let (lines, said) = mpsc::channel::<String>();
+    let work = {
+        let (opts, shared, started) = (opts.clone(), shared.clone(), started.clone());
+        move || {
+            started.carry();
+            work(&opts, &shared, &mut |line| {
+                let _ = lines.send(line.to_string());
+            })
+        }
+    };
+    let worker = std::thread::Builder::new().stack_size(STACK_BYTES).spawn(work).context("starting a thread")?;
+    loop {
+        match said.recv_timeout(wait.saturating_sub(since.elapsed())) {
+            Ok(line) => progress(&line),
+            // The thread is at its end, and its panic is the check's.
+            Err(RecvTimeoutError::Disconnected) => {
+                return worker.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+            }
+            Err(RecvTimeoutError::Timeout) => break,
+        }
+    }
+    // Before anything is killed: what then fails is no finding.
+    let found = std::mem::take(&mut *shared.found());
+    started.stop();
+    let cap = opts.run_cap.as_secs();
+    let Some(listed) = shared.listed.get() else {
+        bail!(
+            "the check was given up {} seconds after its run cap ({cap} seconds), before it had listed what the \
+               range changes, so there is no result",
+            NAMING_GRACE.as_secs()
+        );
+    };
+    listed.repo.forget_worktrees();
+    progress(&format!("the check did not end by itself and was given up at its run cap ({cap} seconds)"));
+    Ok(given_up(opts, listed, found))
+}
+
+/// The result of a check that did not end. What was found before stays, and
+/// every changed `.c` file counts as not checked, also one whose functions
+/// were all compared: nothing says any more which those are.
+fn given_up(opts: &Options, listed: &Listed, found: Found) -> Checked {
+    let wanted = |f: &&ChangedFile| opts.only.as_ref().is_none_or(|o| o.path == f.new.path || o.path == f.old.path);
+    let c_files = listed.c_files.iter().filter(wanted);
+    let attributes = listed.entries.iter().filter(|f| attributes::is_attributes_file(&f.new.path));
+    let paths: BTreeSet<&String> = c_files.chain(attributes).map(|f| &f.new.path).collect();
+    let unchecked = paths.into_iter().map(|path| UncheckedFile { path: path.clone(), reason: RUN_CAP.into() });
+    found.result(opts, listed, unchecked.collect())
+}
+
+impl Found {
+    /// With the files not checked in full, and every changed path nothing has
+    /// spoken of yet.
+    fn result(mut self, opts: &Options, listed: &Listed, mut unchecked_files: Vec<UncheckedFile>) -> Checked {
+        self.functions.sort_by(|a, b| (&a.path, &a.name).cmp(&(&b.path, &b.name)));
+        self.added.sort_by(|a, b| (&a.path, &a.name).cmp(&(&b.path, &b.name)));
+        self.removed.sort_by(|a, b| (&a.path, &a.name).cmp(&(&b.path, &b.name)));
+        self.harnesses.sort_by(|a, b| (&a.0.path, &a.0.name).cmp(&(&b.0.path, &b.0.name)));
+        let named = unchecked_files.iter().map(|f| f.path.clone()).chain(listed.headers.iter().cloned()).collect();
+        unchecked_files.extend(others::changed(&listed.entries, &listed.c_files, &named));
+        unchecked_files.sort_by(|a, b| (&a.path, &a.reason).cmp(&(&b.path, &b.reason)));
+        let receipt = Receipt {
+            schema: SCHEMA.to_string(),
+            base: listed.base.clone(),
+            head: listed.head.clone(),
+            tools: listed.tools.clone(),
+            bounds: opts.bounds,
+            limits: LIMITS.iter().map(|l| l.to_string()).collect(),
+            functions: self.functions,
+            added: self.added,
+            removed: self.removed,
+            unchecked_headers: listed.headers.clone(),
+            unchecked_files,
+        };
+        Checked { receipt, harnesses: self.harnesses }
+    }
+}
+
+/// The check itself, on its own thread.
+fn work(opts: &Options, shared: &Shared, progress: &mut dyn FnMut(&str)) -> Result<Checked> {
     let mut tc = Toolchain::detect()?;
     if let Some(cc) = &opts.cc {
         tc.cc = cc.clone();
@@ -165,28 +295,33 @@ pub fn check(opts: &Options, progress: &mut dyn FnMut(&str)) -> Result<Checked> 
         other_units: Default::default(),
         macros: HashMap::new(),
     };
-    let mut functions_out = Vec::new();
-    let mut added = Vec::new();
-    let mut removed = Vec::new();
-    let mut harnesses = Vec::new();
     let mut unchecked_files = Vec::new();
     // Listed before any function is checked: a check that uses its run cap up
     // leaves git no time, and would end without a receipt.
     let entries = repo.changed_entries(&base, &head)?;
-    run.too_large = disk::over(&repo, [&base, &head], &entries, CHECKOUT_CAP_BYTES)?.map(|bytes| {
+    let c_files = repo.changed_c_files(&base, &head)?;
+    let listed = shared.listed.get_or_init(|| Listed {
+        repo: repo.clone(),
+        base: base.clone(),
+        head: head.clone(),
+        tools,
+        headers: others::headers(&entries),
+        entries,
+        c_files,
+    });
+    let (entries, changed_files) = (&listed.entries, &listed.c_files);
+    run.too_large = disk::over(&repo, [&base, &head], entries, CHECKOUT_CAP_BYTES)?.map(|bytes| {
         let (takes, cap) = (bytes >> 20, CHECKOUT_CAP_BYTES >> 20);
         format!("the change can take {takes} MB on the disk, and a check writes at most {cap} MB of one")
     });
-    let unchecked_headers = others::headers(&entries);
-    let changed_files = repo.changed_c_files(&base, &head)?;
-    let rewritten = Rewritten::read(&repo, &base, &head, &changed_files)?;
+    let rewritten = Rewritten::read(&repo, &base, &head, changed_files)?;
     // What a `.c` file can include, by any name.
     let not_c = entries.iter().flat_map(|f| [&f.old.path, &f.new.path]).filter(|p| !p.ends_with(".c"));
     let included: BTreeSet<String> = not_c.cloned().collect();
     // Every file is read before the first comparison, so that the functions
     // nearest to a change come first in all of them.
     let mut files = Vec::new();
-    let mut listed = Vec::new();
+    let mut functions = Vec::new();
     for file in changed_files.iter().cloned() {
         if opts.only.as_ref().is_some_and(|only| only.path != file.new.path && only.path != file.old.path) {
             continue;
@@ -197,8 +332,8 @@ pub fn check(opts: &Options, progress: &mut dyn FnMut(&str)) -> Result<Checked> 
         };
         repo.finished()?;
         run.make_room();
-        let late = run.started.elapsed() > opts.run_cap + NAMING_GRACE;
-        let read = if late { Err("run cap".into()) } else { guarded(|| read_file(&repo, &file)) };
+        let late = run.time_left().is_zero();
+        let read = if late { Err(RUN_CAP.into()) } else { guarded(|| read_file(&repo, &file)) };
         let read = match read {
             Ok(read) => read,
             Err(reason) => {
@@ -223,13 +358,13 @@ pub fn check(opts: &Options, progress: &mut dyn FnMut(&str)) -> Result<Checked> 
             }
             let signature = signatures.get(cf.name.as_str()).copied().cloned();
             let signature = signature.or_else(|| run.signature(&fc.path, &cf.name));
-            listed.push((files.len(), cf, fref, signature));
+            functions.push((files.len(), cf, fref, signature));
         }
         files.push((fc, source));
     }
-    listed.sort_by_key(|(_, cf, ..)| cf.distance);
+    functions.sort_by_key(|(_, cf, ..)| cf.distance);
     let mut current = None;
-    for (file, cf, fref, signature) in listed {
+    for (file, cf, fref, signature) in functions {
         let (fc, source) = &files[file];
         if current.replace(file) != Some(file) {
             repo.finished()?;
@@ -237,32 +372,37 @@ pub fn check(opts: &Options, progress: &mut dyn FnMut(&str)) -> Result<Checked> 
         }
         let mut compared = match cf.change {
             FunctionChange::Added => {
-                added.push(fref);
+                shared.found().added.push(fref);
                 continue;
             }
             FunctionChange::Removed => {
-                removed.push(fref);
+                shared.found().removed.push(fref);
                 continue;
             }
             FunctionChange::NoTokenChange => {
                 let same = Outcome::Same { bounded: false, reason: Some("no token change".into()) };
                 Compared { unreached_lines: Some(Vec::new()), ..Compared::outcome(same) }
             }
-            FunctionChange::Modified if run.started.elapsed() > opts.run_cap => Compared::unknown("run cap"),
+            FunctionChange::Modified if run.started.elapsed() > opts.run_cap => Compared::unknown(RUN_CAP),
             FunctionChange::Modified => {
                 guarded(|| Ok(run.compare(fc, source, &cf.name))).unwrap_or_else(|why| Compared::unknown(shorten(&why)))
             }
         };
+        // A function that starts near the run cap has less than its own cap.
+        if run.time_left().is_zero() && compared.outcome == (Outcome::Unknown { reason: "time cap".into() }) {
+            compared.outcome = Outcome::Unknown { reason: RUN_CAP.into() };
+        }
         if rewritten.hold_back(&cf.path, &mut compared.outcome) {
             compared.unreached_lines = None;
         }
         let why = cf.why.as_deref().map(shorten);
         let shown = why.iter().map(|why| format!(" ({why})")).collect::<String>();
         progress(&log_line(&format!("{}: {}: {}{shown}", cf.path, cf.name, outcome_word(&compared.outcome))));
+        let mut found = shared.found();
         if let Some(text) = &compared.harness {
-            harnesses.push((fref.clone(), text.clone()));
+            found.harnesses.push((fref.clone(), text.clone()));
         }
-        functions_out.push(FunctionReceipt {
+        found.functions.push(FunctionReceipt {
             path: cf.path.clone(),
             name: cf.name.clone(),
             return_type: signature.as_ref().map(|f| f.return_type.clone()).unwrap_or_default(),
@@ -290,38 +430,17 @@ pub fn check(opts: &Options, progress: &mut dyn FnMut(&str)) -> Result<Checked> 
         });
     }
     repo.finished()?;
-    functions_out.sort_by(|a, b| (&a.path, &a.name).cmp(&(&b.path, &b.name)));
-    added.sort_by(|a, b| (&a.path, &a.name).cmp(&(&b.path, &b.name)));
-    removed.sort_by(|a, b| (&a.path, &a.name).cmp(&(&b.path, &b.name)));
-    harnesses.sort_by(|a, b| (&a.0.path, &a.0.name).cmp(&(&b.0.path, &b.0.name)));
+    let found = std::mem::take(&mut *shared.found());
     // A file that could not be read is named once, with that reason.
     let known: BTreeSet<String> = unchecked_files.iter().map(|f| f.path.clone()).collect();
     let wanted = |path: &str| !known.contains(path) && opts.only.as_ref().is_none_or(|only| only.path == path);
     unchecked_files.extend(rewritten.unchecked(wanted));
-    // Then every changed path nothing has spoken of yet.
-    let mut named: BTreeSet<String> = unchecked_files.iter().map(|f| f.path.clone()).collect();
+    let named: BTreeSet<String> = unchecked_files.iter().map(|f| f.path.clone()).collect();
     if opts.only.is_none() {
-        let listed = [added.as_slice(), removed.as_slice()];
-        unchecked_files.extend(others::outside_functions(&changed_files, &functions_out, listed, &named));
+        let one_sided = [found.added.as_slice(), found.removed.as_slice()];
+        unchecked_files.extend(others::outside_functions(changed_files, &found.functions, one_sided, &named));
     }
-    named.extend(unchecked_headers.iter().cloned());
-    unchecked_files.extend(others::changed(&entries, &changed_files, &named));
-    unchecked_files.sort_by(|a, b| (&a.path, &a.reason).cmp(&(&b.path, &b.reason)));
-
-    let receipt = Receipt {
-        schema: SCHEMA.to_string(),
-        base,
-        head,
-        tools,
-        bounds: opts.bounds,
-        limits: LIMITS.iter().map(|l| l.to_string()).collect(),
-        functions: functions_out,
-        added,
-        removed,
-        unchecked_headers,
-        unchecked_files,
-    };
-    Ok(Checked { receipt, harnesses })
+    Ok(found.result(opts, listed, unchecked_files))
 }
 
 /// Has the functions compared that would be the same for their tokens alone.
@@ -622,7 +741,7 @@ impl Run<'_> {
             return (changed, None);
         }
         let compiled = match self.started.elapsed() > self.opts.run_cap {
-            true => Err("run cap".to_string()),
+            true => Err(RUN_CAP.to_string()),
             false => guarded(|| {
                 let before = (fc.status != ChangeStatus::Added).then(|| self.unit_of(fc, false)).transpose();
                 let after = (fc.status != ChangeStatus::Deleted).then(|| self.unit_of(fc, true)).transpose();
@@ -704,6 +823,18 @@ impl Run<'_> {
         }
     }
 
+    /// Until no other file is read and no function goes on.
+    fn time_left(&self) -> Duration {
+        let end = self.opts.run_cap.saturating_add(NAMING_GRACE - LAST_FILE);
+        end.saturating_sub(self.started.elapsed())
+    }
+
+    /// What is left of the run cap itself, where the tools that read a file
+    /// for a later comparison stop.
+    fn reading_left(&self) -> Duration {
+        self.opts.run_cap.saturating_sub(self.started.elapsed())
+    }
+
     /// The other ways the database compiles the file.
     fn other_builds(&self, fc: &FileChange) -> Vec<Flags> {
         build::other_builds(self.db.as_ref(), self.cflags.as_ref(), &fc.path)
@@ -732,9 +863,9 @@ impl Run<'_> {
         if let Some(why) = probe::depends(name, &old, &new) {
             return Compared::unknown(why);
         }
-        let work = match tempfile::Builder::new().prefix("shipm-fn-").tempdir() {
+        let work = match tools::folder(tempfile::Builder::new().prefix("shipm-fn-")) {
             Ok(dir) => dir,
-            Err(e) => return Compared::unknown(format!("making a work folder: {e}")),
+            Err(e) => return Compared::unknown(format!("{e:#}")),
         };
         let mut compared = match self.compare_units(name, &old, &new, change, source, work.path()) {
             Ok(compared) => compared,
@@ -775,7 +906,13 @@ impl Run<'_> {
     /// than gcc does, in either version. `work` is the function's work folder.
     fn types_differ(&self, name: &str, versions: [&ParsedUnit; 2], work: &Path) -> Option<String> {
         let versions = versions.map(|v| facts::Version { unit: v.unit.text(), index: &v.declared });
-        let why = facts::differ(&self.tc, &work.join("types"), name, versions, self.opts.time_cap.min(TYPES_CAP))?;
+        let why = facts::differ(
+            &self.tc,
+            &work.join("types"),
+            name,
+            versions,
+            self.opts.time_cap.min(TYPES_CAP).min(self.time_left()),
+        )?;
         Some(self.scrub(&why, work))
     }
 
@@ -823,7 +960,7 @@ impl Run<'_> {
         source: &str,
         dir: &Path,
     ) -> Result<Compared> {
-        let deadline = Instant::now() + self.opts.time_cap;
+        let deadline = Instant::now() + self.opts.time_cap.min(self.time_left());
         let left = || deadline.saturating_duration_since(Instant::now());
         let bounds = &self.opts.bounds;
         let Some(f) = new.functions.iter().find(|f| f.name == name) else {
@@ -1396,7 +1533,8 @@ impl Run<'_> {
         };
         let listed: Vec<Result<Option<Order>>> = std::thread::scope(|scope| {
             let list = &list;
-            let jobs: Vec<_> = missing.iter().map(|(side, text)| scope.spawn(move || list(*side, text))).collect();
+            let jobs: Vec<_> =
+                missing.iter().map(|(side, text)| tools::spawn(scope, move || list(*side, text))).collect();
             let stopped = |_| Err(anyhow!("reading a unit's symbols stopped"));
             jobs.into_iter().map(|j| j.join().unwrap_or_else(stopped)).collect()
         });
@@ -1429,6 +1567,10 @@ impl Run<'_> {
 
     fn read_unit(&mut self, head: bool, path: &str, flags: &Flags) -> Result<Rc<ParsedUnit>, String> {
         self.unit_uncached(head, path, flags).map(Rc::new).map_err(|e| {
+            // What the cap stopped says how long it had, which differs.
+            if self.reading_left().is_zero() {
+                return RUN_CAP.into();
+            }
             let tree = if head { &self.head_tree } else { &self.base_tree };
             let text = format!("{e:#}");
             match tree {
@@ -1523,14 +1665,14 @@ impl Run<'_> {
             file: path,
             flags: &flags.applied,
             checkout: Some(checkout),
-            timeout: PREPROCESS_CAP,
+            timeout: PREPROCESS_CAP.min(self.reading_left()),
         };
         let read = |values| -> Result<Preprocessed> { preprocessor.read(values) };
         let differ = !macros.is_empty();
         // Side by side, so the other readings cost little waiting.
         let (checked, other, texts) = std::thread::scope(|scope| {
-            let other = scope.spawn(|| read(Values::Other));
-            let texts = scope.spawn(|| differ.then(|| Texts::read(&preprocessor, flags)).transpose());
+            let other = tools::spawn(scope, || read(Values::Other));
+            let texts = tools::spawn(scope, || differ.then(|| Texts::read(&preprocessor, flags)).transpose());
             (read(Values::Checked), other.join(), texts.join())
         });
         let checked = checked?;
@@ -1545,7 +1687,11 @@ impl Run<'_> {
         let texts = texts.map_err(|_| anyhow!("preprocessing {path} as the build does stopped"))??;
         let (mut unit, parse) = ParsedUnit::with_tree(checked.text, checked.origins)?;
         asked.into_iter().for_each(|why| unit.readings.refuse(why));
-        unit.readings.ask(&self.tc, unit.unit.text(), &flags.applied, PREPROCESS_CAP);
+        unit.readings.ask(&self.tc, unit.unit.text(), &flags.applied, PREPROCESS_CAP.min(self.reading_left()));
+        // Stopped at the run cap, it would say how long it had, which differs.
+        if self.reading_left().is_zero() {
+            bail!(RUN_CAP);
+        }
         unit.gnu89_inline = flags.gnu89_inline();
         let mut probe = Probe::read(&unit, &parse, &other.text, &mut || {
             for (values, name) in [(Values::OtherCtype, "__NO_CTYPE"), (Values::OtherPath, "__FILE__")] {
@@ -1649,11 +1795,8 @@ fn leave_open(outcome: &mut Outcome, why: String) {
 
 /// The compiler's name for itself: the first line of `--version`.
 fn compiler_version(cc: &Path) -> Result<String> {
-    let out = Command::new(cc)
-        .arg("--version")
-        .stdin(Stdio::null())
-        .output()
-        .with_context(|| format!("running {} --version", cc.display()))?;
+    let out =
+        tools::ask(Command::new(cc).arg("--version")).with_context(|| format!("running {} --version", cc.display()))?;
     let text = String::from_utf8_lossy(&out.stdout);
     Ok(text.lines().next().unwrap_or_default().trim().to_string())
 }

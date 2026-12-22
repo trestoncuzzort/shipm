@@ -19,8 +19,8 @@ use std::time::Duration;
 use anyhow::{bail, Result};
 
 use super::source::{Token, Tokens};
-use crate::sandbox::{self, Folder, Job, TOOL_MEMORY_CAP_BYTES};
-use crate::tools::{Finished, Toolchain};
+use crate::sandbox::{self, Folder, Job, COMPILER_MEMORY_CAP_BYTES};
+use crate::tools::{self, Finished, Toolchain};
 
 const RANGE: &str = "the code sets a range of elements at once ([0 ... 3] = 6), and the model checker sets the first \
                      one only";
@@ -122,7 +122,7 @@ impl Readings {
 /// What gcc says about `unit`, warnings for GNU C and for the arithmetic of
 /// functions among it.
 fn remarks(tc: &Toolchain, unit: &str, flags: &[String], timeout: Duration) -> Result<Finished> {
-    let folder = tempfile::Builder::new().prefix("shipm-ask-").tempdir()?;
+    let folder = tools::folder(tempfile::Builder::new().prefix("shipm-ask-"))?;
     std::fs::write(folder.path().join("unit.i"), unit)?;
     let mut argv = vec![tc.cc.to_string_lossy().into_owned()];
     argv.extend(
@@ -148,7 +148,7 @@ fn remarks(tc: &Toolchain, unit: &str, flags: &[String], timeout: Duration) -> R
             argv: &argv,
             folder: Folder::ReadOnly(folder.path()),
             timeout,
-            memory_bytes: Some(TOOL_MEMORY_CAP_BYTES),
+            memory_bytes: Some(COMPILER_MEMORY_CAP_BYTES),
             output_bytes: 64 << 20,
             ..Job::default()
         },

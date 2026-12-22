@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, Context, Result};
 
 use crate::model::ChangeStatus;
-use crate::tools::run_with_input;
+use crate::tools::{self, run_with_input};
 
 /// Settings every git command gets, whatever the user's configuration says.
 const SETTINGS: &[&str] = &[
@@ -55,7 +55,7 @@ const FALSE: (&str, &str) = ("SHIPM_GIT_FALSE", "false");
 /// The run cap of `shipm check` when nobody names another.
 const DEFAULT_CAP: Duration = Duration::from_secs(600);
 
-/// What a command that reads one file or makes a checkout gets when less of
+/// What a command that reads one file, lists the checkout or makes one gets when less of
 /// the run cap is left. Files are still read after it, to name the functions
 /// that were not compared, and that is no reason to end without a receipt.
 const LEAST: Duration = Duration::from_secs(10);
@@ -184,6 +184,12 @@ impl Git {
     }
 
     /// For what is still done when the run cap has passed.
+    /// Drops git's record of the checkouts whose folders are gone.
+    fn forget_worktrees(&self) {
+        let clock = Clock::new(CLEANUP_CAP);
+        let _ = Git { clock, ..self.clone() }.text(&["worktree", "prune"]);
+    }
+
     fn at_least(&self, least: Duration) -> Git {
         Git { least, ..self.clone() }
     }
@@ -431,7 +437,7 @@ impl Repo {
 
     /// Every path in a revision, in git's order.
     pub fn files_at(&self, rev: &str) -> Result<Vec<Vec<u8>>> {
-        let out = self.git.bytes(&["ls-tree", "-r", "-z", "--name-only", "--full-tree", rev])?;
+        let out = self.git.at_least(LEAST).bytes(&["ls-tree", "-r", "-z", "--name-only", "--full-tree", rev])?;
         Ok(out.split(|b| *b == 0).filter(|p| !p.is_empty()).map(<[u8]>::to_vec).collect())
     }
 
@@ -443,7 +449,7 @@ impl Repo {
         if paths.is_empty() {
             return Ok(Vec::new());
         }
-        let dir = tempfile::Builder::new().prefix("shipm-ix-").tempdir()?;
+        let dir = tools::folder(tempfile::Builder::new().prefix("shipm-ix-"))?;
         let (index, list) = (dir.path().join("index"), dir.path().join("paths"));
         // The whole tree, and all of it in that one file.
         let whole = ["core.splitIndex=false", "core.sparseCheckout=false", "index.sparse=false"];
@@ -469,7 +475,8 @@ impl Repo {
     pub fn checkout_files(&self) -> Result<CheckoutFiles> {
         // `-s`: "<mode> <object> <stage>\t<path>", to leave out submodules
         // (mode 160000), whose files are not the superproject's.
-        let staged = self.git.text(&["ls-files", "-s", "-z"])?;
+        let git = self.git.at_least(LEAST);
+        let staged = git.text(&["ls-files", "-s", "-z"])?;
         let tracked = staged
             .split('\0')
             .filter_map(|entry| {
@@ -477,9 +484,14 @@ impl Repo {
                 (!meta.starts_with("160000")).then(|| path.to_string())
             })
             .collect();
-        let others = self.git.text(&["ls-files", "--others", "-z"])?;
+        let others = git.text(&["ls-files", "--others", "-z"])?;
         let untracked = others.split('\0').filter(|p| !p.is_empty() && !p.ends_with('/')).map(str::to_string).collect();
         Ok(CheckoutFiles { tracked, untracked })
+    }
+
+    /// Drops git's record of the checkouts whose folders are gone.
+    pub fn forget_worktrees(&self) {
+        self.git.forget_worktrees();
     }
 
     /// A detached checkout of `rev` in a temporary directory, with no filter
@@ -487,7 +499,7 @@ impl Repo {
     /// be) is left out and the others are there: what needs it then fails by
     /// itself, and says so.
     pub fn worktree(&self, rev: &str) -> Result<TempWorktree> {
-        let dir = tempfile::Builder::new().prefix("shipm-wt-").tempdir()?;
+        let dir = tools::folder(tempfile::Builder::new().prefix("shipm-wt-"))?;
         let path = dir.path().join("tree");
         let path_str = path.to_string_lossy().into_owned();
         let git = self.git.at_least(LEAST);
@@ -603,7 +615,6 @@ impl Drop for TempWorktree {
         // Not `git worktree remove`: stopped at a cap, it would leave both the
         // files and git's record of them.
         let _ = fs::remove_dir_all(&self.path);
-        let clock = Clock::new(CLEANUP_CAP);
-        let _ = Git { clock, ..self.repo.clone() }.text(&["worktree", "prune"]);
+        self.repo.forget_worktrees();
     }
 }

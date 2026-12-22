@@ -10,7 +10,7 @@
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -23,7 +23,7 @@ use crate::git::{CheckoutFiles, Repo};
 use crate::origin::{read_markers_with, Alias, Origins};
 use crate::sandbox::{self, Folder, Job};
 use crate::text::{self, without_backtrace};
-use crate::tools::Toolchain;
+use crate::tools::{self, Toolchain};
 
 /// How a file is compiled, as far as a check needs to know.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -409,7 +409,7 @@ impl Preprocessor<'_> {
 
     /// Expands the macros in what [`Preprocessor::directives_only`] printed.
     pub fn expand(&self, printed: &Printed) -> Result<Preprocessed> {
-        let folder = tempfile::Builder::new().prefix("shipm-expand-").tempdir().context("making a folder")?;
+        let folder = tools::folder(tempfile::Builder::new().prefix("shipm-expand-"))?;
         std::fs::write(folder.path().join("unit.c"), &printed.text).context("writing a unit")?;
         let mut argv = vec![self.tc.cc.to_string_lossy().into_owned()];
         argv.extend(["-E", "-w", "-fpreprocessed", "-fdirectives-only"].map(String::from));
@@ -425,7 +425,7 @@ impl Preprocessor<'_> {
     /// that sets options tells them apart: it changes gcc's macros in one go,
     /// and not when gcc only preprocesses.
     pub fn is_what_is_compiled(&self, compared: &[String]) -> Result<bool> {
-        let folder = tempfile::Builder::new().prefix("shipm-compile-").tempdir().context("making a folder")?;
+        let folder = tools::folder(tempfile::Builder::new().prefix("shipm-compile-"))?;
         let in_steps = || -> Result<String> {
             let printed = self.run(Values::Checked, compared)?;
             std::fs::write(folder.path().join("unit.c"), &printed.text).context("writing a unit")?;
@@ -439,7 +439,7 @@ impl Preprocessor<'_> {
             self.output(&argv, folder.path(), [&[], &[]], &|said| said)
         };
         let (at_once, in_steps) = std::thread::scope(|scope| {
-            let at_once = scope.spawn(|| self.run_as(COMPILE, Values::Checked, compared));
+            let at_once = tools::spawn(scope, || self.run_as(COMPILE, Values::Checked, compared));
             let in_steps = in_steps();
             (at_once.join(), in_steps)
         });
@@ -461,11 +461,7 @@ impl Preprocessor<'_> {
     fn run_as(&self, task: &[&str], values: Values, extra: &[String]) -> Result<Printed> {
         let Preprocessor { worktree, file, flags, checkout, .. } = *self;
         // Its name is random and long: see [`Alias`].
-        let own = tempfile::Builder::new()
-            .prefix("shipm-headers-")
-            .rand_bytes(20)
-            .tempdir()
-            .context("making a folder for header folders")?;
+        let own = tools::folder(tempfile::Builder::new().prefix("shipm-headers-").rand_bytes(20))?;
         let other_ctype = matches!(values, Values::Other | Values::OtherCtype);
         let wrapper = own.path().join("shipm");
         std::fs::create_dir(&wrapper).context("making a folder for ctype.h")?;
@@ -532,7 +528,10 @@ impl Preprocessor<'_> {
                 read_only: reads,
                 closed,
                 timeout,
-                memory_bytes: Some(sandbox::TOOL_MEMORY_CAP_BYTES),
+                memory_bytes: Some(match argv.iter().any(|a| a == "-E") {
+                    true => sandbox::PREPROCESSOR_MEMORY_CAP_BYTES,
+                    false => sandbox::COMPILER_MEMORY_CAP_BYTES,
+                }),
                 output_bytes: PREPROCESSED_CAP,
                 ..Job::default()
             },
@@ -566,11 +565,7 @@ pub(crate) fn system_folders(cc: &Path) -> Result<Vec<String>> {
     if let Some(folders) = known.get(cc) {
         return Ok(folders.clone());
     }
-    let out = Command::new(cc)
-        .args(["-E", "-v", "-x", "c", "/dev/null"])
-        .env("LC_ALL", "C")
-        .stdin(Stdio::null())
-        .output()
+    let out = tools::ask(Command::new(cc).args(["-E", "-v", "-x", "c", "/dev/null"]).env("LC_ALL", "C"))
         .with_context(|| format!("asking {} for its header folders", cc.display()))?;
     let said = String::from_utf8_lossy(&out.stderr);
     let folders: Vec<String> = said

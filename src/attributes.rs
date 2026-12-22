@@ -42,7 +42,7 @@ impl Rewritten {
     /// revisions. When git cannot say, every one of them counts.
     pub fn read(repo: &Repo, base: &str, head: &str, files: &[ChangedFile]) -> Result<Rewritten> {
         let mut sources = repo.changed_paths(base, head)?;
-        sources.retain(|p| p.rsplit('/').next() == Some(".gitattributes"));
+        sources.retain(|p| is_attributes_file(p));
         Ok(Rewritten::ask(repo, [base, head], files, &sources).unwrap_or_else(|e| {
             let why = shorten(&format!("its attributes could not be read: {e:#}"));
             let note = |path: String| UncheckedFile { path, reason: format!("a changed attributes file; {why}") };
@@ -126,6 +126,10 @@ impl Rewritten {
         let files = files.map(|(path, how)| UncheckedFile { path, reason: note(how) });
         self.sources.into_iter().chain(files).collect()
     }
+}
+
+pub fn is_attributes_file(path: &str) -> bool {
+    path.rsplit('/').next() == Some(".gitattributes")
 }
 
 /// Whether a file with this `working-tree-encoding` keeps its text. git leaves

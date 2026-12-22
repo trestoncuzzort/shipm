@@ -38,7 +38,7 @@ use anyhow::{bail, Context, Result};
 use crate::cbmc::{crashed, parse_json, said, Status, MEMORY_CAP_BYTES};
 use crate::names::Tag;
 use crate::sandbox::{self, Folder, Job};
-use crate::tools::{Finished, Toolchain};
+use crate::tools::{self, Finished, Toolchain};
 
 use body::{question, write, Question, Spot};
 use read::{
@@ -119,7 +119,7 @@ pub fn differ(tc: &Toolchain, dir: &Path, function: &str, versions: [Version; 2]
     let texts = versions.map(|v| Probe::of(v, function, false).map(|p| p.text(&tag, None)));
     let alike = matches!(&texts, [Some(old), Some(new)] if old == new);
     let found = std::thread::scope(|scope| {
-        let old = (!alike).then(|| scope.spawn(|| ask(old, "old")));
+        let old = (!alike).then(|| tools::spawn(scope, || ask(old, "old")));
         let new = ask(new, "new");
         let old = old.map(|old| old.join().unwrap_or_else(|_| bail!("reading the types stopped")));
         [old.unwrap_or(Ok(None)), new]

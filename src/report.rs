@@ -23,7 +23,7 @@ use crate::behind::UNSETTLED;
 use crate::endings::{Ending, ENDINGS};
 use crate::model::{Difference, InputValue, Outcome, Part, END, RETURNED};
 use crate::others::FileKind;
-use crate::receipt::{FunctionReceipt, FunctionRef, Parameter, Receipt, UncheckedFile, LIMITS, TEXT};
+use crate::receipt::{FunctionReceipt, FunctionRef, Parameter, Receipt, UncheckedFile, LIMITS, RUN_CAP, TEXT};
 use inert::{code, number, own_words};
 pub use reason::SENTENCES;
 pub use value::decode;
@@ -37,6 +37,10 @@ pub const MOST_CHARS: usize = 60_000;
 
 /// The most characters of one text from a tool or a pull request.
 const TEXT_CHARS: usize = 300;
+/// The most bytes of a reason that is read for shipm's sentences: more than
+/// any check writes. A receipt from outside can hold one of megabytes, and
+/// each sentence in it would be another call on the stack.
+const REASON_BYTES: usize = 16 << 10;
 /// The most checks and arguments an entry names, and differences and global
 /// variables it gives the values of. The collapsed part lists the others.
 const NAMED: usize = 8;
@@ -52,6 +56,10 @@ const OTHERS_NAMED: usize = 5;
 /// What a failure both versions have leaves open. Each replay stops where its
 /// version fails, so the two are known to fail alike and no more than that.
 const AFTER_IT: &str = "what they do after it is not compared";
+
+/// Under the first line of a check that used up its run cap.
+const STOPPED: &str = "The check used up its time. A file listed with \"run cap\" was not checked, or not in full: a \
+                       function changed there may not be listed, and nothing here says that it is the same.";
 
 /// Where a report is read.
 pub struct Place<'a> {
@@ -123,6 +131,7 @@ struct Entry {
 /// A receipt's report in pieces, of which any number of entries can be kept.
 struct Report {
     first: String,
+    stopped: bool,
     entries: Vec<Entry>,
     /// The line about files that are not C, never left out: it counts them.
     others: String,
@@ -139,7 +148,7 @@ impl Report {
         let (first, entries, bounds) = (w.first_line(), w.entries(), w.bounds());
         w.cut.set(false);
         let others = w.others();
-        Report { first, entries, others, others_cut: w.cut.take(), bounds, end }
+        Report { first, stopped: w.stopped(), entries, others, others_cut: w.cut.take(), bounds, end }
     }
 
     /// The report with its first `kept` entries.
@@ -147,6 +156,7 @@ impl Report {
         let (shown, left) = self.entries.split_at(kept);
         let mut notes: Vec<String> = Vec::new();
         notes.extend((!place.note.is_empty()).then(|| place.note.clone()));
+        notes.extend(self.stopped.then(|| STOPPED.to_string()));
         let cut = self.others_cut || shown.iter().any(|e| e.cut);
         if !left.is_empty() {
             let counts: Vec<String> = left
@@ -210,8 +220,13 @@ impl Writer<'_> {
                 counts.push(format!("{n} {word}"));
             }
         }
-        let summary =
-            if counts.is_empty() { "no function in a `.c` file changed".to_string() } else { counts.join(", ") };
+        let stopped = self.stopped();
+        let summary = match (counts.is_empty(), stopped) {
+            (false, _) => counts.join(", "),
+            (true, false) => "no function in a `.c` file changed".to_string(),
+            (true, true) => "no function compared".to_string(),
+        };
+        let stopped = if stopped { "stopped at its run cap before the end, " } else { "" };
         let mut unchecked = Vec::new();
         let of = |kind: FileKind| r.unchecked_files.iter().filter(|f| FileKind::of(f) == kind).count();
         for (kind, one, many) in [
@@ -244,7 +259,12 @@ impl Writer<'_> {
         }
         let unchecked = if unchecked.is_empty() { String::new() } else { format!("; {}", unchecked.join(", ")) };
         let range = self.code(&format!("{}..{}", short(&r.base), short(&r.head)));
-        format!("**shipm** {range}: {summary}{unchecked}.\n")
+        format!("**shipm** {range}: {stopped}{summary}{unchecked}.\n")
+    }
+
+    /// Whether the run cap came before every file was read.
+    fn stopped(&self) -> bool {
+        self.r.unchecked_files.iter().any(|f| f.reason == RUN_CAP)
     }
 
     fn bounds(&self) -> String {
@@ -934,7 +954,10 @@ impl Writer<'_> {
 
     /// A reason, with all but shipm's own words quoted.
     fn reason(&self, text: &str) -> String {
-        reason::reason(text, &|quoted| self.code(quoted))
+        match text.len() > REASON_BYTES {
+            true => self.code(text),
+            false => reason::reason(text, &|quoted| self.code(quoted)),
+        }
     }
 
     /// See [`code`].

@@ -21,7 +21,7 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 
 use crate::seccomp;
-use crate::tools::{program_name, run_with_timeout, Finished, Toolchain};
+use crate::tools::{self, program_name, run_with_timeout, Finished, Toolchain};
 
 /// One command to run in the sandbox.
 #[derive(Debug, Clone)]
@@ -37,8 +37,8 @@ pub struct Job<'a> {
     pub env: &'a [(String, String)],
     pub timeout: Duration,
     /// The most address space the command may take (RLIMIT_AS). Not for
-    /// sanitizer builds: their shadow memory needs more address space than
-    /// they use.
+    /// programs built with sanitizers: their shadow memory needs more address
+    /// space than they use. One without a cap runs when nothing else does.
     pub memory_bytes: Option<u64>,
     /// The size no file the command writes may pass (RLIMIT_FSIZE).
     pub file_bytes: Option<u64>,
@@ -120,14 +120,34 @@ const SYSTEM_DIRS: &[&str] = &["/bin", "/sbin", "/lib", "/lib32", "/lib64", "/li
 /// `update-alternatives`, and the dynamic linker's cache.
 const ETC_FILES: &[&str] = &["/etc/alternatives", "/etc/ld.so.cache", "/etc/ld.so.conf", "/etc/ld.so.conf.d"];
 
-/// The most `/tmp` holds, where a compiler keeps its temporary files.
-const TMP_BYTES: u64 = 1 << 30;
-
-/// The memory cap for the tools that read code from a pull request:
-/// preprocessing, goto-cc, goto-instrument and CBMC. Past it they fail, and
-/// the function's outcome is `unknown`, instead of the machine running out
-/// of memory.
+/// The memory cap for the tools that read code from a pull request: goto-cc,
+/// goto-instrument and CBMC. Past it they fail, and the function's outcome is
+/// `unknown`, instead of the machine running out of memory.
 pub const TOOL_MEMORY_CAP_BYTES: u64 = 4 << 30;
+/// The same for a run of gcc that compiles. curl's whole library as one unit
+/// takes 0.3 GB.
+pub const COMPILER_MEMORY_CAP_BYTES: u64 = 2 << 30;
+/// And for one that only preprocesses. The largest source that is read, 32 MB,
+/// takes half of it, and the files of eight projects at most 63 MB.
+pub const PREPROCESSOR_MEMORY_CAP_BYTES: u64 = 1 << 30;
+
+/// The most memory all that a check runs in the sandbox may hold at one time:
+/// four preprocessors, two compilers, or one of the other tools. A job waits
+/// until there is room for it. The smallest machine a hosted job gets has
+/// 7 GB, and when that is used up the job is ended from outside, without a
+/// receipt.
+pub const AT_ONCE_BYTES: u64 = whole(TOOL_MEMORY_CAP_BYTES);
+
+/// What `/tmp` holds at most, which is in memory: a compiler keeps its
+/// temporary files there.
+const fn tmp_bytes(memory: u64) -> u64 {
+    memory / 4
+}
+
+/// All a job with this memory cap can hold.
+const fn whole(memory: u64) -> u64 {
+    memory + tmp_bytes(memory)
+}
 
 /// What a job may start and write unless it says otherwise. A compiler run
 /// is a handful of processes, and the largest file any tool writes here is
@@ -205,6 +225,8 @@ fn hand_over<T>(_: &mut Command, _: &T) -> i32 {
 
 /// Runs `job` inside the sandbox and stops it at its time cap.
 pub fn run(tc: &Toolchain, job: &Job) -> Result<Finished> {
+    let memory = job.memory_bytes.unwrap_or(TOOL_MEMORY_CAP_BYTES);
+    let _room = tools::room(whole(memory), AT_ONCE_BYTES)?;
     let mut cmd = Command::new("/bin/sh");
     cmd.args(FIRST_TO_GO).arg(&tc.bwrap);
     // The filter is a few hundred steps of 8 bytes, which a pipe holds
@@ -255,7 +277,7 @@ pub fn run(tc: &Toolchain, job: &Job) -> Result<Finished> {
         cmd.args(["--ro-bind", "/dev/null", "/proc/keys"]);
     }
     cmd.args(["--remount-ro", "/proc"]);
-    cmd.arg("--size").arg(TMP_BYTES.to_string()).args(["--tmpfs", "/tmp"]);
+    cmd.arg("--size").arg(tmp_bytes(memory).to_string()).args(["--tmpfs", "/tmp"]);
     for path in job.read_only {
         cmd.arg("--ro-bind").arg(path).arg(path);
     }

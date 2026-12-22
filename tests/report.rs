@@ -764,3 +764,19 @@ fn changed_build_files_are_counted_apart() {
     assert!(text.lines().next().unwrap().ends_with(first), "{text}");
     assert!(text.contains(&format!("- `Makefile`: {why}.\n")), "{text}");
 }
+
+/// A receipt from outside can hold a reason of megabytes, and `shipm comment`
+/// renders it: read sentence by sentence, each would be a call on the stack.
+#[test]
+fn a_reason_of_megabytes_is_quoted_and_cut() {
+    for text in [
+        vec!["time cap"; 400_000].join("; "),
+        format!("{}time cap", "no difference found, but ".repeat(150_000)),
+        format!("time cap{}", "; a function changed only through a macro or a header is not listed".repeat(50_000)),
+    ] {
+        for cut in [text.len(), 16 << 10] {
+            let report = markdown(&receipt(vec![function("f", Outcome::Unknown { reason: text[..cut].into() })]));
+            assert!(report.contains("`f` in "), "{report}");
+        }
+    }
+}

@@ -39,7 +39,7 @@ use crate::origin::Origins;
 use crate::parsed::ParsedUnit;
 use crate::probe::{declared, tokens, tokens_with_marks, How, Mark, Probe, Token, TokenKind};
 use crate::sandbox::{self, Job};
-use crate::tools::Toolchain;
+use crate::tools::{self, Toolchain};
 
 /// The macros the build's compared flags define, change or take away before
 /// the first line of code is read.
@@ -111,7 +111,7 @@ fn predefined(tc: &Toolchain, flags: &[String]) -> Result<BTreeMap<String, Strin
     let job = Job {
         argv: &argv,
         timeout: Duration::from_secs(60),
-        memory_bytes: Some(sandbox::TOOL_MEMORY_CAP_BYTES),
+        memory_bytes: Some(sandbox::PREPROCESSOR_MEMORY_CAP_BYTES),
         ..Job::default()
     };
     let done = sandbox::run(tc, &job)?;
@@ -136,7 +136,7 @@ pub struct Texts {
 impl Texts {
     pub fn read(unit: &Preprocessor, flags: &Flags) -> Result<Texts> {
         let (built, plain) = std::thread::scope(|scope| {
-            let built = scope.spawn(|| unit.with_definitions(&flags.compared));
+            let built = tools::spawn(scope, || unit.with_definitions(&flags.compared));
             (built.join(), unit.with_definitions(&[]))
         });
         let built = built.map_err(|_| anyhow::anyhow!("preprocessing stopped"))?;
@@ -562,7 +562,7 @@ impl<'a> Comparison<'a> {
         // The parser does not read the marks.
         let texts = [plain.text.replace('@', " "), built.text.replace('@', " ")];
         let trees = std::thread::scope(|scope| {
-            let theirs = scope.spawn(|| parse(&texts[1]));
+            let theirs = tools::spawn(scope, || parse(&texts[1]));
             [parse(&texts[0]), theirs.join().unwrap_or_else(|_| Err(anyhow::anyhow!("the parser stopped")))]
         });
         let [our_tree, their_tree] = trees;

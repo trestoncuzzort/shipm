@@ -1,11 +1,14 @@
 //! The outside tools shipm runs, found once and checked against the pinned
 //! versions, and a way to run a command with a time cap.
 
+use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::env;
 use std::ffi::OsStr;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -74,17 +77,150 @@ pub fn program_name(path: &str) -> &str {
 }
 
 fn cbmc_version(cbmc: &Path) -> Result<String> {
-    let out = Command::new(cbmc)
-        .arg("--version")
-        .stdin(Stdio::null())
-        .output()
-        .with_context(|| format!("running {} --version", cbmc.display()))?;
+    let out = ask(Command::new(cbmc).arg("--version"))?;
     let text = String::from_utf8_lossy(&out.stdout);
     // "6.11.0 (cbmc-6.11.0)"
     text.split_whitespace()
         .next()
         .map(str::to_string)
         .ok_or_else(|| anyhow!("{} --version printed nothing", cbmc.display()))
+}
+
+/// What one check has running and has on the disk, so that a check that is
+/// given up takes all of it along. Every thread that works for a check
+/// carries its record: the check's own by [`Started::carry`], and those it
+/// starts by [`spawn`].
+#[derive(Debug, Clone, Default)]
+pub struct Started(Arc<(Mutex<Record>, Condvar)>);
+
+#[derive(Debug, Default)]
+struct Record {
+    /// The check was given up: nothing may start any more.
+    stopped: bool,
+    /// The process groups that run, each by its first process.
+    groups: BTreeSet<u32>,
+    /// Every temporary folder made, those that are gone again too: no name
+    /// comes twice.
+    folders: Vec<PathBuf>,
+    /// The memory that what runs may hold, as [`room`] was asked for it.
+    held: u64,
+}
+
+/// Memory a job may hold, given back when this is dropped.
+pub struct Room {
+    started: Started,
+    bytes: u64,
+}
+
+impl Drop for Room {
+    fn drop(&mut self) {
+        self.started.record().held -= self.bytes;
+        self.started.0 .1.notify_all();
+    }
+}
+
+/// Waits until all that this thread's check runs holds no more than `most`
+/// with `bytes` added. Every job ends at a time cap, so this does too; no job
+/// asks for a second room while it has one.
+pub fn room(bytes: u64, most: u64) -> Result<Room> {
+    let started = Started::here();
+    let mut record = started.open()?;
+    while record.held > 0 && record.held + bytes > most {
+        record = started.0 .1.wait(record).unwrap_or_else(|e| e.into_inner());
+        if record.stopped {
+            bail!(GIVEN_UP);
+        }
+    }
+    record.held += bytes;
+    drop(record);
+    Ok(Room { started, bytes })
+}
+
+thread_local! {
+    static STARTED: RefCell<Started> = RefCell::default();
+}
+
+const GIVEN_UP: &str = "the check was given up at its run cap";
+
+/// How long to wait for killed programs to be gone.
+const KILLED_WITHIN: Duration = Duration::from_secs(5);
+
+impl Started {
+    fn here() -> Started {
+        STARTED.with_borrow(Started::clone)
+    }
+
+    /// Has this thread put all it starts from now on in this record.
+    pub fn carry(&self) {
+        STARTED.set(self.clone());
+    }
+
+    fn record(&self) -> MutexGuard<'_, Record> {
+        self.0 .0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The record, to add to, unless the check was given up.
+    fn open(&self) -> Result<MutexGuard<'_, Record>> {
+        let record = self.record();
+        if record.stopped {
+            bail!(GIVEN_UP);
+        }
+        Ok(record)
+    }
+
+    /// Kills every program that runs, removes every folder, and lets the
+    /// threads that carry this record start and make no more.
+    pub fn stop(&self) {
+        let folders = {
+            let mut record = self.record();
+            record.stopped = true;
+            self.0 .1.notify_all();
+            kill(&record.groups);
+            std::mem::take(&mut record.folders)
+        };
+        // The threads that started them see them end.
+        let since = Instant::now();
+        while !self.record().groups.is_empty() && since.elapsed() < KILLED_WITHIN {
+            thread::sleep(Duration::from_millis(5));
+        }
+        for folder in folders {
+            // A thread can still be writing a file there.
+            let gone = |_: &u32| std::fs::remove_dir_all(&folder).is_ok() || !folder.exists();
+            let _ = (0..3).find(gone);
+        }
+    }
+}
+
+/// Starts `work` on a thread that belongs to the check this one works for.
+/// A check starts no thread in another way: what that one ran would outlive
+/// a check that is given up.
+pub fn spawn<'scope, T: Send + 'scope>(
+    scope: &'scope thread::Scope<'scope, '_>,
+    work: impl FnOnce() -> T + Send + 'scope,
+) -> thread::ScopedJoinHandle<'scope, T> {
+    let started = Started::here();
+    scope.spawn(move || {
+        started.carry();
+        work()
+    })
+}
+
+/// A temporary folder of the check this thread works for.
+pub fn folder(how: &mut tempfile::Builder) -> Result<tempfile::TempDir> {
+    let started = Started::here();
+    let mut record = started.open()?;
+    let folder = how.tempdir().context("making a temporary folder")?;
+    record.folders.push(folder.path().to_path_buf());
+    Ok(folder)
+}
+
+/// Kills whole process groups; each has the id of its first process.
+fn kill(groups: &BTreeSet<u32>) {
+    if cfg!(unix) && !groups.is_empty() {
+        let mut kill = Command::new("kill");
+        kill.args(["-KILL", "--"]).args(groups.iter().map(|group| format!("-{group}")));
+        let _ = kill.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    }
 }
 
 /// A command that ran to its end or was stopped at its time cap.
@@ -108,19 +244,36 @@ pub fn run_with_timeout(cmd: &mut Command, timeout: Duration, output_cap: usize)
     run_with_input(cmd, Stdio::null(), timeout, output_cap)
 }
 
-/// The same, with `stdin` as the command's input: a file it reads to its end.
+/// Runs a tool that answers at once: for its version, for its folders.
+pub fn ask(cmd: &mut Command) -> Result<Output> {
+    let done = run_with_timeout(cmd, Duration::from_secs(60), 1 << 20)?;
+    if done.timed_out {
+        bail!("{} gave no answer in 60 seconds", program_name(&cmd.get_program().to_string_lossy()));
+    }
+    Ok(done.output)
+}
+
+/// The same as [`run_with_timeout`], with `stdin` as the command's input: a file it reads to its end.
 pub fn run_with_input(cmd: &mut Command, stdin: Stdio, timeout: Duration, output_cap: usize) -> Result<Finished> {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
     }
-    let mut child = cmd
-        .stdin(stdin)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .with_context(|| format!("starting {}", program_name(&cmd.get_program().to_string_lossy())))?;
+    let started = Started::here();
+    let mut child = {
+        // Held until the program is in the record: one that starts while the
+        // check is given up is killed too.
+        let mut record = started.open()?;
+        let child = cmd
+            .stdin(stdin)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .with_context(|| format!("starting {}", program_name(&cmd.get_program().to_string_lossy())))?;
+        record.groups.insert(child.id());
+        child
+    };
     let drain = |stream: Option<Box<dyn Read + Send>>| thread::spawn(move || both_ends(stream, output_cap));
     let stdout = drain(child.stdout.take().map(|s| Box::new(s) as Box<dyn Read + Send>));
     let stderr = drain(child.stderr.take().map(|s| Box::new(s) as Box<dyn Read + Send>));
@@ -128,20 +281,19 @@ pub fn run_with_input(cmd: &mut Command, stdin: Stdio, timeout: Duration, output
     let deadline = Instant::now() + timeout;
     let mut timed_out = false;
     let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break status;
+        {
+            // Once waited for, its id can be another program's.
+            let mut record = started.record();
+            if let Some(status) = child.try_wait()? {
+                record.groups.remove(&child.id());
+                break status;
+            }
         }
         if Instant::now() >= deadline {
             timed_out = true;
-            #[cfg(unix)]
-            {
-                // The group's id is the child's pid (process_group(0) above).
-                let _ = Command::new("kill")
-                    .args(["-KILL", "--", &format!("-{}", child.id())])
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
-            }
+            started.record().groups.remove(&child.id());
+            // The group's id is the child's pid (process_group(0) above).
+            kill(&BTreeSet::from([child.id()]));
             let _ = child.kill();
             break child.wait()?;
         }

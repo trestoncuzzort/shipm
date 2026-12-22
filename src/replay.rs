@@ -37,7 +37,7 @@ use crate::origin::Origins;
 use crate::rename::OLD_SUFFIX;
 use crate::sandbox::{self, Folder, Job};
 use crate::text::{cut, shorten};
-use crate::tools::Toolchain;
+use crate::tools::{self, Toolchain};
 
 /// `main`, and what the generated text calls: a unit of its own in each
 /// program.
@@ -329,8 +329,10 @@ pub fn build(tc: &Toolchain, dir: &Path, side: Side, unit_text: &str, tag: &Tag,
         ]
         .map(String::from),
     );
-    let compile =
-        |argv: &[String]| sandbox::run(tc, &Job { argv, folder: Folder::Writable(dir), timeout, ..Job::default() });
+    let memory_bytes = Some(sandbox::COMPILER_MEMORY_CAP_BYTES);
+    let compile = |argv: &[String]| {
+        sandbox::run(tc, &Job { argv, folder: Folder::Writable(dir), timeout, memory_bytes, ..Job::default() })
+    };
     let mut done = compile(&argv)?;
     if !done.output.status.success() && String::from_utf8_lossy(&done.output.stderr).contains(FILL_LOCALS) {
         // A gcc before 12, given with --cc, does not know the flag.
@@ -410,7 +412,7 @@ impl<'a> Programs<'a> {
         let (old, new) = (old?, new?);
         let one = |side: Side, text: &str| build(self.tc, &self.dir.join(side.name()), side, text, self.tag, timeout);
         thread::scope(|scope| {
-            let other = scope.spawn(|| one(Side::Old, old));
+            let other = tools::spawn(scope, || one(Side::Old, old));
             let new = one(Side::New, new);
             let old = other.join().map_err(|_| anyhow!("building the replay of the old version failed"))?;
             Ok([old?, new?])

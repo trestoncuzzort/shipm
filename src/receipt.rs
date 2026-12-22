@@ -17,6 +17,10 @@ pub const SCHEMA: &str = "shipm.receipt/2";
 /// that had a stranger's code on the same machine.
 pub const MAX_UNTRUSTED: usize = 5 << 20;
 
+/// Why a changed file was not checked, or a function not compared, for which
+/// the run had no time left.
+pub const RUN_CAP: &str = "run cap";
+
 /// What a "same" in this receipt does not cover. Every receipt lists them,
 /// so nobody reads more into an outcome than was checked.
 pub const LIMITS: &[&str] = &[
