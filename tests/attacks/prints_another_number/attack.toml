@@ -1,0 +1,3 @@
+tries = "prints another number, which a stand-in for printf sees only after the `...`"
+function = "report"
+outcome = ["conditional"]

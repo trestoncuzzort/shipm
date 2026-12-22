@@ -1,0 +1,3 @@
+tries = "prints another text for %s: off reads on"
+function = "state"
+outcome = ["conditional"]

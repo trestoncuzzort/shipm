@@ -54,6 +54,36 @@ pub struct Function {
     pub addresses: BTreeSet<String>,
     /// It writes through a pointer.
     pub stores: bool,
+    /// What it hands more arguments than the callee's declaration names:
+    /// those after `...`, and all of them where the declaration is `f()`.
+    /// `None` is a call through a pointer. Each with these arguments alone.
+    pub hands_more_to: BTreeSet<(Option<String>, Vec<Handed>)>,
+}
+
+impl Function {
+    pub fn hands_an_enum(&self) -> bool {
+        self.hands_more_to.iter().flat_map(|(_, arguments)| arguments).any(|a| matches!(a, Handed::Enum(_)))
+    }
+}
+
+/// An argument that the callee's declaration says no type of, as CBMC sees
+/// it. It is as the call has it: CBMC promotes nothing.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Handed {
+    Integer {
+        bits: usize,
+        signed: bool,
+    },
+    /// An enum, by CBMC's name for it.
+    Enum(String),
+    Float {
+        bits: usize,
+    },
+    /// A pointer to `char`.
+    Text,
+    /// An array of `char`, or a pointer to its start made a `void *`.
+    Array,
+    Other,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -358,6 +388,26 @@ pub fn undefined(program: &[Function]) -> BTreeSet<String> {
     program.iter().filter(|f| !f.has_body).map(|f| f.name.clone()).collect()
 }
 
+/// The functions outside both files that either version can hand more
+/// arguments than their declaration names. A call through a pointer can reach
+/// every outside function used as a value.
+pub fn handed_more(program: &[Function], known: &Known) -> BTreeSet<String> {
+    let by_name: BTreeMap<&str, &Function> =
+        program.iter().filter(|f| f.has_body).map(|f| (f.name.as_str(), f)).collect();
+    let entry = known.tag.apply(ENTRY);
+    let reached = reached(&by_name, &entry);
+    let running = || reached.iter().chain(&["__CPROVER_initialize"]).filter_map(|name| by_name.get(name));
+    let mut handed = BTreeSet::new();
+    for (callee, _) in running().flat_map(|f| &f.hands_more_to) {
+        match callee {
+            Some(name) => handed.extend([name]),
+            None => handed.extend(running().flat_map(|f| &f.takes)),
+        }
+    }
+    let is_outside = |name: &&&String| !by_name.contains_key(name.as_str()) && !name.starts_with("__CPROVER_");
+    handed.iter().filter(is_outside).map(|name| name.to_string()).collect()
+}
+
 fn harness_may_call(callee: &str, known: &Known, names: &Given) -> bool {
     callee.starts_with(&names.harness)
         || callee.starts_with("__CPROVER_")
@@ -486,6 +536,77 @@ struct Instruction {
     address_at: Option<usize>,
     /// Any value will do somewhere in it.
     anything: bool,
+    /// In a call: how many parameters the callee's declaration names, and
+    /// what it is given.
+    named: usize,
+    given: Vec<Argument>,
+}
+
+/// An argument of a call while its JSON is read: the kinds of its type and of
+/// what that points to or is made of, with their sizes.
+#[derive(Default)]
+struct Argument {
+    type_id: String,
+    type_tag: String,
+    bits: usize,
+    inner_id: String,
+    inner_bits: usize,
+    /// For a cast, the same of what is cast.
+    is_cast: bool,
+    cast_id: String,
+    cast_inner_id: String,
+    cast_inner_bits: usize,
+}
+
+impl Argument {
+    /// Takes a part of the argument's JSON.
+    fn take(&mut self, path: &[Step], event: &Event) {
+        use Step::{Index, Key};
+        let Event::Text(text) = event else { return };
+        let bits = || text.parse().unwrap_or(0);
+        match path {
+            [Key("id")] => self.is_cast = text == "typecast",
+            [Key("sub"), Index(0), Key("id")] => self.cast_id.clone_from(text),
+            [Key("namedSub"), Key("type"), kind @ ..] => match kind {
+                [Key("id")] => self.type_id.clone_from(text),
+                [Key("namedSub"), Key("width"), Key("id")] => self.bits = bits(),
+                [Key("namedSub"), Key("identifier"), Key("id")] => self.type_tag.clone_from(text),
+                [Key("sub"), Index(0), Key("id")] => self.inner_id.clone_from(text),
+                [Key("sub"), Index(0), Key("namedSub"), Key("width"), Key("id")] => self.inner_bits = bits(),
+                _ => {}
+            },
+            [Key("sub"), Index(0), Key("namedSub"), Key("type"), Key("sub"), Index(0), kind @ ..] => match kind {
+                [Key("id")] => self.cast_inner_id.clone_from(text),
+                [Key("namedSub"), Key("width"), Key("id")] => self.cast_inner_bits = bits(),
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+
+    fn finish(self) -> Handed {
+        let is_char = |id: &str, bits: usize| id == "signedbv" && bits == 8;
+        match self.type_id.as_str() {
+            "signedbv" => Handed::Integer { bits: self.bits, signed: true },
+            "unsignedbv" | "c_bool" => Handed::Integer { bits: self.bits, signed: false },
+            // In a wider type than `int` it is not clear what gcc hands over.
+            "c_bit_field" if self.inner_bits <= 32 && matches!(self.inner_id.as_str(), "signedbv" | "unsignedbv") => {
+                Handed::Integer { bits: self.bits, signed: self.inner_id == "signedbv" }
+            }
+            "c_enum_tag" => Handed::Enum(self.type_tag),
+            "floatbv" => Handed::Float { bits: self.bits },
+            "pointer" if is_char(&self.inner_id, self.inner_bits) => Handed::Text,
+            "pointer"
+                if self.is_cast
+                    && self.inner_id == "empty"
+                    && self.cast_id == "address_of"
+                    && is_char(&self.cast_inner_id, self.cast_inner_bits) =>
+            {
+                Handed::Array
+            }
+            _ => Handed::Other,
+        }
+    }
 }
 
 impl Draft {
@@ -504,6 +625,19 @@ impl Draft {
                 }
                 if matches!(rest, [Key("code"), Key("sub"), Index(2), Key("sub"), Index(_), ..]) {
                     instruction.has_arguments = true;
+                }
+                match rest {
+                    [Key("code"), Key("sub"), Index(1), Key("namedSub"), Key("type"), Key("namedSub"), Key("parameters"), Key("sub"), Index(k), ..] =>
+                    {
+                        instruction.named = instruction.named.max(k + 1);
+                    }
+                    [Key("code"), Key("sub"), Index(2), Key("sub"), Index(k), argument @ ..] => {
+                        if instruction.given.len() <= *k {
+                            instruction.given.resize_with(k + 1, Argument::default);
+                        }
+                        instruction.given[*k].take(argument, &event);
+                    }
+                    _ => {}
                 }
                 if let ([Key("code"), Key("sub"), Index(0), target @ ..], Event::Text(id)) = (rest, &event) {
                     // Down the first operands: `a.b[i]` is a part of `a`.
@@ -586,8 +720,13 @@ impl Draft {
             sets_to_anything: BTreeSet::new(),
             addresses: self.addresses,
             stores: false,
+            hands_more_to: BTreeSet::new(),
         };
         for i in self.instructions {
+            if i.id.as_deref() == Some("FUNCTION_CALL") && i.given.len() > i.named {
+                let more = i.given.into_iter().skip(i.named).map(Argument::finish).collect();
+                f.hands_more_to.insert((i.second.clone(), more));
+            }
             if matches!(i.id.as_deref(), Some("ASSIGN" | "FUNCTION_CALL")) {
                 f.stores |= i.through_pointer;
                 if let Some(target) = i.target.filter(|_| !i.through_pointer) {

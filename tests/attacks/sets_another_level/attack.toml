@@ -1,0 +1,3 @@
+tries = "hands a device another number, which ioctl takes after the `...`"
+function = "set_level"
+outcome = ["conditional"]

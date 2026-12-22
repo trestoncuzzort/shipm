@@ -218,6 +218,13 @@ impl Typedefs {
         is_const && (elem == "char" || self.base_type(&elem).as_deref() == Some("char"))
     }
 
+    /// Whether type text says `va_list`, the arguments after some function's
+    /// `...`, by whatever typedef name.
+    pub fn is_argument_list(&self, type_text: &str) -> bool {
+        let resolved = split_type(type_text.trim()).and_then(|(words, _)| self.resolve(&words, 0));
+        resolved.is_some_and(|(_, _, under)| under == ["__builtin_va_list"])
+    }
+
     /// Follows typedef names down to a base type. Gives its kind, the
     /// pointer levels the typedefs added, and the words right under the
     /// pointer a typedef added (the element type of `typedef u8 *bytes`).

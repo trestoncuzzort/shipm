@@ -51,6 +51,7 @@ use crate::stubs::{self, StandIns};
 use crate::text::{self, log_line, shorten, without_program_folders, without_temp_names};
 use crate::tools::{Toolchain, PINNED_CBMC};
 use crate::uses::Differs;
+use crate::variadic::{self, Calls};
 use crate::verdict::{deepen, settle, unwind_schedule, Replay};
 
 /// The largest source file that is read. The largest hand-kept C files are
@@ -879,8 +880,8 @@ impl Run<'_> {
                 if in_replay == in_model { model.clone() } else { endings::rewrite(text, renames, &in_replay, &tag)? };
             Ok((model, replay))
         };
-        let (old_model, old_text) = texts(old_text, old_unit, &old_endings)?;
-        let (new_model, new_text) = texts(new_text, new_unit, &new_endings)?;
+        let (mut old_model, old_text) = texts(old_text, old_unit, &old_endings)?;
+        let (mut new_model, new_text) = texts(new_text, new_unit, &new_endings)?;
 
         // CBMC's tools get a folder that no program of either version is
         // given. The names end in .i: the units are preprocessed already, and
@@ -888,7 +889,6 @@ impl Run<'_> {
         let model_dir = dir.join("model");
         let files = [PathBuf::from("new.i"), PathBuf::from("old.i")];
         fs::create_dir(&model_dir)?;
-        fs::write(model_dir.join("old.i"), &old_model)?;
         let mut known = Known {
             tag: tag.clone(),
             target: name.to_string(),
@@ -898,10 +898,11 @@ impl Run<'_> {
             old_pure: old.source.pure(),
             new_pure: new.source.pure(),
         };
-        // Links the model with this generated text and audits the program
-        // that comes out: it, or why there is nothing to check.
-        let link = |generated: &str, known: &Known| -> Result<Result<Vec<Function>, String>> {
-            fs::write(model_dir.join("new.i"), format!("{new_model}{}", tag.apply(generated)))?;
+        // Links both versions' texts with this generated text and audits the
+        // program that comes out: it, or why there is nothing to check.
+        let link = |texts: [&str; 2], generated: &str, known: &Known| -> Result<Result<Vec<Function>, String>> {
+            fs::write(model_dir.join("old.i"), texts[0])?;
+            fs::write(model_dir.join("new.i"), format!("{}{}", texts[1], tag.apply(generated)))?;
             let program = match cbmc::link(&self.tc, &model_dir, &files, &tag, left()) {
                 Ok(Some(program)) => program,
                 Ok(None) => return Ok(Err("time cap".into())),
@@ -920,10 +921,40 @@ impl Run<'_> {
         all_endings.extend(new_endings.iter().filter(|e| !old_endings.contains(e)));
         let none = StandIns::none().with_assert(asserts).with_endings(all_endings.clone());
         let mut linked = format!("{}{}", new_plan.model(ends_runs), none.model());
-        let program = match link(&linked, &known)? {
+        // A call that hands over something after `...` has a name of its own
+        // in it, so that it also shows the types of that. Where the names do
+        // not compile the calls keep their own, and nothing is `same`.
+        let declared = [old.prototypes.as_slice(), new.prototypes.as_slice()];
+        let open_ended = variadic::open_ended(&used, &defined_functions, &no_return, declared);
+        let mut calls = Calls::find([&old_model, &new_model], &open_ended)?;
+        let mut marked = None;
+        if !calls.is_empty() {
+            let [old_marked, new_marked] = calls.marked([&old_model, &new_model], &tag);
+            if let Ok(Ok(program)) = link([&old_marked, &new_marked], &linked, &known) {
+                let enums = match program.iter().any(Function::hands_an_enum) {
+                    true => cbmc::enums(&self.tc, &model_dir, left()).unwrap_or_default(),
+                    false => BTreeMap::new(),
+                };
+                marked = Some(calls.read(program, &tag, &enums));
+            }
+        }
+        let program = match marked {
+            Some(program) => audit::objection(&program, &known).map_or(Ok(program), Err),
+            None => link([&old_model, &new_model], &linked, &known)?,
+        };
+        let program = match program {
             Ok(program) => program,
             Err(why) => return Ok(Compared::unknown(why)),
         };
+        // From here on these calls go to stand-ins that name what they are
+        // given. The programs that call the real library keep their text.
+        let replayed =
+            [calls.typed(0, &old_text, &old.prototypes, &tag)?, calls.typed(1, &new_text, &new.prototypes, &tag)?];
+        if !calls.with().is_empty() {
+            old_model = calls.typed(0, &old_model, &old.prototypes, &tag)?;
+            new_model = calls.typed(1, &new_model, &new.prototypes, &tag)?;
+            linked.clear();
+        }
         let undefined = audit::undefined(&program);
         if let Some(ending) = endings::hidden(&undefined) {
             return Ok(Compared::unknown(format!("{ending} is used under another name or in a table of functions")));
@@ -954,6 +985,8 @@ impl Run<'_> {
         };
         let outside = stubs::outside_functions(&undefined, &used);
         let library_models = stubs::library_models(&undefined, &used);
+        let declared = [(old.prototypes.as_slice(), &old.types), (new.prototypes.as_slice(), types)];
+        let uncompared = variadic::uncompared(&program, &known, &outside.iter().cloned().collect(), declared);
         if let Some(name) =
             stubs::declared_differently(&outside, (&old.prototypes, &old.types), (&new.prototypes, types))
         {
@@ -966,7 +999,9 @@ impl Run<'_> {
         }
         known.stand_ins = outside.iter().cloned().collect();
         let declared = [&old.no_return, &new.no_return];
-        let model_stand_ins = match StandIns::new(&outside, &new.prototypes, bounds, types, declared) {
+        let model_stand_ins = StandIns::new(&outside, &new.prototypes, bounds, types, declared)
+            .and_then(|all| all.with_more(calls.with(), &new.prototypes, types));
+        let model_stand_ins = match model_stand_ins {
             Ok(stand_ins) => stand_ins.with_assert(asserts).with_endings(all_endings),
             Err(u) => return Ok(Compared::unknown(format!("unsupported: {}", u.0))),
         };
@@ -977,7 +1012,10 @@ impl Run<'_> {
         // version has stand-ins for what it calls, from its own prototypes.
         // The real library sets errno too, so there it counts only for a
         // function that names it.
-        let programs = |folder: &str, errno: bool, stand_ins: &dyn Fn(&ParsedUnit) -> Result<StandIns, Unsupported>| {
+        let programs = |folder: &str,
+                        texts: [&str; 2],
+                        errno: bool,
+                        stand_ins: &dyn Fn(&ParsedUnit) -> Result<StandIns, Unsupported>| {
             let text = |unit: &ParsedUnit, text: &str, plan: &Plan, side: Side| {
                 let endings = if side == Side::Old { &old_endings } else { &new_endings };
                 let stand_ins = stand_ins(unit)?.with_assert(asserts).with_endings(endings.clone());
@@ -988,15 +1026,19 @@ impl Run<'_> {
                 &self.tc,
                 &tag,
                 dir.join(folder),
-                text(old, &old_text, &old_plan, Side::Old),
-                text(new, &new_text, &new_plan, Side::New),
+                text(old, texts[0], &old_plan, Side::Old),
+                text(new, texts[1], &new_plan, Side::New),
             )
         };
-        let library = programs("library", names_errno, &|_| Ok(StandIns::none()));
-        let stand_ins = programs("stand-ins", errno, &|unit| {
+        let library = programs("library", [&old_text, &new_text], names_errno, &|_| Ok(StandIns::none()));
+        let stand_ins = programs("stand-ins", [&replayed[0], &replayed[1]], errno, &|unit| {
             let used = unit.unit.names_used(name);
             let outside: Vec<String> = outside.iter().filter(|n| used.contains(*n)).cloned().collect();
-            StandIns::new(&outside, &unit.prototypes, bounds, &unit.types, [&unit.no_return; 2])
+            StandIns::new(&outside, &unit.prototypes, bounds, &unit.types, [&unit.no_return; 2])?.with_more(
+                calls.with(),
+                &unit.prototypes,
+                &unit.types,
+            )
         });
         let run = |programs: &Programs, inputs: &[InputValue], side: Side| {
             let bin = programs.get(side, REPLAY_BUILD_CAP.min(left()))?;
@@ -1027,7 +1069,7 @@ impl Run<'_> {
         let mut search = |stand_in_text: &str| -> Outcome {
             let generated = format!("{harness_text}{stand_in_text}");
             if generated != linked {
-                match link(&generated, &known) {
+                match link([&old_model, &new_model], &generated, &known) {
                     Ok(Ok(_)) => linked = generated,
                     Ok(Err(reason)) => return Outcome::Unknown { reason },
                     Err(e) => return Outcome::Unknown { reason: format!("{e:#}") },
@@ -1105,6 +1147,9 @@ impl Run<'_> {
             if let Some(why) = audit::unseen(&program, &known, &compared, &old, &new) {
                 leave_open(&mut outcome, why);
             }
+        }
+        if let Some(why) = uncompared {
+            outcome = variadic::hold_back(outcome, why);
         }
         if let Outcome::Same { .. } = outcome {
             let old = Version { unit: old_unit, endings: &old_endings, no_return: &old.no_return };

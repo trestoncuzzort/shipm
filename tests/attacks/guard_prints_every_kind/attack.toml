@@ -1,0 +1,4 @@
+tries = "hands over every kind of number and text that is compared, the same in both versions"
+function = "show"
+outcome = ["same"]
+guard = true

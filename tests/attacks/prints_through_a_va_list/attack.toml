@@ -1,0 +1,4 @@
+tries = "prints another number through a helper that hands its va_list to vprintf"
+function = "report"
+outcome = ["unknown"]
+reason_has = "a call to vprintf hands over a va_list"

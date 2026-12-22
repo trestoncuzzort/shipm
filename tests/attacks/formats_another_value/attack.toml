@@ -1,0 +1,3 @@
+tries = "formats another value into the caller's buffer"
+function = "fmt"
+outcome = ["changed"]

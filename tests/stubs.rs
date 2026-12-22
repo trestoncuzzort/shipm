@@ -7,6 +7,7 @@ use shipm::harness::Bounds;
 use shipm::model::Unsupported;
 use shipm::receipt::TEXT;
 use shipm::stubs::{outside_functions, StandIns};
+use shipm::variadic::With;
 
 fn stand_ins(outside: &[&str], unit: &str) -> Result<StandIns, Unsupported> {
     let outside: Vec<String> = outside.iter().map(|s| s.to_string()).collect();
@@ -386,4 +387,35 @@ mod linux {
         assert!(result.timed_out);
         assert!(result.properties.is_empty());
     }
+}
+
+/// A stand-in for each set of types, and one count and one list of answers for
+/// the function: the k-th call gets the k-th answer whatever it hands over.
+#[test]
+fn calls_with_more_arguments_share_the_answers_of_their_function() {
+    let unit = "int print(const char *format, ...);\n";
+    let with = |k: usize, types: &[&'static str]| With {
+        function: "print".into(),
+        name: format!("shipm_with_{k}_print"),
+        types: types.to_vec(),
+    };
+    let with = [with(0, &["int"]), with(1, &["int", "const char *", "double"]), with(2, &["const char *"])];
+    let types = Typedefs::from_unit(unit).unwrap();
+    let all = stand_ins(&["print"], unit).unwrap().with_more(&with, &prototypes(unit).unwrap(), &types).unwrap();
+    for (text, count) in [(all.model(), "int shipm_calls_print[2];\n"), (all.replay(), "int shipm_calls_print;\n")] {
+        assert_eq!(text.matches(count).count(), 1, "{text}");
+        assert_eq!(text.matches("int shipm_ret_print[8];\n").count(), 1, "{text}");
+        assert_eq!(text.matches("  return shipm_ret_print[shipm_calls_print").count(), 4, "{text}");
+        assert!(text.contains("int shipm_with_0_print(const char *shipm_a0, int shipm_a1)\n{"), "{text}");
+        assert!(!text.contains("shipm_calls_shipm") && !text.contains("shipm_ret_shipm"), "{text}");
+    }
+    let model = all.model();
+    assert!(model.contains("shipm_args_shipm_with_0_print_1[shipm_calls_print[1]] == shipm_a1"), "{model}");
+    // Another set of types is another call, whatever the values are.
+    for id in 0..4 {
+        assert_eq!(model.matches(&format!("shipm_order_fn[shipm_order[1]] != {id})")).count(), 1, "{model}");
+    }
+    assert_eq!(all.replay().matches("shipm_report_call(\"print\")").count(), 4, "the report knows one print");
+    // Where two calls hand over something else, no type is right for both.
+    assert_eq!(all.number_types(&types)["print"].arguments, [TEXT, "", TEXT, "double"]);
 }

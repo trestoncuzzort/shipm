@@ -1,0 +1,3 @@
+tries = "prints another number through __builtin_printf, which gets no stand-in"
+function = "report"
+outcome = ["unknown"]

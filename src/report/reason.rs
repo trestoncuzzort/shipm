@@ -36,6 +36,8 @@ pub const SENTENCES: &[&str] = &[
     "global {} has a different type in each version",
     "structure {} holds pointers, which shipm fills with arbitrary bytes, so a crash or a hang is not a finding",
     "outside function {} is declared differently in each version, so its calls cannot be compared",
+    "no difference found, but a call to {} has an argument after the named ones that is not compared",
+    "no difference found, but a call to {} hands over a va_list, whose arguments are not compared",
     // Why the function was compared: what it reaches, after any other reason.
     "reaches {}, which changed, through {}",
     "uses {}, which changed",

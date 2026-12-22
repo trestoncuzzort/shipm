@@ -1,0 +1,4 @@
+tries = "computes the number it prints another way"
+function = "report"
+outcome = ["same"]
+guard = true

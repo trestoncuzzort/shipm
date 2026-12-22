@@ -25,6 +25,7 @@ use crate::endings::{self, Ending};
 use crate::harness::{equal_floats, Bounds};
 use crate::model::{CFunction, CParam, Unsupported};
 use crate::receipt::{StandInTypes, TEXT};
+use crate::variadic::With;
 
 /// C library functions left to CBMC's own models. They read or write
 /// memory through their arguments, or allocate it, so a stand-in that only
@@ -184,6 +185,10 @@ impl Argument {
 #[derive(Debug, Clone)]
 struct StandIn {
     name: String,
+    /// The function it stands for, which has more than one stand-in when its
+    /// calls hand over something after `...` (see [`crate::variadic`]). They
+    /// count their calls and take their answers together.
+    function: String,
     return_type: String,
     /// Its parameters as its definition lists them, named `shipm_a<j>`.
     params: String,
@@ -200,6 +205,11 @@ struct StandIn {
 }
 
 impl StandIn {
+    /// The one that holds what all stand-ins of its function share.
+    fn is_first(&self) -> bool {
+        self.name == self.function
+    }
+
     fn never_returns(&self) -> bool {
         self.no_return == [true, true]
     }
@@ -245,6 +255,25 @@ impl StandIns {
             functions.push(stand_in(proto, types, no_return.map(|names| names.contains(name)))?);
         }
         Ok(StandIns { functions, max_calls: bounds.max_calls, asserts: false, ended: None, endings: Vec::new() })
+    }
+
+    /// The same, and a stand-in for each of `with` whose function has one. Its
+    /// function's prototype is in `declared`, as in [`StandIns::new`].
+    pub fn with_more(
+        mut self,
+        with: &[With],
+        declared: &[CFunction],
+        types: &Typedefs,
+    ) -> Result<StandIns, Unsupported> {
+        for with in with {
+            let first = self.functions.iter().find(|f| f.name == with.function);
+            let prototype = declared.iter().find(|p| p.name == with.function);
+            let (Some(first), Some(prototype)) = (first, prototype) else { continue };
+            let own = stand_in(&with.prototype(prototype), types, first.no_return)?;
+            let (function, writes) = (with.function.clone(), first.writes);
+            self.functions.push(StandIn { function, writes, ..own });
+        }
+        Ok(self)
     }
 
     /// No stand-ins, for a program that calls the real C library.
@@ -293,7 +322,7 @@ impl StandIns {
         if !self.take_text() {
             return 0;
         }
-        self.answering().filter(|f| f.writes.is_some()).count() * self.max_calls as usize
+        self.answering().filter(|f| f.is_first() && f.writes.is_some()).count() * self.max_calls as usize
     }
 
     /// What the values a stand-in gives and is given are read as, by its
@@ -305,7 +334,15 @@ impl StandIns {
             answer: f.answer.as_ref().map(number).unwrap_or_default(),
             arguments: f.compared.iter().map(argument).collect(),
         };
-        self.functions.iter().map(|f| (f.name.clone(), of(f))).collect()
+        let mut all: BTreeMap<String, StandInTypes> = BTreeMap::new();
+        for f in &self.functions {
+            let own = of(f);
+            match all.get_mut(&f.function) {
+                None => _ = all.insert(f.function.clone(), own),
+                Some(seen) => join(&mut seen.arguments, own.arguments),
+            }
+        }
+        all
     }
 
     /// The text for the model checker: each stand-in, then the two functions
@@ -340,10 +377,13 @@ impl StandIns {
                 let _ = writeln!(s, "{} {name}({})\n{{\n{end}}}", f.return_type, f.params);
                 continue;
             }
-            let calls = format!("shipm_calls_{name}");
-            let _ = writeln!(s, "int {calls}[2];");
-            if let Some(t) = &f.answer {
-                let _ = writeln!(s, "{t} shipm_ret_{name}[{n}];");
+            let function = &f.function;
+            let calls = format!("shipm_calls_{function}");
+            if f.is_first() {
+                let _ = writeln!(s, "int {calls}[2];");
+            }
+            if let Some(t) = f.answer.as_ref().filter(|_| f.is_first()) {
+                let _ = writeln!(s, "{t} shipm_ret_{function}[{n}];");
             }
             for Argument { position: j, c_type, how } in &f.compared {
                 let log = format!("shipm_args_{name}_{j}");
@@ -407,7 +447,7 @@ impl StandIns {
                 let _ = writeln!(s, "  shipm_note_written((const char *)shipm_a{j}, (unsigned long){size});");
             }
             if f.answer.is_some() {
-                let _ = writeln!(s, "  return shipm_ret_{name}[{calls}[shipm_side]++];\n}}");
+                let _ = writeln!(s, "  return shipm_ret_{function}[{calls}[shipm_side]++];\n}}");
             } else {
                 let _ = writeln!(s, "  {calls}[shipm_side]++;\n}}");
             }
@@ -420,7 +460,7 @@ impl StandIns {
         }
 
         s.push_str("\nvoid shipm_stubs_begin(void)\n{\n");
-        for f in self.answering() {
+        for f in self.answering().filter(|f| f.is_first()) {
             if let Some(t) = &f.answer {
                 let name = &f.name;
                 let _ = writeln!(s, "  {t} shipm_rets_{name}[{n}];");
@@ -454,14 +494,17 @@ impl StandIns {
                 );
                 continue;
             }
-            let calls = format!("shipm_calls_{name}");
-            let _ = writeln!(s, "int {calls};");
-            if let Some(t) = &f.answer {
-                let _ = writeln!(s, "{t} shipm_ret_{name}[{n}];");
+            let function = &f.function;
+            let calls = format!("shipm_calls_{function}");
+            if f.is_first() {
+                let _ = writeln!(s, "int {calls};");
+            }
+            if let Some(t) = f.answer.as_ref().filter(|_| f.is_first()) {
+                let _ = writeln!(s, "{t} shipm_ret_{function}[{n}];");
             }
             let _ = writeln!(s, "{} {name}({})\n{{", f.return_type, f.params);
             let _ = writeln!(s, "  if ({calls} >= {n})\n    shipm_report_bound(\"shipm.bound.calls\");");
-            let _ = writeln!(s, "  shipm_report_call(\"{name}\");");
+            let _ = writeln!(s, "  shipm_report_call(\"{function}\");");
             for a in &f.compared {
                 let j = a.position;
                 let _ = match a.how {
@@ -476,7 +519,7 @@ impl StandIns {
             }
             s.push_str("  shipm_report_call_end();\n");
             if f.answer.is_some() {
-                let _ = writeln!(s, "  return shipm_ret_{name}[{calls}++];\n}}");
+                let _ = writeln!(s, "  return shipm_ret_{function}[{calls}++];\n}}");
             } else {
                 let _ = writeln!(s, "  {calls}++;\n}}");
             }
@@ -493,7 +536,7 @@ impl StandIns {
         }
 
         s.push_str("\nvoid shipm_stubs_begin(void)\n{\n");
-        for f in self.answering().filter(|f| f.answer.is_some()) {
+        for f in self.answering().filter(|f| f.is_first() && f.answer.is_some()) {
             let name = &f.name;
             let _ =
                 writeln!(s, "  shipm_read_input(\"shipm_rets_{name}\", shipm_ret_{name}, sizeof shipm_ret_{name});");
@@ -515,20 +558,6 @@ const MODEL_END: &str = "  __CPROVER_assert(!(shipm_second && shipm_side == 1), 
      __CPROVER_assume(0);\n";
 
 fn stand_in(proto: &CFunction, types: &Typedefs, no_return: [bool; 2]) -> Result<StandIn, Unsupported> {
-    let params: Vec<String> = proto
-        .params
-        .iter()
-        .enumerate()
-        .map(
-            |(j, p)| {
-                if p.type_text == "..." {
-                    "...".to_string()
-                } else {
-                    declare(&p.type_text, &format!("shipm_a{j}"))
-                }
-            },
-        )
-        .collect();
     let answer = match types.classify(&proto.return_type) {
         _ if no_return == [true, true] => None,
         Kind::Int { c_type } | Kind::Float { c_type } => Some(c_type),
@@ -542,13 +571,45 @@ fn stand_in(proto: &CFunction, types: &Typedefs, no_return: [bool; 2]) -> Result
         .map(|(_, j, size)| (*j, *size));
     Ok(StandIn {
         name: proto.name.clone(),
+        function: proto.name.clone(),
         return_type: proto.return_type.clone(),
-        params: if params.is_empty() { "void".to_string() } else { params.join(", ") },
+        params: parameters(proto),
         answer,
         compared: compared(proto, types),
         writes,
         no_return,
     })
+}
+
+/// Adds what a function's next stand-in is given to what the others are. Where
+/// two calls hand over something else at one place, no type is right for both.
+fn join(seen: &mut Vec<String>, more: Vec<String>) {
+    for (k, t) in more.into_iter().enumerate() {
+        match seen.get_mut(k) {
+            None => seen.push(t),
+            Some(seen) if *seen == t => {}
+            Some(seen) => seen.clear(),
+        }
+    }
+}
+
+/// How a function that is declared like `proto` starts.
+pub fn head(proto: &CFunction) -> String {
+    format!("{} {}({})", proto.return_type, proto.name, parameters(proto))
+}
+
+/// The parameters of `proto`, named `shipm_a<j>`.
+fn parameters(proto: &CFunction) -> String {
+    let named = |(j, p): (usize, &CParam)| match p.type_text.as_str() {
+        "..." => "...".to_string(),
+        t => declare(t, &format!("shipm_a{j}")),
+    };
+    let params: Vec<String> = proto.params.iter().enumerate().map(named).collect();
+    if params.is_empty() {
+        "void".to_string()
+    } else {
+        params.join(", ")
+    }
 }
 
 /// The arguments of a call to `proto` that are compared.

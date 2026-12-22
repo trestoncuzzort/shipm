@@ -9,7 +9,8 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use shipm::audit::{
-    before_harness, link_objection, objection, read, unseen, Function, Known, Names, Source, Statement, Variables,
+    before_harness, handed_more, link_objection, objection, read, unseen, Function, Handed, Known, Names, Source,
+    Statement, Variables,
 };
 use shipm::ctypes::Typedefs;
 use shipm::names::{Tag, NEW_SUFFIX, OLD_SUFFIX};
@@ -156,6 +157,23 @@ fn a_program_is_read_as_goto_instrument_prints_it() {
     assert_eq!(new.takes, set(&[]), "variables are no functions");
     assert_eq!(f("ext").statements, [Statement::Assume]);
     assert!(!f("memcmp").has_body);
+}
+
+/// After `...`, to a function declared `f()`, and through a pointer; not what
+/// a function of the unit is handed, nor what a function no version runs
+/// hands over.
+#[test]
+fn arguments_no_declaration_names_are_seen_at_the_call() {
+    let hands_more = program("hands_more");
+    assert_eq!(handed_more(&hands_more, &known(&[])), set(&["scan", "trace"]));
+    let hands = |name: &str| {
+        let name = known(&[]).tag.apply(name);
+        hands_more.iter().find(|f| f.name == name).unwrap().hands_more_to.clone()
+    };
+    let int = Handed::Integer { bits: 32, signed: true };
+    assert_eq!(hands("g__shipm_old"), BTreeSet::from([(Some("print".to_string()), vec![int])]));
+    assert_eq!(hands("f__shipm_old"), BTreeSet::new(), "a format alone is a named argument");
+    assert_eq!(handed_more(&program("honest_change"), &known(&[])), set(&[]));
 }
 
 #[test]

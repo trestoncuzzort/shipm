@@ -1,0 +1,3 @@
+tries = "logs another code through syslog"
+function = "warn"
+outcome = ["conditional"]

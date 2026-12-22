@@ -74,3 +74,15 @@ fn a_kernel_header_renames_no_built_in_type() {
         assert_eq!(types.base_type(c_type), None, "{c_type}");
     }
 }
+
+#[test]
+fn an_argument_list_is_one_by_any_name() {
+    let unit = "typedef __builtin_va_list __gnuc_va_list;\ntypedef __gnuc_va_list va_list;\ntypedef int list;\n";
+    let types = Typedefs::from_unit(unit).unwrap();
+    for c_type in ["__builtin_va_list", "__gnuc_va_list", "va_list", "const va_list"] {
+        assert!(types.is_argument_list(c_type), "{c_type}");
+    }
+    for c_type in ["list", "int", "void **", "const char *", "..."] {
+        assert!(!types.is_argument_list(c_type), "{c_type}");
+    }
+}

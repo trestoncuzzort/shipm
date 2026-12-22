@@ -40,4 +40,5 @@ pub mod stubs;
 pub mod text;
 pub mod tools;
 pub mod uses;
+pub mod variadic;
 pub mod verdict;

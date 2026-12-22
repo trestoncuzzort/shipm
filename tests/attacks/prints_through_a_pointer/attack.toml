@@ -1,0 +1,3 @@
+tries = "prints another number through a pointer to printf"
+function = "report"
+outcome = ["unknown"]

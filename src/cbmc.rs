@@ -4,7 +4,7 @@
 //! test fixtures (`tests/fixtures/cbmc/`), so the parser is tested against
 //! what CBMC really prints.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -182,6 +182,25 @@ pub fn symbols(tc: &Toolchain, workdir: &Path, unit: &str, timeout: Duration) ->
     let argv = [&path(&tc.cbmc), "--show-symbol-table", "--json-ui", unit].map(str::to_string);
     let done = run_tool(tc, workdir, &argv, timeout.min(TOOL_TIMEOUT), LISTING_CAP)?;
     Ok((!done.timed_out).then(|| String::from_utf8_lossy(&done.output.stdout).into_owned()))
+}
+
+/// The enums of the program [`link`] left in `workdir`, by CBMC's names for
+/// them: how many bits each has, and whether it is signed.
+pub fn enums(tc: &Toolchain, workdir: &Path, timeout: Duration) -> Result<BTreeMap<String, (usize, bool)>> {
+    let argv = [path(&tc.goto_instrument), "--show-symbol-table".into(), "--json-ui".into(), PROGRAM.into()];
+    let done = run_tool(tc, workdir, &argv, timeout.min(TOOL_TIMEOUT), OUTPUT_CAP)?;
+    if done.timed_out || !done.output.status.success() {
+        bail!("goto-instrument listed no types");
+    }
+    let listed: Value = serde_json::from_slice(&done.output.stdout).context("reading the types of the program")?;
+    let tables = listed.as_array().into_iter().flatten().filter_map(|part| part.get("symbolTable")?.as_object());
+    let of = |(name, symbol): (&String, &Value)| {
+        let c_type = symbol.get("type").filter(|t| t["id"] == "c_enum")?;
+        let number = &c_type["sub"][0];
+        let bits = number["namedSub"]["width"]["id"].as_str()?.parse().ok()?;
+        Some((name.clone(), (bits, number["id"] == "signedbv")))
+    };
+    Ok(tables.flatten().filter_map(of).collect())
 }
 
 /// The time from now to `deadline`, and never more than the tools' own cap.
