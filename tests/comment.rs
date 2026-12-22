@@ -330,6 +330,7 @@ fn function(name: &str, outcome: Outcome) -> FunctionReceipt {
         harness_sha256: None,
         stand_ins: vec![],
         library_models: vec![],
+        unreached_lines: Some(vec![]),
     }
 }
 

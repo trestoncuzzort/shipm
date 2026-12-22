@@ -33,6 +33,7 @@ pub const LIMITS: &[&str] = &[
     "A finding is replayed first against the real C library with no stand-ins, when the code links without them; only what needs a stand-in's answer is conditional.",
     "Calls to outside code are compared in order, with integer and floating-point arguments only; pointer, structure and variadic arguments are not compared, and a difference in order is not told apart from a difference in arguments.",
     "Paths that end in exit or abort are not compared. A failed assert ends a version's run, and so does a call to an outside function declared not to return (noreturn, such as die()): an input on which only one version ends that way is a finding, and inputs on which both do are the same.",
+    "A changed line of the new version is named when code on it runs for no input that then gets to the comparison: a bound, or an end in exit or abort, is in the way. Part of a condition that shares its line with code that does run is not named, and neither is a line the change removes.",
     "There is no fuzzing fallback: a model checker time-out is unknown.",
     "Replay results come from a file the harness writes and from the sanitizers' report on a run they stopped; what the code under check prints is not read as a result, though code written to forge one can.",
 ];
@@ -126,6 +127,12 @@ pub struct FunctionReceipt {
     pub stand_ins: Vec<String>,
     /// Outside C library functions left to CBMC's own models.
     pub library_models: Vec<String>,
+    /// For a function that is the same: the changed lines of the head
+    /// revision, sorted, whose code no input within the bounds runs on its
+    /// way to the comparison. `None` when that is not known, and for every
+    /// other outcome.
+    #[serde(default)]
+    pub unreached_lines: Option<Vec<u32>>,
 }
 
 impl Receipt {

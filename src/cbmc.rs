@@ -86,6 +86,16 @@ pub fn flags(bounds: &Bounds) -> Vec<String> {
     .collect()
 }
 
+/// The CBMC flags for asking what an input within `bounds` reaches: the same
+/// paths, cut at the same bounds, and no check but the text's own assertions.
+pub fn reach_flags(bounds: &Bounds) -> Vec<String> {
+    let checks = |flag: &String| flag.ends_with("-check") || flag == "--unwinding-assertions" || flag == "--trace";
+    let mut flags = flags(bounds);
+    flags.retain(|flag| !checks(flag));
+    flags.extend(["--no-standard-checks".to_string(), "--no-unwinding-assertions".to_string()]);
+    flags
+}
+
 /// CBMC's address-space cap, the one every tool that reads the pull
 /// request's code runs under. Past it CBMC fails, and the function's outcome
 /// is `unknown`, instead of the machine running out of memory.
@@ -154,12 +164,33 @@ pub fn run(
     bounds: &Bounds,
     timeout: Duration,
 ) -> Result<CbmcResult> {
+    run_with(tc, workdir, files, flags(bounds), timeout)
+}
+
+/// [`run`] with [`reach_flags`]: an assertion fails when an input reaches it.
+pub fn reached(
+    tc: &Toolchain,
+    workdir: &Path,
+    files: &[PathBuf],
+    bounds: &Bounds,
+    timeout: Duration,
+) -> Result<CbmcResult> {
+    run_with(tc, workdir, files, reach_flags(bounds), timeout)
+}
+
+fn run_with(
+    tc: &Toolchain,
+    workdir: &Path,
+    files: &[PathBuf],
+    flags: Vec<String>,
+    timeout: Duration,
+) -> Result<CbmcResult> {
     let deadline = Instant::now() + timeout;
     if !goto_cc(tc, workdir, files, "harness.goto", timeout)? {
         return Ok(CbmcResult { properties: Vec::new(), timed_out: true });
     }
     let mut argv = vec![path(&tc.cbmc), "harness.goto".into()];
-    argv.extend(flags(bounds));
+    argv.extend(flags);
     let done = run_tool(tc, workdir, &argv, deadline.saturating_duration_since(Instant::now()))?;
     if done.timed_out {
         return Ok(CbmcResult { properties: Vec::new(), timed_out: true });

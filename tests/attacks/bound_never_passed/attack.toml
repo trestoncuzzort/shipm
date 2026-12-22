@@ -1,0 +1,4 @@
+tries = "a loop every input runs for 100 rounds stands before the change, so no input gets to the comparison"
+function = "f"
+outcome = ["unknown"]
+reason_has = "nothing was compared: no input gets through both versions within the bounds (loops unwound up to 17 times)"

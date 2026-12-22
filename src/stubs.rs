@@ -120,6 +120,9 @@ pub struct StandIns {
     functions: Vec<StandIn>,
     max_calls: u32,
     asserts: bool,
+    /// What the model calls where the new version's run ends (see
+    /// [`crate::reach`]).
+    ended: Option<String>,
 }
 
 impl StandIns {
@@ -144,17 +147,23 @@ impl StandIns {
                 .ok_or_else(|| Unsupported(format!("outside function {name} has no prototype")))?;
             functions.push(stand_in(proto, types, no_return.contains(name))?);
         }
-        Ok(StandIns { functions, max_calls: bounds.max_calls, asserts: false })
+        Ok(StandIns { functions, max_calls: bounds.max_calls, asserts: false, ended: None })
     }
 
     /// No stand-ins, for a program that calls the real C library.
     pub fn none() -> StandIns {
-        StandIns { functions: Vec::new(), max_calls: 0, asserts: false }
+        StandIns { functions: Vec::new(), max_calls: 0, asserts: false, ended: None }
     }
 
     /// The same, and with the stand-in for a failed `assert` when `asserts`.
     pub fn with_assert(self, asserts: bool) -> StandIns {
         StandIns { asserts, ..self }
+    }
+
+    /// The same, and where a stand-in ends the new version's run, on an input
+    /// the old version has not returned from, the model calls `ended`.
+    pub fn asking(self, ended: &str) -> StandIns {
+        StandIns { ended: Some(ended.to_string()), ..self }
     }
 
     fn answering(&self) -> impl Iterator<Item = &StandIn> {
@@ -167,6 +176,10 @@ impl StandIns {
     /// same calls.
     pub fn model(&self) -> String {
         let n = self.max_calls;
+        let end = match &self.ended {
+            Some(ended) => format!("  if (!shipm_second && shipm_side == 1)\n    {ended}();\n{MODEL_END}"),
+            None => MODEL_END.to_string(),
+        };
         let mut s = String::from(
             "\n/* shipm: stand-ins for code outside both versions (generated). Both copies get\n   \
              the same answer for their k-th call to a function; their calls are compared\n   \
@@ -182,7 +195,7 @@ impl StandIns {
         for (id, f) in self.functions.iter().enumerate() {
             let name = &f.name;
             if f.no_return {
-                let _ = writeln!(s, "{} {name}({})\n{{\n{MODEL_END}}}", f.return_type, f.params);
+                let _ = writeln!(s, "{} {name}({})\n{{\n{end}}}", f.return_type, f.params);
                 continue;
             }
             let calls = format!("shipm_calls_{name}");
@@ -225,7 +238,7 @@ impl StandIns {
             }
         }
         if self.asserts {
-            let _ = writeln!(s, "{ASSERT_SIGNATURE}\n{{\n{MODEL_END}}}");
+            let _ = writeln!(s, "{ASSERT_SIGNATURE}\n{{\n{end}}}");
         }
 
         s.push_str("\nvoid shipm_stubs_begin(void)\n{\n");

@@ -269,13 +269,37 @@ fn entry(f: &FunctionReceipt) -> String {
             if let Some(why) = reason {
                 notes.push(plain(why));
             }
-            if notes.is_empty() {
-                who
-            } else {
-                format!("{who} ({})", notes.join(", "))
+            let who = if notes.is_empty() { who } else { format!("{who} ({})", notes.join(", ")) };
+            match f.unreached_lines.as_deref() {
+                Some([]) => who,
+                Some(lines) => format!(
+                    "{who}: the bounds never reach code on {}, so what it does was not compared.",
+                    line_list(lines)
+                ),
+                None => format!("{who}: whether the bounds reach the changed lines is not known."),
             }
         }
     }
+}
+
+/// "line 5", "lines 5, 7 to 9 and 12".
+fn line_list(lines: &[u32]) -> String {
+    let mut runs: Vec<(u32, u32)> = Vec::new();
+    for &line in lines {
+        match runs.last_mut() {
+            Some((_, last)) if last.checked_add(1) == Some(line) => *last = line,
+            _ => runs.push((line, line)),
+        }
+    }
+    let words: Vec<String> = runs
+        .iter()
+        .map(|(first, last)| if first == last { first.to_string() } else { format!("{first} to {last}") })
+        .collect();
+    let list = match words.as_slice() {
+        [rest @ .., last] if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+        _ => words.concat(),
+    };
+    format!("{} {list}", if lines.len() == 1 { "line" } else { "lines" })
 }
 
 /// "the return value differs", "the buffer behind buf and the global count differ".

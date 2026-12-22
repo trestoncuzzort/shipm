@@ -18,7 +18,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use sha2::{Digest, Sha256};
 
 use crate::build::{self, BuildInfo, CompileDb, Preprocessed, Values};
-use crate::cbmc;
+use crate::cbmc::{self, CbmcResult, Status};
 use crate::cfuncs::{functions, unread_lines};
 use crate::changed::changed_functions;
 use crate::ctypes::{global_kind, GlobalKind, Kind};
@@ -30,6 +30,7 @@ use crate::model::{
 };
 use crate::parsed::ParsedUnit;
 use crate::probe::{self, Probe};
+use crate::reach::{self, Questions};
 use crate::receipt::{FunctionReceipt, FunctionRef, Parameter, Receipt, Tools, UncheckedFile, LIMITS, SCHEMA};
 use crate::rename::{Unit, OLD_SUFFIX};
 use crate::replay::{self, Programs, Side};
@@ -137,7 +138,7 @@ pub fn check(opts: &Options, progress: &mut dyn FnMut(&str)) -> Result<Checked> 
         run.units.clear();
         let late = run.started.elapsed() > opts.run_cap + NAMING_GRACE;
         let read = if late { Err("run cap".into()) } else { guarded(|| read_file(&repo, &file)) };
-        let ReadFile { change: fc, changed, written, unread } = match read {
+        let ReadFile { change: fc, changed, written, unread, source } = match read {
             Ok(read) => read,
             Err(reason) => {
                 unchecked(shorten(&reason), progress);
@@ -162,10 +163,11 @@ pub fn check(opts: &Options, progress: &mut dyn FnMut(&str)) -> Result<Checked> 
                     continue;
                 }
                 FunctionChange::NoTokenChange => {
-                    Compared::outcome(Outcome::Same { bounded: false, reason: Some("no token change".into()) })
+                    let same = Outcome::Same { bounded: false, reason: Some("no token change".into()) };
+                    Compared { unreached_lines: Some(Vec::new()), ..Compared::outcome(same) }
                 }
                 FunctionChange::Modified if run.started.elapsed() > opts.run_cap => Compared::unknown("run cap"),
-                FunctionChange::Modified => guarded(|| Ok(run.compare(&fc.path, &fc.old_path, &cf.name)))
+                FunctionChange::Modified => guarded(|| Ok(run.compare(&fc, &source, &cf.name)))
                     .unwrap_or_else(|why| Compared::unknown(shorten(&why))),
             };
             progress(&log_line(&format!("{}: {}: {}", cf.path, cf.name, outcome_word(&compared.outcome))));
@@ -195,6 +197,7 @@ pub fn check(opts: &Options, progress: &mut dyn FnMut(&str)) -> Result<Checked> 
                 outcome: compared.outcome,
                 stand_ins: compared.stand_ins,
                 library_models: compared.library_models,
+                unreached_lines: compared.unreached_lines,
             });
         }
     }
@@ -240,6 +243,8 @@ struct ReadFile {
     written: Vec<CFunction>,
     /// Why the functions above may not be all that changed.
     unread: Option<String>,
+    /// The head revision's text; empty when it has no such file.
+    source: String,
 }
 
 /// The first line of a Git LFS pointer: the file's contents are elsewhere.
@@ -288,6 +293,7 @@ fn read_file(repo: &Repo, file: &ChangedFile) -> Result<ReadFile> {
         written: new_src.as_deref().map(functions).transpose()?.unwrap_or_default(),
         change,
         unread,
+        source: sources[1].take().unwrap_or_default(),
     })
 }
 
@@ -314,6 +320,8 @@ struct Compared {
     harness: Option<String>,
     stand_ins: Vec<String>,
     library_models: Vec<String>,
+    /// See [`FunctionReceipt::unreached_lines`].
+    unreached_lines: Option<Vec<u32>>,
     /// What the return type and each parameter's type stand for, when the
     /// unit names them through a typedef (see `Parameter::base_type`).
     return_base_type: String,
@@ -327,6 +335,7 @@ impl Compared {
             harness: None,
             stand_ins: Vec::new(),
             library_models: Vec::new(),
+            unreached_lines: None,
             return_base_type: String::new(),
             base_types: Vec::new(),
         }
@@ -334,6 +343,40 @@ impl Compared {
 
     fn unknown(reason: impl Into<String>) -> Compared {
         Compared::outcome(Outcome::Unknown { reason: reason.into() })
+    }
+}
+
+/// The bounds of one model checker run, and which of them cut a path short.
+#[derive(Default)]
+struct HitBounds {
+    within: Bounds,
+    unwind: bool,
+    calls: bool,
+}
+
+impl HitBounds {
+    fn of(found: &CbmcResult, within: &Bounds) -> HitBounds {
+        let mut hit = HitBounds { within: *within, ..HitBounds::default() };
+        for p in found.properties.iter().filter(|p| p.is_bound() && p.status != Status::Success) {
+            *(if p.is_unwinding() { &mut hit.unwind } else { &mut hit.calls }) = true;
+        }
+        hit
+    }
+
+    /// Why a `same` with no input at the comparison is none.
+    fn nothing_compared(&self) -> String {
+        let mut bounds = Vec::new();
+        if self.unwind {
+            bounds.push(format!("loops unwound up to {} times", self.within.unwind));
+        }
+        if self.calls {
+            bounds.push(format!("{} answers per outside function", self.within.max_calls));
+        }
+        let through = "nothing was compared: no input gets through both versions";
+        match bounds.is_empty() {
+            true => format!("{through} (a path that ends in exit or abort is not compared)"),
+            false => format!("{through} within the bounds ({})", bounds.join(", ")),
+        }
     }
 }
 
@@ -356,7 +399,10 @@ struct Run<'a> {
 }
 
 impl Run<'_> {
-    fn compare(&mut self, path: &str, old_path: &str, name: &str) -> Compared {
+    /// Compares `name` in the file `change` is about, whose head revision
+    /// reads `source`.
+    fn compare(&mut self, change: &FileChange, source: &str, name: &str) -> Compared {
+        let (path, old_path) = (change.path.as_str(), change.old_path.as_str());
         let flags = match build::build_info(self.db.as_ref(), self.opts.cflags.as_deref(), path) {
             BuildInfo::Missing => return Compared::unknown("no build information"),
             BuildInfo::Flags(flags) => build::repo_relative(&flags, self.repo.root()),
@@ -376,7 +422,7 @@ impl Run<'_> {
             Ok(dir) => dir,
             Err(e) => return Compared::unknown(format!("making a work folder: {e}")),
         };
-        match self.compare_units(name, &old, &new, work.path()) {
+        match self.compare_units(name, &old, &new, change, source, work.path()) {
             Ok(compared) => compared,
             Err(e) => Compared::unknown(self.scrub(&format!("{e:#}"), work.path())),
         }
@@ -385,7 +431,15 @@ impl Run<'_> {
     /// The pipeline after preprocessing, in the work folder `dir`. All of it
     /// counts against the time cap, from here: the links and the replays as
     /// well as the model checking.
-    fn compare_units(&self, name: &str, old: &ParsedUnit, new: &ParsedUnit, dir: &Path) -> Result<Compared> {
+    fn compare_units(
+        &self,
+        name: &str,
+        old: &ParsedUnit,
+        new: &ParsedUnit,
+        change: &FileChange,
+        source: &str,
+        dir: &Path,
+    ) -> Result<Compared> {
         let deadline = Instant::now() + self.opts.time_cap;
         let left = || deadline.saturating_duration_since(Instant::now());
         let bounds = &self.opts.bounds;
@@ -484,10 +538,11 @@ impl Run<'_> {
         };
         let outside = stubs::outside_functions(&undefined, &used);
         let library_models = stubs::library_models(&undefined, &used);
-        let stand_in_text = match StandIns::new(&outside, &new.prototypes, bounds, types, &no_return) {
-            Ok(stand_ins) => stand_ins.with_assert(asserts).model(),
+        let model_stand_ins = match StandIns::new(&outside, &new.prototypes, bounds, types, &no_return) {
+            Ok(stand_ins) => stand_ins.with_assert(asserts),
             Err(u) => return Ok(Compared::unknown(format!("unsupported: {}", u.0))),
         };
+        let stand_in_text = model_stand_ins.model();
         fs::write(model_dir.join("new.i"), format!("{new_text}{harness_text}{stand_in_text}"))?;
 
         // Outside calls go to the real C library first: what that pair of
@@ -534,12 +589,14 @@ impl Run<'_> {
         // Small unwind bounds first: most differences show within a loop
         // iteration or two, and a run at the full bound can outgrow the time
         // or memory cap where a small one finishes in seconds.
+        let mut hit = HitBounds::default();
         let mut outcome = deepen(&unwind_schedule(bounds.unwind), |unwind| {
             let time_cap = || Ok(Outcome::Unknown { reason: "time cap".into() });
             if left().is_zero() {
                 return time_cap();
             }
             let found = cbmc::run(&self.tc, &model_dir, &files, &Bounds { unwind, ..*bounds }, left())?;
+            hit = HitBounds::of(&found, &Bounds { unwind, ..*bounds });
             match decide(&found, &replays, crash_doubt.as_deref()) {
                 // A replay the cap cut short says nothing more than that.
                 Outcome::Unknown { .. } if left().is_zero() => time_cap(),
@@ -549,11 +606,39 @@ impl Run<'_> {
         if let Outcome::Unknown { reason } = &mut outcome {
             *reason = self.scrub(reason, dir);
         }
+        let mut unreached_lines = None;
+        if let Outcome::Same { bounded, .. } = outcome {
+            // The same pair at the same bounds, with questions in place of
+            // the checks. What goes wrong here says nothing about the `same`.
+            let ask = |questions: &Questions| -> Option<reach::Answer> {
+                let harness = new_plan.reach(ends_runs, &questions.compared);
+                let stand_ins = model_stand_ins.clone().asking(&questions.ended).model();
+                let text = format!("{}{}{harness}{stand_ins}", questions.unit, questions.asks);
+                fs::write(model_dir.join("reach.i"), text).ok()?;
+                let files = [PathBuf::from("reach.i"), PathBuf::from("old.i")];
+                questions.read(&cbmc::reached(&self.tc, &model_dir, &files, &hit.within, left()).ok()?)
+            };
+            let changed = reach::changed_lines(source, &change.new_ranges, name).ok().flatten();
+            let questions = changed.and_then(|c| Questions::new(&new_text, &new.origins, &change.path, name, &c).ok());
+            // Marks that do not compile must not hide that nothing was
+            // compared.
+            let answer = questions.and_then(|q| ask(&q)).or_else(|| ask(&Questions::none(&new_text)));
+            if let Some(answer) = answer {
+                // Without a bound in the way, two runs that both end in a
+                // failed assert, or a call that does not return, end alike.
+                if !answer.compared && (bounded || !answer.ended) {
+                    outcome = Outcome::Unknown { reason: hit.nothing_compared() };
+                } else {
+                    unreached_lines = answer.unreached;
+                }
+            }
+        }
         Ok(Compared {
             outcome,
             harness: Some(format!("{harness_text}{stand_in_text}")),
             stand_ins: outside,
             library_models,
+            unreached_lines,
             return_base_type: types.base_type(&f.return_type).unwrap_or_default(),
             base_types: f.params.iter().map(|p| types.base_type(&p.type_text).unwrap_or_default()).collect(),
         })

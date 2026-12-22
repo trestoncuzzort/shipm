@@ -272,6 +272,17 @@ impl Plan {
     /// on an input the first returned from, is worth a replay. Inputs on
     /// which both end end both runs alike.
     pub fn model(&self, ends: bool) -> String {
+        self.model_asking(ends, None)
+    }
+
+    /// The same runs, and in place of the assertions a call of `compared`,
+    /// the function that asks what reaches the comparison (see
+    /// [`crate::reach`]).
+    pub fn reach(&self, ends: bool, compared: &str) -> String {
+        self.model_asking(ends, Some(compared))
+    }
+
+    fn model_asking(&self, ends: bool, compared: Option<&str>) -> String {
         let n = self.bounds.buf_len;
         let mut s = String::new();
         s.push('\n');
@@ -363,6 +374,10 @@ impl Plan {
             s.push_str("  shipm_second = 1;\n");
         }
         self.model_run(&mut s, Side::New);
+        if let Some(compared) = compared {
+            let _ = writeln!(s, "  {compared}();\n}}");
+            return s;
+        }
 
         let mut check = |holds: String, id: String| {
             let _ = writeln!(s, "  __CPROVER_assert({holds}, \"shipm.{id}\");");

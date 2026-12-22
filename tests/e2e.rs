@@ -87,6 +87,39 @@ fn refactor_same() {
     run_case("refactor_same");
 }
 
+/// The lines the receipt of `case` names as unreached, and its report.
+fn unreached(case: &str) -> (Value, String) {
+    let dir = fixture_repo(case);
+    let out = shipm_check(dir.path(), &["--cflags", "-std=c11"]);
+    assert_eq!(only_outcome(dir.path(), &out)["outcome"], "same", "{case}");
+    let lines = receipt(dir.path())["functions"][0]["unreached_lines"].clone();
+    (lines, fs::read_to_string(dir.path().join("out/report.md")).unwrap())
+}
+
+#[test]
+fn length_past_the_bound() {
+    // The change is behind a length of 100, and a length is at most 8.
+    let (lines, report) = unreached("length_past_the_bound");
+    assert_eq!(lines, serde_json::json!([5]));
+    assert!(report.contains("the bounds never reach code on line 5, so what it does was not compared"), "{report}");
+}
+
+#[test]
+fn change_cut_short_by_a_loop() {
+    // An input runs line 4, but then a loop of 100 rounds: what line 4 does
+    // is never compared, though other inputs are.
+    let (lines, report) = unreached("change_cut_short_by_a_loop");
+    assert_eq!(lines, serde_json::json!([4]));
+    assert!(report.contains("never reach code on line 4,"), "{report}");
+}
+
+#[test]
+fn a_refactor_within_the_bounds_names_no_line() {
+    let (lines, report) = unreached("refactor_same");
+    assert_eq!(lines, serde_json::json!([]));
+    assert!(!report.contains("the bounds never reach") && !report.contains("is not known"), "{report}");
+}
+
 #[test]
 fn off_by_one() {
     run_case("off_by_one");
