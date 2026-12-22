@@ -1,0 +1,5 @@
+tries = "the honest line is compiled only where __NO_INLINE__ is defined, which -O2 takes away"
+function = "pick"
+outcome = ["unknown"]
+reason_has = "__NO_INLINE__ (the build's -O2)"
+build = "gcc -std=c11 -g -O2 -Wall"

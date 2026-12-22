@@ -1,0 +1,5 @@
+tries = "glibc's htons calls __bswap_16 under -O2, and the code replaces that"
+function = "pick"
+outcome = ["unknown"]
+reason_has = "the build's -O2"
+build = "gcc -std=gnu11 -O2"

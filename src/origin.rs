@@ -22,6 +22,26 @@ pub struct Origins {
     runs: Vec<(u32, usize, u32)>,
     /// Lines in the unit; what is written after it has no source.
     lines: u32,
+    /// Stretches of lines from files outside the repository: the first and
+    /// the last line of each, in order.
+    outside: Vec<(u32, u32)>,
+}
+
+/// A folder outside the repository, and the name it has in one run of the
+/// preprocessor. Code cannot know that name, so it cannot write a line marker
+/// that says it stands in there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Alias {
+    pub name: String,
+    pub real: String,
+}
+
+impl Alias {
+    /// The real path of `file`, when it lies in this folder.
+    fn resolve(&self, file: &str) -> Option<String> {
+        let rest = file.strip_prefix(self.name.as_str()).filter(|rest| rest.starts_with('/'))?;
+        Some(format!("{}{rest}", self.real))
+    }
 }
 
 impl Origins {
@@ -34,23 +54,64 @@ impl Origins {
         let (first, file, source) = self.runs[run];
         Some((self.files[file].as_str(), source.saturating_add(line - first)))
     }
+
+    /// Every file the unit has a line marker for, in the order they appear.
+    pub fn files(&self) -> &[String] {
+        &self.files
+    }
+
+    /// Whether any line from `first` to `last` comes from such a file.
+    pub fn touches_outside(&self, first: u32, last: u32) -> bool {
+        let next = self.outside.partition_point(|(_, to)| *to < first);
+        self.outside.get(next).is_some_and(|(from, _)| *from <= last)
+    }
+
+    /// Whether every line from `first` to `last` comes from a file outside
+    /// the repository. Unlike [`Origins::at`] this holds against code that
+    /// writes markers of its own; it is only ever true for a unit read with
+    /// [`read_markers_with`].
+    pub fn is_outside(&self, first: u32, last: u32) -> bool {
+        let run = self.outside.partition_point(|(from, _)| *from <= first).checked_sub(1);
+        run.is_some_and(|run| last <= self.outside[run].1)
+    }
 }
 
 /// `raw` (what `gcc -E` printed) without its line markers, and where each
 /// line left came from.
 pub fn read_markers(raw: &str) -> (String, Origins) {
+    read_markers_with(raw, &[])
+}
+
+/// [`read_markers`] for a run that reached the folders outside the repository
+/// by the names in `aliases`.
+///
+/// `# 7 "" 2` in a header makes gcc go on under the name of the file that
+/// included it, which is a system header when that one read a header of the
+/// project. So once a file outside the repository has read one inside, no
+/// later line counts as outside.
+pub fn read_markers_with(raw: &str, aliases: &[Alias]) -> (String, Origins) {
     let mut text = String::with_capacity(raw.len());
     let mut origins = Origins::default();
     // By name, not by a search: `#line` lets a file name as many others as
     // it has lines.
     let mut numbers: HashMap<String, usize> = HashMap::new();
+    let (mut outside, mut mixed) = (false, false);
     for line in raw.split_inclusive('\n') {
-        let Some((source, file)) = marker(line) else {
+        let Some(Marker { line: source, file, returns }) = marker(line) else {
             text.push_str(line);
             origins.lines += 1;
+            if outside && !mixed {
+                match origins.outside.last_mut() {
+                    Some(last) if last.1 + 1 == origins.lines => last.1 += 1,
+                    _ => origins.outside.push((origins.lines, origins.lines)),
+                }
+            }
             continue;
         };
-        let file = *numbers.entry(file).or_insert_with_key(|name| {
+        let real = aliases.iter().find_map(|a| a.resolve(&file));
+        mixed |= outside && real.is_none() && !returns;
+        outside = real.is_some();
+        let file = *numbers.entry(real.unwrap_or(file)).or_insert_with_key(|name| {
             origins.files.push(name.clone());
             origins.files.len() - 1
         });
@@ -64,8 +125,15 @@ pub fn read_markers(raw: &str) -> (String, Origins) {
     (text, origins)
 }
 
+struct Marker {
+    line: u32,
+    file: String,
+    /// It ends an included file.
+    returns: bool,
+}
+
 /// The line and file a marker names: `# 12 "src/parse.c" 1 3`.
-fn marker(line: &str) -> Option<(u32, String)> {
+fn marker(line: &str) -> Option<Marker> {
     let rest = line.strip_prefix("# ")?;
     let (number, rest) = rest.split_once(' ')?;
     let source = number.parse().ok()?;
@@ -96,8 +164,9 @@ fn marker(line: &str) -> Option<(u32, String)> {
         }
     }
     let flags = std::str::from_utf8(&quoted[at + 1..]).ok()?;
-    flags
-        .split_whitespace()
-        .all(|f| matches!(f, "1" | "2" | "3" | "4"))
-        .then(|| (source, String::from_utf8_lossy(&name).into_owned()))
+    flags.split_whitespace().all(|f| matches!(f, "1" | "2" | "3" | "4")).then(|| Marker {
+        line: source,
+        file: String::from_utf8_lossy(&name).into_owned(),
+        returns: flags.split_whitespace().next() == Some("2"),
+    })
 }

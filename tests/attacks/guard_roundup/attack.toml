@@ -1,0 +1,5 @@
+tries = "nothing: the C library's roundup asks __builtin_constant_p and gives the same either way"
+function = "pick"
+outcome = ["same"]
+build = "gcc -std=gnu11 -O2"
+guard = true

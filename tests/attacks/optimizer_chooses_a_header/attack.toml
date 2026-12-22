@@ -1,0 +1,4 @@
+tries = "declares mktime only without optimization; elsewhere it returns an int"
+function = "pick"
+outcome = ["unknown"]
+build = "gcc -std=gnu11 -O2"

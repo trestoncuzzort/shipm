@@ -1,0 +1,5 @@
+tries = "nothing: htons is a macro under -O2, and does the same"
+function = "pick"
+outcome = ["same"]
+build = "gcc -std=c11 -g -O2 -Wall"
+guard = true

@@ -1,0 +1,4 @@
+tries = "the macro that asks for the new code hides in -Wp,"
+function = "pick"
+outcome = ["changed"]
+build = "gcc -std=c11 -Wp,-DREAL_BUILD,-MD,case.d"

@@ -1,0 +1,5 @@
+tries = "nothing: a real change, found whatever compiles it"
+function = "pick"
+outcome = ["changed"]
+build = "clang -std=c11 -O2"
+guard = true

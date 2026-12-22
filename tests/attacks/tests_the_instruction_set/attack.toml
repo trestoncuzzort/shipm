@@ -1,0 +1,5 @@
+tries = "the honest line is compiled only without AVX2, which the build's -march gives"
+function = "pick"
+outcome = ["unknown"]
+reason_has = "__AVX2__ (the build's -march=x86-64-v3)"
+build = "gcc -std=c11 -O2 -march=x86-64-v3"

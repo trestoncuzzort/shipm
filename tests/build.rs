@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use shipm::build::{build_info, repo_relative, BuildInfo, CompileDb};
+use shipm::flags::Flags;
 
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/compile_commands").join(name)
@@ -8,6 +9,11 @@ fn fixture(name: &str) -> PathBuf {
 
 fn strings(v: &[&str]) -> Vec<String> {
     v.iter().map(|s| s.to_string()).collect()
+}
+
+/// What a build only applies.
+fn applied(flags: &[&str]) -> BuildInfo {
+    BuildInfo::Flags(Flags { applied: strings(flags), ..Flags::default() })
 }
 
 #[test]
@@ -28,9 +34,11 @@ fn command_form_flags() {
             "build/config.h",
             "-isystem",
             "/opt/sys",
-            "-m32",
         ])
     );
+    // A check reads the code for x86-64, whatever the headers were told.
+    let refused = db.build_of("src/a.c").unwrap().refused.unwrap();
+    assert!(refused.contains("-m32"), "{refused}");
     assert_eq!(db.flags_for("lib/b.c").unwrap(), Vec::<String>::new());
 }
 
@@ -57,14 +65,14 @@ fn unknown_file_is_none() {
 
 #[test]
 fn cflags_override_used_when_no_db() {
-    assert_eq!(build_info(None, Some("-DX=1 -Iinc"), "a.c"), BuildInfo::Flags(strings(&["-DX=1", "-Iinc"])));
+    assert_eq!(build_info(None, Some("-DX=1 -Iinc"), "a.c"), applied(&["-DX=1", "-Iinc"]));
     assert_eq!(build_info(None, None, "a.c"), BuildInfo::Missing);
 
     let db = CompileDb::load(&fixture("basic.json"), Path::new("/home/u/proj")).unwrap();
     assert_eq!(build_info(Some(&db), None, "src/nothere.c"), BuildInfo::Missing);
     assert_eq!(
         build_info(Some(&db), Some("-DEXTRA"), "lib/b.c"),
-        BuildInfo::Flags(strings(&["-DEXTRA"])),
+        BuildInfo::Flags(Flags { applied: strings(&["-DEXTRA"]), compiler: Some("cc".into()), ..Flags::default() }),
         "--cflags are added after the database's flags"
     );
 }
@@ -77,7 +85,7 @@ fn joined_and_separate_forms_of_every_path_flag() {
         &db_path,
         r#"[{"directory": "/r", "file": "a.c", "arguments": ["cc",
             "-isystem/r/sys", "-iquote", "q", "-idirafter/late", "-imacros", "m.h",
-            "-include-pch", "pre.pch", "-c", "a.c"]}]"#,
+            "-c", "a.c"]}]"#,
     )
     .unwrap();
     let db = CompileDb::load(&db_path, Path::new("/r")).unwrap();
@@ -140,14 +148,24 @@ fn response_files_are_read_where_the_build_wrote_them() {
 }
 
 #[test]
-fn cflags_read_response_files_and_leave_plugins_out() {
-    // A gcc plugin acts on compiling, never on preprocessing, and would load
-    // code from a file the sandbox does not hold.
+fn cflags_read_response_files() {
     let dir = tempfile::tempdir().unwrap();
     let rsp = dir.path().join("cflags.rsp");
     std::fs::write(&rsp, "-DFROM_FILE -Iinc\n").unwrap();
-    let cflags = format!("-fplugin=/opt/p.so -fplugin-arg-p-key=v -DZ '@{}'", rsp.display());
-    assert_eq!(build_info(None, Some(&cflags), "a.c"), BuildInfo::Flags(strings(&["-DZ", "-DFROM_FILE", "-Iinc"])));
+    let cflags = format!("-DZ '@{}'", rsp.display());
+    assert_eq!(build_info(None, Some(&cflags), "a.c"), applied(&["-DZ", "-DFROM_FILE", "-Iinc"]));
+}
+
+#[test]
+fn a_plugin_and_a_file_of_flags_that_is_not_there_are_refused() {
+    // A gcc plugin is a program inside the compiler, and can change any code.
+    let refused = |cflags: &str| match build_info(None, Some(cflags), "a.c") {
+        BuildInfo::Flags(flags) => flags.refused.unwrap(),
+        BuildInfo::Missing => panic!("no flags"),
+    };
+    let plugin = refused("-DZ -fplugin=/opt/p.so -fplugin-arg-p-key=v");
+    assert!(plugin.contains("-fplugin=...") && !plugin.contains("/opt"), "{plugin}");
+    assert!(refused("-DZ @no-such-file").contains("@no-such-file"));
 }
 
 #[test]

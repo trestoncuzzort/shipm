@@ -1,0 +1,5 @@
+tries = "nothing: another function of the file asks for __OPTIMIZE__"
+function = "pick"
+outcome = ["same"]
+build = "gcc -std=c11 -g -O2 -Wall"
+guard = true

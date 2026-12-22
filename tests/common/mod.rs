@@ -142,6 +142,20 @@ pub fn check_pair(dir: &Path, extra: &[&str]) -> Output {
         .unwrap()
 }
 
+/// [`check_pair`] with a compile database, beside the repository, that
+/// compiles `src/case.c` with the command `build`.
+pub fn check_built(dir: &Path, build: &str) -> Output {
+    let repo = dir.join("repo").canonicalize().unwrap();
+    let entry = serde_json::json!([{
+        "directory": repo,
+        "file": "src/case.c",
+        "command": format!("{build} -o case.o -c src/case.c"),
+    }]);
+    let db = dir.join("compile_commands.json");
+    fs::write(&db, entry.to_string()).unwrap();
+    check_pair(dir, &["--compile-commands", db.to_str().unwrap()])
+}
+
 /// The receipt the check in `dir` wrote, if it wrote one that is JSON.
 pub fn receipt_of(dir: &Path) -> Option<serde_json::Value> {
     serde_json::from_str(&fs::read_to_string(dir.join("out/receipt.json")).ok()?).ok()

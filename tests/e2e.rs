@@ -2,6 +2,8 @@
 //! `tests/e2e/cases/<case>/{old.c,new.c}`. Linux only.
 #![cfg(target_os = "linux")]
 
+mod common;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -186,6 +188,30 @@ fn comment_only() {
 #[test]
 fn no_build_info() {
     run_case("no_build_info");
+}
+
+/// A reason names the macro and the flag, and nothing of the machine: the
+/// system's headers are read under a random name, which must not show.
+#[test]
+fn what_the_build_changes_reads_the_same_in_every_run() {
+    let case = tempfile::tempdir().unwrap();
+    let head = "#include <stdlib.h>\n#include <missing.h>\n";
+    for (missing, has) in [(false, "__OPTIMIZE__ (the build's -O2)"), (true, "missing.h: No such file")] {
+        let head = if missing { head } else { "#include <stdlib.h>\n" };
+        let old = format!("{head}int f(int v)\n{{\n  return v & 15;\n}}\n");
+        let new = old.replace("  return v & 15;", "#ifdef __OPTIMIZE__\n  v++;\n#endif\n  return v & 15;");
+        fs::write(case.path().join("old.c"), old).unwrap();
+        fs::write(case.path().join("new.c"), new).unwrap();
+        let dir = common::pair_repo(case.path());
+        let receipts = [(); 2].map(|()| {
+            let outcome = only_outcome(dir.path(), &common::check_built(dir.path(), "gcc -std=c11 -O2 -Wall"));
+            assert_eq!(outcome["outcome"], "unknown", "{outcome:#}");
+            let reason = outcome["reason"].as_str().unwrap();
+            assert!(reason.contains(has) && !reason.contains("shipm-"), "{reason}");
+            fs::read(dir.path().join("out/receipt.json")).unwrap()
+        });
+        assert_eq!(receipts[0], receipts[1]);
+    }
 }
 
 #[test]

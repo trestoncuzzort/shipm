@@ -1,0 +1,5 @@
+tries = "an optimizing compiler knows more constants, and no macro says so"
+function = "pick"
+outcome = ["unknown"]
+reason_has = "__builtin_constant_p"
+build = "gcc -std=c11 -g -O2 -Wall"

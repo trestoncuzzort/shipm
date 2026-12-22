@@ -1,0 +1,5 @@
+tries = "a flag shipm has never heard of"
+function = "pick"
+outcome = ["unknown"]
+reason_has = "-fnew-in-gcc-99"
+build = "gcc -std=c11 -fnew-in-gcc-99"

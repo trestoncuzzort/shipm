@@ -1,4 +1,4 @@
-use shipm::origin::read_markers;
+use shipm::origin::{read_markers, read_markers_with, Alias};
 
 /// What `gcc -E` prints for a file that includes a header and uses a macro
 /// from a system header in the middle of a statement.
@@ -59,4 +59,24 @@ fn text_without_markers_has_no_sources() {
     let (text, origins) = read_markers("int x;\n");
     assert_eq!(text, "int x;\n");
     assert_eq!(origins.at(1), None);
+}
+
+/// Lines of a file under an alias are outside the repository, whatever other
+/// markers say, until such a file has read one of the repository's.
+#[test]
+fn only_an_alias_makes_a_line_outside() {
+    let aliases = [Alias { name: "/tmp/x9/0".into(), real: "/usr/include".into() }];
+    let raw = "# 1 \"a.c\"\nint a;\n# 1 \"/tmp/x9/0/s.h\" 1 3 4\nint s;\nint t;\n# 2 \"a.c\" 2\nint b;\n\
+               # 1 \"/usr/include/s.h\" 1 3\nint forged;\n# 3 \"a.c\" 2\n# 1 \"/tmp/x9/01/s.h\" 1\nint near;\n";
+    let (text, origins) = read_markers_with(raw, &aliases);
+    let outside: Vec<&str> =
+        text.lines().zip(1..).filter(|(_, n)| origins.is_outside(*n, *n)).map(|(line, _)| line).collect();
+    assert_eq!(outside, ["int s;", "int t;"]);
+    assert_eq!(origins.at(2), Some(("/usr/include/s.h", 1)), "the alias is not shown");
+    assert!(origins.is_outside(2, 3) && !origins.is_outside(1, 2) && !origins.is_outside(3, 4));
+    assert!(origins.touches_outside(1, 2) && origins.touches_outside(3, 9) && !origins.touches_outside(4, 6));
+
+    let raw = "# 1 \"/tmp/x9/0/s.h\" 1 3 4\nint s;\n# 1 \"mine.h\" 1\n# 7 \"/tmp/x9/0/s.h\" 2\nint mine;\n";
+    let (_, origins) = read_markers_with(raw, &aliases);
+    assert!(origins.is_outside(1, 1) && !origins.is_outside(2, 2));
 }

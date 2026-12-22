@@ -1,0 +1,5 @@
+tries = "with -march=x86-64-v3 gcc fuses the product into the sum, and the difference is no longer zero"
+function = "pick"
+outcome = ["unknown"]
+reason_has = "a * b + c"
+build = "gcc -O2 -march=x86-64-v3"

@@ -17,6 +17,7 @@
 //! What is not recognised counts as a use, so a gap here costs an answer and
 //! never gives a wrong `same`.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use anyhow::Result;
@@ -138,10 +139,43 @@ impl Probe {
         reader.values(&values, other);
         Ok(reader.finish())
     }
+
+    /// Adds what the build's own flags change (see [`crate::asbuilt`]): each
+    /// name in `marks` has another meaning in the build, for the reason beside
+    /// it, and so has every function that uses it.
+    pub(crate) fn mark(&mut self, unit: &ParsedUnit, tree: &Tree, marks: Vec<Mark>) {
+        if marks.is_empty() {
+            return;
+        }
+        let root = tree.root_node();
+        let items: Vec<Node> = root.children(&mut root.walk()).collect();
+        let mut reader = Reader::new(unit, unit.unit.text(), items);
+        for Mark { names, how, value } in marks {
+            match names {
+                Some(names) => reader.flawed.extend(names.into_iter().map(|n| (n, how, Cow::Owned(value.clone())))),
+                None => reader.out.everything = Some(reason(how, &value, None)),
+            }
+        }
+        let found = reader.finish();
+        self.everything = self.everything.take().or(found.everything);
+        for (name, why) in found.depends {
+            self.depends.entry(name).or_insert(why);
+        }
+    }
+}
+
+/// Something in a unit that is not the same in the build.
+#[derive(Debug, Clone)]
+pub(crate) struct Mark {
+    /// The names it gives a meaning to; `None` when it acts on everything.
+    pub names: Option<BTreeSet<String>>,
+    pub how: How,
+    /// What it depends on, with the flag that decides it.
+    pub value: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TokenKind {
+pub(crate) enum TokenKind {
     Word,
     Number,
     /// A string or a character constant, its prefix included.
@@ -150,16 +184,16 @@ enum TokenKind {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct Token<'a> {
-    start: usize,
-    text: &'a str,
-    kind: TokenKind,
+pub(crate) struct Token<'a> {
+    pub start: usize,
+    pub text: &'a str,
+    pub kind: TokenKind,
 }
 
 /// The tokens of C text, white space left out. Every other byte is in some
 /// token, so two texts with equal tokens are equal text. With `marks`, an `@`
 /// is what [`Values::Other`] put there: `@1` is a token, a bare one is none.
-struct Tokens<'a> {
+pub(crate) struct Tokens<'a> {
     src: &'a str,
     at: usize,
     marks: bool,
@@ -214,8 +248,13 @@ impl<'a> Iterator for Tokens<'a> {
     }
 }
 
-fn tokens(src: &str) -> Tokens<'_> {
+pub(crate) fn tokens(src: &str) -> Tokens<'_> {
     Tokens { src, at: 0, marks: false }
+}
+
+/// The tokens of a text with marks in it, which are left out.
+pub(crate) fn tokens_with_marks(src: &str) -> Tokens<'_> {
+    Tokens { src, at: 0, marks: true }
 }
 
 /// A place in the checked text whose value a real build does not share.
@@ -287,7 +326,7 @@ fn is_line(a: &str, b: &str) -> bool {
 
 /// How a function comes to depend on a value.
 #[derive(Debug, Clone, Copy)]
-enum How {
+pub(crate) enum How {
     Tested,
     Used,
 }
@@ -298,7 +337,7 @@ fn reason(how: How, name: &str, through: Option<&str>) -> String {
         How::Used => "the behaviour",
     };
     let value = if name == CTYPE { "the text of a ctype.h macro" } else { name };
-    let through = through.map(|t| format!(" (through {t})")).unwrap_or_default();
+    let through = through.filter(|t| !value.contains(t)).map(|t| format!(" (through {t})")).unwrap_or_default();
     format!("{what} depends on {value}{through}, which is not the same in a check as in a real build")
 }
 
@@ -341,7 +380,7 @@ struct Reader<'a, 't> {
     /// Items already marked for a value in them.
     marked: HashSet<usize>,
     /// Names whose meaning depends on a value, still to be followed.
-    flawed: Vec<(String, How, &'static str)>,
+    flawed: Vec<(String, How, Cow<'static, str>)>,
     out: Probe,
 }
 
@@ -456,7 +495,7 @@ impl<'a, 't> Reader<'a, 't> {
         // A pragma inside a function can act on what follows it too.
         let directive = matches!(how, How::Tested) && tokens(&src[item.byte_range()]).any(|t| t.text == "#");
         match declared(item, src).filter(|_| !directive) {
-            Some(names) => self.flawed.extend(names.into_iter().map(|n| (n, how, name))),
+            Some(names) => self.flawed.extend(names.into_iter().map(|n| (n, how, name.into()))),
             None => self.out.everything = Some(reason(how, name, None)),
         }
     }
@@ -508,7 +547,7 @@ impl<'a, 't> Reader<'a, 't> {
             if made.iter().any(|v| written[v.other] != 0) || !self.only_renames(i, &made) {
                 self.flaw(self.items[i], self.src, How::Used, "__LINE__");
                 let names: BTreeSet<&str> = made.iter().map(|v| &self.src[v.start..v.end]).collect();
-                self.flawed.extend(names.into_iter().map(|n| (n.to_string(), How::Used, "__LINE__")));
+                self.flawed.extend(names.into_iter().map(|n| (n.to_string(), How::Used, "__LINE__".into())));
             }
         }
     }
@@ -1016,22 +1055,22 @@ impl<'a, 't> Reader<'a, 't> {
         }
         let mut seen: HashSet<String> = HashSet::new();
         // (name, how, macro, the first name it was reached through)
-        let mut queue: VecDeque<(String, How, &'static str, Option<String>)> =
-            self.flawed.iter().map(|(n, how, name)| (n.clone(), *how, *name, None)).collect();
+        let mut queue: VecDeque<(String, How, Cow<'static, str>, Option<String>)> =
+            self.flawed.iter().map(|(n, how, name)| (n.clone(), *how, name.clone(), None)).collect();
         while let Some((flawed, how, name, through)) = queue.pop_front() {
             if !seen.insert(flawed.clone()) {
                 continue;
             }
             if self.defined.contains_key(&flawed) {
-                self.out.depends.insert(flawed.clone(), reason(how, name, through.as_deref()));
+                self.out.depends.insert(flawed.clone(), reason(how, &name, through.as_deref()));
             }
             let through = through.unwrap_or_else(|| flawed.clone());
             for &i in users.get(flawed.as_str()).into_iter().flatten() {
                 match declared(self.items[i], self.src) {
                     Some(names) => {
-                        queue.extend(names.into_iter().map(|n| (n, how, name, Some(through.clone()))));
+                        queue.extend(names.into_iter().map(|n| (n, how, name.clone(), Some(through.clone()))));
                     }
-                    None => self.out.everything = Some(reason(how, name, Some(&through))),
+                    None => self.out.everything = Some(reason(how, &name, Some(&through))),
                 }
             }
         }
@@ -1072,7 +1111,7 @@ fn is_field(parent: Node, field: &str, child: Node) -> bool {
 }
 
 /// Visits `top` and every node under it, until `visit` says stop.
-fn each_node<'t>(top: Node<'t>, visit: &mut dyn FnMut(Node<'t>) -> bool) -> bool {
+pub(crate) fn each_node<'t>(top: Node<'t>, visit: &mut dyn FnMut(Node<'t>) -> bool) -> bool {
     let mut cursor = top.walk();
     loop {
         if !visit(cursor.node()) {
@@ -1104,7 +1143,7 @@ fn declared_name(declarator: Node, src: &str) -> Option<String> {
 
 /// The names a file-scope item gives a meaning to, structure tags and
 /// enumerators included. `None` for a directive, which can act on everything.
-fn declared(item: Node, src: &str) -> Option<BTreeSet<String>> {
+pub(crate) fn declared(item: Node, src: &str) -> Option<BTreeSet<String>> {
     let mut names = BTreeSet::new();
     match item.kind() {
         "function_definition" => match function_name(item, src.as_bytes()) {

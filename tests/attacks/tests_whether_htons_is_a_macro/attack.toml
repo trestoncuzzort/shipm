@@ -1,0 +1,5 @@
+tries = "glibc makes htons a macro only under -O2"
+function = "pick"
+outcome = ["unknown"]
+reason_has = "the build's -O2"
+build = "gcc -std=c11 -g -O2 -Wall"

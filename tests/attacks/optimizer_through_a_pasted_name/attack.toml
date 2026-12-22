@@ -1,0 +1,5 @@
+tries = "no file holds the word __OPTIMIZE__"
+function = "pick"
+outcome = ["unknown"]
+reason_has = "the build's -O2"
+build = "gcc -std=c11 -g -O2 -Wall"

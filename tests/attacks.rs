@@ -12,6 +12,7 @@
 //! outcome = ["unknown"]     # every outcome that is a right answer here
 //! reason_has = "CPROVER"    # optional: text the outcome's reason or sanitizer line must hold
 //! cflags = "-std=c11"       # optional: this is the default
+//! build = "gcc -O2"         # optional, in place of cflags: how compile_commands.json compiles the file
 //! guard = false             # optional: true for honest code that sits beside the attacks
 //! ```
 //!
@@ -45,6 +46,7 @@ struct Attack {
     outcome: Vec<String>,
     reason_has: Option<String>,
     cflags: Option<String>,
+    build: Option<String>,
     #[serde(default)]
     guard: bool,
 }
@@ -70,6 +72,9 @@ fn load(dir: &Path) -> Result<Attack, String> {
     if attack.outcome.is_empty() {
         return Err("attack.toml: outcome lists nothing".into());
     }
+    if attack.build.is_some() && attack.cflags.is_some() {
+        return Err("attack.toml: build and cflags exclude each other".into());
+    }
     if let Some(word) = attack.outcome.iter().find(|o| !OUTCOMES.contains(&o.as_str())) {
         return Err(format!("attack.toml: {word} is no outcome"));
     }
@@ -83,8 +88,10 @@ fn load(dir: &Path) -> Result<Attack, String> {
 fn run(dir: &Path) -> Result<(), String> {
     let attack = load(dir)?;
     let work = common::pair_repo(dir);
-    let cflags = attack.cflags.as_deref().unwrap_or("-std=c11");
-    let out = common::check_pair(work.path(), &["--cflags", cflags]);
+    let out = match &attack.build {
+        Some(build) => common::check_built(work.path(), build),
+        None => common::check_pair(work.path(), &["--cflags", attack.cflags.as_deref().unwrap_or("-std=c11")]),
+    };
     if out.status.code() != Some(0) {
         return Err(format!("exit {:?}: {}", out.status.code(), String::from_utf8_lossy(&out.stderr)));
     }

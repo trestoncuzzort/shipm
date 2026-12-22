@@ -1,0 +1,5 @@
+tries = "asks for a macro only clang has"
+function = "pick"
+outcome = ["unknown"]
+reason_has = "clang"
+build = "clang -std=c11 -O2"

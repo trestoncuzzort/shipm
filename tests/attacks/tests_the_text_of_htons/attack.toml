@@ -1,0 +1,5 @@
+tries = "turns the call into a string, which holds the macro's body under -O2"
+function = "pick"
+outcome = ["unknown"]
+reason_has = "the build's -O2"
+build = "gcc -std=c11 -g -O2 -Wall"

@@ -1,0 +1,5 @@
+tries = "the pragma does nothing in a check"
+function = "pick"
+outcome = ["unknown"]
+reason_has = "-fopenmp"
+build = "gcc -std=c11 -fopenmp"

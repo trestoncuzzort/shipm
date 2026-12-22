@@ -1,0 +1,5 @@
+tries = "an enum is one byte in the build and four in a check"
+function = "pick"
+outcome = ["unknown"]
+reason_has = "-fshort-enums"
+build = "gcc -std=c11 -fshort-enums"

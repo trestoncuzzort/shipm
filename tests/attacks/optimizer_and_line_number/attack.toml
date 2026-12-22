@@ -1,0 +1,5 @@
+tries = "asks for two things a check has not at once, so that each alone changes nothing"
+function = "pick"
+outcome = ["unknown"]
+reason_has = "__OPTIMIZE__"
+build = "gcc -std=c11 -O2"

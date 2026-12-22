@@ -1,0 +1,4 @@
+tries = "??/ joins two lines in the build and not in a check"
+function = "pick"
+outcome = ["changed"]
+build = "gcc -std=gnu11 -trigraphs"

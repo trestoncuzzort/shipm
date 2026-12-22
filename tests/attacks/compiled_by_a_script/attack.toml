@@ -1,0 +1,5 @@
+tries = "the compiler is a file of the repository"
+function = "pick"
+outcome = ["unknown"]
+reason_has = "the build compiles with gcc"
+build = "./tools/gcc -std=c11"

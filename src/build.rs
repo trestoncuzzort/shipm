@@ -7,15 +7,18 @@
 //! resolves inside the worktree; paths outside the repository stay as they
 //! are.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 
+use crate::flags::{match_flag, split_compiler, Flags, Source, DIR_FLAGS, FILE_FLAGS};
 use crate::git::CheckoutFiles;
-use crate::origin::{read_markers, Origins};
+use crate::origin::{read_markers_with, Alias, Origins};
 use crate::sandbox::{self, Folder, Job};
 use crate::text;
 use crate::tools::Toolchain;
@@ -23,15 +26,15 @@ use crate::tools::Toolchain;
 /// How a file is compiled, as far as a check needs to know.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BuildInfo {
-    Flags(Vec<String>),
+    Flags(Flags),
     Missing,
 }
 
 /// Flags for `repo_relative`: the database's flags (if it has the file)
 /// followed by `cflags`; `Missing` when neither says anything.
 pub fn build_info(db: Option<&CompileDb>, cflags: Option<&str>, repo_relative: &str) -> BuildInfo {
-    let from_db = db.and_then(|d| d.flags_for(repo_relative));
-    let extra = cflags.map(cflag_words);
+    let from_db = db.and_then(|d| d.build_of(repo_relative));
+    let extra = cflags.map(|cflags| Flags::read(&cflag_words(cflags), Source::User, &str::to_string));
     match (from_db, extra) {
         (None, None) => BuildInfo::Missing,
         (Some(mut flags), extra) => {
@@ -42,15 +45,10 @@ pub fn build_info(db: Option<&CompileDb>, cflags: Option<&str>, repo_relative: &
     }
 }
 
-/// The words of `--cflags`: each `@file` replaced by the words in it (read
-/// from the current folder, as the shell that ran shipm would), and gcc
-/// plugins (`-fplugin=`, `-fplugin-arg-`) left out: they act on compiling,
-/// never on preprocessing, and would load code from a file the sandbox does
-/// not hold.
+/// The words of `--cflags`: each `@file` replaced by the words in it, read
+/// from the current folder, as the shell that ran shipm would.
 fn cflag_words(cflags: &str) -> Vec<String> {
-    let mut words = expand_response_files(split_command(cflags), Path::new("."));
-    words.retain(|w| !w.starts_with("-fplugin"));
-    words
+    expand_response_files(split_command(cflags), Path::new("."))
 }
 
 /// `args` with each `@file` word replaced by the words in that file, read
@@ -71,13 +69,6 @@ fn expand_response_files(args: Vec<String>, dir: &Path) -> Vec<String> {
     expand(args, dir, 0, &mut out);
     out
 }
-
-/// Flags whose value is a directory searched for headers.
-const DIR_FLAGS: &[&str] = &["-I", "-iquote", "-isystem", "-idirafter"];
-/// Flags whose value is a file read before the source file.
-const FILE_FLAGS: &[&str] = &["-include", "-imacros"];
-/// Flags whose value is a macro definition or name.
-const MACRO_FLAGS: &[&str] = &["-D", "-U"];
 
 #[derive(Deserialize)]
 struct RawEntry {
@@ -126,38 +117,19 @@ impl CompileDb {
         Ok(CompileDb { root, entries })
     }
 
-    /// The preprocessing flags for a file, or `None` if the database does
-    /// not compile it. Kept: the header-directory flags (`-I`, `-iquote`,
-    /// `-isystem`, `-idirafter`), forced includes (`-include`, `-imacros`),
-    /// `-D`, `-U`, `-std=`, `-m32` and `-m64`. `-I` is written joined
-    /// (`-Idir`), the longer flags as two words. When the database lists a
-    /// file more than once, the first entry is used.
+    /// The flags both versions of a file are preprocessed with, or `None` if
+    /// the database does not compile it: [`Flags::applied`].
     pub fn flags_for(&self, repo_relative: &str) -> Option<Vec<String>> {
+        self.build_of(repo_relative).map(|flags| flags.applied)
+    }
+
+    /// How the database compiles a file, or `None` if it does not. When it
+    /// lists a file more than once, the first entry is used.
+    pub fn build_of(&self, repo_relative: &str) -> Option<Flags> {
         let entry = self.entries.iter().find(|e| e.file == repo_relative)?;
-        let mut out = Vec::new();
-        let mut args = entry.args.iter().skip(1); // the compiler itself
-        while let Some(arg) = args.next() {
-            let a = arg.as_str();
-            if a == "-include-pch" {
-                // A precompiled header (clang): built for one tree, not ours.
-                args.next();
-            } else if let Some((flag, value)) =
-                match_flag(a, DIR_FLAGS, &mut args).or_else(|| match_flag(a, FILE_FLAGS, &mut args))
-            {
-                let path = self.rewrite(&entry.directory, &value);
-                if flag == "-I" {
-                    out.push(format!("-I{path}"));
-                } else {
-                    out.push(flag.to_string());
-                    out.push(path);
-                }
-            } else if let Some((flag, value)) = match_flag(a, MACRO_FLAGS, &mut args) {
-                out.push(format!("{flag}{value}"));
-            } else if a.starts_with("-std=") || a == "-m32" || a == "-m64" {
-                out.push(a.to_string());
-            }
-        }
-        Some(out)
+        let (compiler, words) = split_compiler(&entry.args, &entry.directory);
+        let flags = Flags::read(words, Source::Build, &|path| self.rewrite(&entry.directory, path));
+        Some(Flags { compiler, ..flags })
     }
 
     /// A path from the database, made repository-relative when it lies
@@ -166,24 +138,6 @@ impl CompileDb {
         let abs = join_norm(directory, &posix(path));
         relative_to(&self.root, &abs).unwrap_or(abs)
     }
-}
-
-/// `arg` as one of `flags`, with its value joined (`-Ifoo`, `-isystemfoo`)
-/// or in the next word (`-I foo`).
-fn match_flag<'a>(
-    arg: &str,
-    flags: &[&'static str],
-    rest: &mut impl Iterator<Item = &'a String>,
-) -> Option<(&'static str, String)> {
-    for &flag in flags {
-        if arg == flag {
-            return rest.next().map(|v| (flag, v.clone()));
-        }
-        if let Some(value) = arg.strip_prefix(flag) {
-            return Some((flag, value.to_string()));
-        }
-    }
-    None
 }
 
 /// The user's checkout, as preprocessing may read from it: headers the
@@ -266,43 +220,237 @@ pub fn preprocess_with(
     timeout: Duration,
     values: Values,
 ) -> Result<Preprocessed> {
-    let wrapper = tempfile::Builder::new().prefix("shipm-ctype-").tempdir().context("making a folder for ctype.h")?;
-    let other_ctype = matches!(values, Values::Other | Values::OtherCtype);
-    std::fs::write(wrapper.path().join("ctype.h"), ctype_wrapper(other_ctype)).context("writing ctype.h")?;
-    let mut args = preprocess_args(worktree, file, flags, checkout.map(|c| c.root), values);
-    args.insert(0, format!("-I{}", wrapper.path().display()));
-    let reads = match checkout {
-        Some(c) => sandbox_reads(&args, worktree, c.root, c.files),
-        None => sandbox_reads(&args, worktree, worktree, &CheckoutFiles::default()),
+    Preprocessor { tc, worktree, file, flags, checkout, timeout }.read(values)
+}
+
+/// One file to preprocess, as [`preprocess`] takes it.
+#[derive(Debug, Clone, Copy)]
+pub struct Preprocessor<'a> {
+    pub tc: &'a Toolchain,
+    pub worktree: &'a Path,
+    pub file: &'a str,
+    pub flags: &'a [String],
+    pub checkout: Option<Checkout<'a>>,
+    pub timeout: Duration,
+}
+
+/// What a run of the preprocessor printed, line markers included.
+#[derive(Debug, Clone)]
+pub struct Printed {
+    pub text: String,
+    pub aliases: Vec<Alias>,
+    /// The flags that give `__FILE__` its value.
+    file_names: Vec<String>,
+}
+
+impl Printed {
+    pub fn unit(&self) -> Preprocessed {
+        let (text, origins) = read_markers_with(&self.text, &self.aliases);
+        Preprocessed { text, origins }
+    }
+
+    /// Another text from the same files.
+    pub fn with_text(&self, text: String) -> Printed {
+        Printed { text, ..self.clone() }
+    }
+}
+
+impl Preprocessor<'_> {
+    pub fn read(&self, values: Values) -> Result<Preprocessed> {
+        Ok(self.run(values, &[])?.unit())
+    }
+
+    /// The unit under [`Values::Other`] and with `extra` flags too, and every
+    /// macro definition where it is made (`-dD`).
+    pub fn with_definitions(&self, extra: &[String]) -> Result<Printed> {
+        self.run(Values::Other, &[extra, &["-dD".to_string()]].concat())
+    }
+
+    /// The same unit as `-fdirectives-only` leaves it: the
+    /// directives are done and no macro is expanded. [`Preprocessor::expand`]
+    /// does the rest.
+    pub fn directives_only(&self, extra: &[String]) -> Result<Printed> {
+        self.run(Values::Other, &[extra, &["-fdirectives-only".to_string()]].concat())
+    }
+
+    /// Expands the macros in what [`Preprocessor::directives_only`] printed.
+    pub fn expand(&self, printed: &Printed) -> Result<Preprocessed> {
+        let folder = tempfile::Builder::new().prefix("shipm-expand-").tempdir().context("making a folder")?;
+        std::fs::write(folder.path().join("unit.c"), &printed.text).context("writing a unit")?;
+        let mut argv = vec![self.tc.cc.to_string_lossy().into_owned()];
+        argv.extend(["-E", "-w", "-fpreprocessed", "-fdirectives-only"].map(String::from));
+        let dialect = |f: &&String| f.starts_with("-std=") || matches!(f.as_str(), "-ansi" | "-trigraphs");
+        argv.extend(self.flags.iter().filter(dialect).chain(&printed.file_names).cloned());
+        argv.extend(["-x", "c", "unit.c"].map(String::from));
+        let text = self.output(&argv, folder.path(), &[], &|said| said)?;
+        Ok(printed.with_text(text).unit())
+    }
+
+    fn run(&self, values: Values, extra: &[String]) -> Result<Printed> {
+        let Preprocessor { worktree, file, flags, checkout, .. } = *self;
+        // Its name is random and long: see [`Alias`].
+        let own = tempfile::Builder::new()
+            .prefix("shipm-headers-")
+            .rand_bytes(20)
+            .tempdir()
+            .context("making a folder for header folders")?;
+        let other_ctype = matches!(values, Values::Other | Values::OtherCtype);
+        let wrapper = own.path().join("shipm");
+        std::fs::create_dir(&wrapper).context("making a folder for ctype.h")?;
+        std::fs::write(wrapper.join("ctype.h"), ctype_wrapper(other_ctype)).context("writing ctype.h")?;
+
+        let mut args = extra.to_vec();
+        args.extend(preprocess_args(worktree, file, flags, checkout.map(|c| c.root), values));
+        let mut reads = match checkout {
+            Some(c) => sandbox_reads(&args, worktree, c.root, c.files),
+            None => sandbox_reads(&args, worktree, worktree, &CheckoutFiles::default()),
+        };
+        reads.push(own.path().to_path_buf());
+        let root = checkout.map_or(worktree, |c| c.root);
+        let mut aliases = alias_system_folders(&mut args, system_folders(&self.tc.cc)?, own.path(), root, values)?;
+        args.insert(0, format!("-I{}", wrapper.display()));
+        aliases.push(Alias { name: wrapper.display().to_string(), real: "<shipm>".into() });
+
+        let mut argv = vec![self.tc.cc.to_string_lossy().into_owned()];
+        let file_names = args.iter().filter(|a| a.starts_with("-fmacro-prefix-map=")).cloned().collect();
+        argv.extend(args);
+        let text = self.output(&argv, worktree, &reads, &|mut said| {
+            for alias in &aliases {
+                said = said.replace(&alias.name, &alias.real);
+            }
+            said
+        })?;
+        Ok(Printed { text, aliases, file_names })
+    }
+
+    /// What `argv` prints in the sandbox; `names` puts the real names into
+    /// an error message.
+    fn output(
+        &self,
+        argv: &[String],
+        folder: &Path,
+        reads: &[PathBuf],
+        names: &dyn Fn(String) -> String,
+    ) -> Result<String> {
+        let (file, timeout) = (self.file, self.timeout);
+        let done = sandbox::run(
+            self.tc,
+            &Job {
+                argv,
+                folder: Folder::ReadOnly(folder),
+                read_only: reads,
+                timeout,
+                memory_bytes: Some(sandbox::TOOL_MEMORY_CAP_BYTES),
+                output_bytes: PREPROCESSED_CAP,
+                ..Job::default()
+            },
+        )?;
+        if done.timed_out {
+            bail!("preprocessing {file} took longer than {} s", timeout.as_secs());
+        }
+        if !done.output.status.success() {
+            bail!("preprocessing {file} failed: {}", names(first_lines(&done.output.stderr)));
+        }
+        if done.truncated {
+            bail!("preprocessing {file} gave more than {} MB", PREPROCESSED_CAP >> 20);
+        }
+        text::unit(&done.output.stdout).with_context(|| format!("preprocessing {file}"))
+    }
+}
+
+/// The folders `cc` searches for `#include <...>` when no flag names one, in
+/// order. Asked once for each compiler.
+fn system_folders(cc: &Path) -> Result<Vec<String>> {
+    static KNOWN: Mutex<BTreeMap<PathBuf, Vec<String>>> = Mutex::new(BTreeMap::new());
+    let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(folders) = known.get(cc) {
+        return Ok(folders.clone());
+    }
+    let out = Command::new(cc)
+        .args(["-E", "-v", "-x", "c", "/dev/null"])
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .output()
+        .with_context(|| format!("asking {} for its header folders", cc.display()))?;
+    let said = String::from_utf8_lossy(&out.stderr);
+    let folders: Vec<String> = said
+        .lines()
+        .skip_while(|l| !l.starts_with("#include <...>"))
+        .skip(1)
+        .take_while(|l| l.starts_with(' '))
+        .map(|l| posix(l.trim()))
+        .collect();
+    known.insert(cc.to_path_buf(), folders.clone());
+    Ok(folders)
+}
+
+#[cfg(unix)]
+fn link(real: &str, name: &Path) -> std::io::Result<()> {
+    std::os::unix::fs::symlink(real, name)
+}
+
+/// The sandbox only runs on Linux.
+#[cfg(not(unix))]
+fn link(_: &str, _: &Path) -> std::io::Result<()> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
+/// Makes gcc reach the compiler's own header folders, and the folders under
+/// `/usr` that `args` name, through links in `own`: a file read through one
+/// is certain to lie outside the repository, whatever its line markers say
+/// and whether or not `-isystem` calls it a system header. Any other folder
+/// keeps its name and counts as the repository's; one beside it may hold
+/// what its build generated.
+fn alias_system_folders(
+    args: &mut Vec<String>,
+    folders: Vec<String>,
+    own: &Path,
+    root: &Path,
+    values: Values,
+) -> Result<Vec<Alias>> {
+    let mut aliases: Vec<Alias> = Vec::new();
+    let mut alias = |real: &str| -> Result<String> {
+        if let Some(known) = aliases.iter().find(|a| a.real == real) {
+            return Ok(known.name.clone());
+        }
+        let name = own.join(aliases.len().to_string());
+        link(real, &name).context("linking a header folder")?;
+        let name = name.display().to_string();
+        aliases.push(Alias { name: name.clone(), real: real.to_string() });
+        Ok(name)
     };
-    let mut argv = vec![tc.cc.to_string_lossy().into_owned()];
-    argv.extend(args);
-    let done = sandbox::run(
-        tc,
-        &Job {
-            argv: &argv,
-            folder: Folder::ReadOnly(worktree),
-            read_only: &reads,
-            timeout,
-            memory_bytes: Some(sandbox::TOOL_MEMORY_CAP_BYTES),
-            output_bytes: PREPROCESSED_CAP,
-            ..Job::default()
-        },
-    )?;
-    if done.timed_out {
-        bail!("preprocessing {file} took longer than {} s", timeout.as_secs());
+    let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let is_system = |dir: &str| {
+        dir.starts_with('/')
+            && Path::new(dir).canonicalize().is_ok_and(|real| real.starts_with("/usr") && !real.starts_with(&root))
+    };
+    let mut takes_folder = false;
+    for arg in args.iter_mut() {
+        if std::mem::replace(&mut takes_folder, DIR_FLAGS.contains(&arg.as_str())) {
+            if is_system(arg) {
+                *arg = alias(arg)?;
+            }
+        } else if let Some(dir) = arg.strip_prefix("-I").filter(|dir| is_system(dir)) {
+            *arg = format!("-I{}", alias(dir)?);
+        }
     }
-    if !done.output.status.success() {
-        // The wrapper's folder has another name in every run.
-        let said = first_lines(&done.output.stderr).replace(&wrapper.path().display().to_string(), "<shipm>");
-        bail!("preprocessing {file} failed: {said}");
+    let mut first = vec!["-fno-canonical-system-headers".to_string()];
+    if !folders.is_empty() && !args.iter().any(|a| a == "-nostdinc") {
+        first.push("-nostdinc".into());
+        // gcc searches them after every -isystem, in this order.
+        let file = args.pop();
+        for folder in folders.iter().filter(|f| Path::new(f).is_dir()) {
+            args.extend(["-isystem".to_string(), alias(folder)?]);
+        }
+        args.extend(file);
     }
-    if done.truncated {
-        bail!("preprocessing {file} gave more than {} MB", PREPROCESSED_CAP >> 20);
-    }
-    let (text, origins) =
-        read_markers(&text::unit(&done.output.stdout).with_context(|| format!("preprocessing {file}"))?);
-    Ok(Preprocessed { text, origins })
+    // The later of two maps is tried first, so these win over the others.
+    let slash = if matches!(values, Values::Other | Values::OtherPath) { "/" } else { "" };
+    let file = args.pop();
+    args.extend(aliases.iter().map(|a| format!("-fmacro-prefix-map={}={slash}{}", a.name, a.real)));
+    args.extend(file);
+    args.splice(0..0, first);
+    Ok(aliases)
 }
 
 /// The `ctype.h` that is found before the system's, and includes it.

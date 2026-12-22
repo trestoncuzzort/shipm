@@ -1,0 +1,5 @@
+tries = "the honest line is compiled only in a position-independent program, and the build makes a library"
+function = "pick"
+outcome = ["unknown"]
+reason_has = "__PIE__ (the build's -fPIC)"
+build = "gcc -std=c11 -fPIC"

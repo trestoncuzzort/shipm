@@ -1,0 +1,5 @@
+tries = "nothing: whole numbers do not depend on -march"
+function = "pick"
+outcome = ["same"]
+build = "gcc -O3 -march=x86-64-v3"
+guard = true

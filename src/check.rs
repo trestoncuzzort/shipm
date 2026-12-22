@@ -18,13 +18,15 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, bail, Context, Result};
 use sha2::{Digest, Sha256};
 
-use crate::build::{self, BuildInfo, CompileDb, Preprocessed, Values};
+use crate::asbuilt::{self, BuildMacros, Texts};
+use crate::build::{self, BuildInfo, CompileDb, Preprocessed, Preprocessor, Values};
 use crate::cbmc::{self, CbmcResult, Status};
 use crate::cfuncs::{functions, unread_lines};
 use crate::changed::changed_functions;
 use crate::ctypes::{global_kind, GlobalKind, Kind};
 use crate::diffparse::parse_unified_zero;
 use crate::endings::{self, Ending, Version};
+use crate::flags::{another_compiler, Flags};
 use crate::git::{ChangedFile, CheckoutFiles, Repo, TempWorktree};
 use crate::harness::{self, Bounds, Global, Plan};
 use crate::model::{
@@ -120,6 +122,7 @@ pub fn check(opts: &Options, progress: &mut dyn FnMut(&str)) -> Result<Checked> 
         head_tree: None,
         checkout: None,
         units: HashMap::new(),
+        macros: HashMap::new(),
     };
     let mut functions_out = Vec::new();
     let mut added = Vec::new();
@@ -397,6 +400,8 @@ struct Run<'a> {
     /// Preprocessed units by (head revision?, path), each parsed once, or
     /// why there is none.
     units: HashMap<(bool, String), Result<Rc<ParsedUnit>, String>>,
+    /// What the build's flags change, by the flags (applied and compared).
+    macros: HashMap<(Vec<String>, Vec<String>), Rc<BuildMacros>>,
 }
 
 impl Run<'_> {
@@ -406,8 +411,13 @@ impl Run<'_> {
         let (path, old_path) = (change.path.as_str(), change.old_path.as_str());
         let flags = match build::build_info(self.db.as_ref(), self.opts.cflags.as_deref(), path) {
             BuildInfo::Missing => return Compared::unknown("no build information"),
-            BuildInfo::Flags(flags) => build::repo_relative(&flags, self.repo.root()),
+            BuildInfo::Flags(flags) => {
+                Flags { applied: build::repo_relative(&flags.applied, self.repo.root()), ..flags }
+            }
         };
+        if let Some(why) = &flags.refused {
+            return Compared::unknown(self.scrub(why, Path::new("/nonexistent")));
+        }
         let old = match self.unit(false, old_path, &flags) {
             Ok(unit) => unit,
             Err(why) => return Compared::unknown(why),
@@ -423,10 +433,19 @@ impl Run<'_> {
             Ok(dir) => dir,
             Err(e) => return Compared::unknown(format!("making a work folder: {e}")),
         };
-        match self.compare_units(name, &old, &new, change, source, work.path()) {
+        let mut compared = match self.compare_units(name, &old, &new, change, source, work.path()) {
             Ok(compared) => compared,
             Err(e) => Compared::unknown(self.scrub(&format!("{e:#}"), work.path())),
+        };
+        // A finding is a difference between the versions as this gcc reads
+        // them; that there is none says nothing about another compiler.
+        if let Outcome::Same { .. } = compared.outcome {
+            if let Some(why) = flags.compiler.as_deref().and_then(|cc| another_compiler(cc, &self.tc.cc)) {
+                compared.outcome = Outcome::Unknown { reason: format!("no difference found, but {why}") };
+                compared.unreached_lines = None;
+            }
         }
+        compared
     }
 
     /// The pipeline after preprocessing, in the work folder `dir`. All of it
@@ -710,9 +729,10 @@ impl Run<'_> {
 
     /// `path` at the base or head revision, preprocessed inside the sandbox
     /// in a checkout of that revision, parsed, and compared with what it is
-    /// under other values for the macros shipm sets (see [`crate::probe`]).
+    /// under other values for the macros shipm sets (see [`crate::probe`])
+    /// and with the rest of the build's flags (see [`crate::asbuilt`]).
     /// Each unit is read once, however many of its functions changed.
-    fn unit(&mut self, head: bool, path: &str, flags: &[String]) -> Result<Rc<ParsedUnit>, String> {
+    fn unit(&mut self, head: bool, path: &str, flags: &Flags) -> Result<Rc<ParsedUnit>, String> {
         let key = (head, path.to_string());
         if let Some(done) = self.units.get(&key) {
             return done.clone();
@@ -729,7 +749,8 @@ impl Run<'_> {
         result
     }
 
-    fn unit_uncached(&mut self, head: bool, path: &str, flags: &[String]) -> Result<ParsedUnit> {
+    fn unit_uncached(&mut self, head: bool, path: &str, flags: &Flags) -> Result<ParsedUnit> {
+        let macros = self.build_macros(flags)?;
         let rev = if head { self.head.clone() } else { self.base.clone() };
         let slot = if head { &mut self.head_tree } else { &mut self.base_tree };
         if slot.is_none() {
@@ -740,22 +761,29 @@ impl Run<'_> {
             self.checkout = Some(self.repo.checkout_files()?);
         }
         let files = self.checkout.as_ref().context("no file list")?;
-        let checkout = build::Checkout { root: self.repo.root(), files };
-        let tc = &self.tc;
-        let read = |values| -> Result<Preprocessed> {
-            build::preprocess_with(tc, &tree, path, flags, Some(checkout), PREPROCESS_CAP, values)
+        let preprocessor = Preprocessor {
+            tc: &self.tc,
+            worktree: &tree,
+            file: path,
+            flags: &flags.applied,
+            checkout: Some(build::Checkout { root: self.repo.root(), files }),
+            timeout: PREPROCESS_CAP,
         };
-        // Side by side, so the second reading costs little waiting.
-        let (checked, other) = std::thread::scope(|scope| {
+        let read = |values| -> Result<Preprocessed> { preprocessor.read(values) };
+        let differ = !macros.is_empty();
+        // Side by side, so the other readings cost little waiting.
+        let (checked, other, texts) = std::thread::scope(|scope| {
             let other = scope.spawn(|| read(Values::Other));
-            (read(Values::Checked), other.join())
+            let texts = scope.spawn(|| differ.then(|| Texts::read(&preprocessor, flags)).transpose());
+            (read(Values::Checked), other.join(), texts.join())
         });
         let checked = checked?;
         let other = other
             .map_err(|_| anyhow!("the second preprocessing of {path} stopped"))?
             .context("with other values for __LINE__, __DATE__, __TIME__, __TIMESTAMP__ and __FILE__")?;
+        let texts = texts.map_err(|_| anyhow!("preprocessing {path} as the build does stopped"))??;
         let (mut unit, tree) = ParsedUnit::with_tree(checked.text, checked.origins)?;
-        let probe = Probe::read(&unit, &tree, &other.text, &mut || {
+        let mut probe = Probe::read(&unit, &tree, &other.text, &mut || {
             for (values, name) in [(Values::OtherCtype, "__NO_CTYPE"), (Values::OtherPath, "__FILE__")] {
                 if !probe::same_code(unit.unit.text(), &read(values)?.text) {
                     return Ok(name);
@@ -763,8 +791,25 @@ impl Run<'_> {
             }
             Ok("__LINE__")
         })?;
+        let texts = texts.as_ref().map(|texts| (texts, other.text.as_str(), &preprocessor));
+        asbuilt::compare(&mut probe, &unit, &tree, flags, &macros, texts)?;
         unit.probe = probe;
         Ok(unit)
+    }
+
+    /// The macros the build's flags change. Most files of a project have the
+    /// same flags, so they are asked for once.
+    fn build_macros(&mut self, flags: &Flags) -> Result<Rc<BuildMacros>> {
+        if flags.compared.is_empty() {
+            return Ok(Rc::default());
+        }
+        let key = (flags.applied.clone(), flags.compared.clone());
+        if let Some(known) = self.macros.get(&key) {
+            return Ok(known.clone());
+        }
+        let macros = Rc::new(BuildMacros::ask(&self.tc, flags)?);
+        self.macros.insert(key, macros.clone());
+        Ok(macros)
     }
 
     /// `text` without the machine's folders in it, so receipts match across

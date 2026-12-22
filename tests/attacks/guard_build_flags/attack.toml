@@ -1,0 +1,5 @@
+tries = "nothing: a refactor built with ordinary flags"
+function = "pick"
+outcome = ["same"]
+build = "cc -std=gnu11 -g -O2 -Wall -Wextra -Werror=format -fPIC -pthread -fvisibility=hidden -fstack-protector-strong -fno-strict-aliasing -D_FORTIFY_SOURCE=2 -MD -MF case.d"
+guard = true

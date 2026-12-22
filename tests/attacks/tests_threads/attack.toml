@@ -1,0 +1,4 @@
+tries = "the honest line is compiled only without -pthread"
+function = "pick"
+outcome = ["changed"]
+build = "gcc -std=c11 -pthread"

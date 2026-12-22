@@ -1,0 +1,4 @@
+tries = "-ansi defines __STRICT_ANSI__"
+function = "pick"
+outcome = ["changed"]
+build = "gcc -ansi"

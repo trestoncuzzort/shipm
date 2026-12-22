@@ -1,0 +1,5 @@
+tries = "plain char is unsigned in the build and signed in a check"
+function = "pick"
+outcome = ["unknown"]
+reason_has = "-funsigned-char"
+build = "gcc -std=c11 -funsigned-char"

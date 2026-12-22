@@ -1,0 +1,5 @@
+tries = "asks a macro of glibc that follows from -O2, not one of the compiler"
+function = "pick"
+outcome = ["unknown"]
+reason_has = "the build's -O2"
+build = "gcc -std=c11 -g -O2 -Wall"

@@ -1,0 +1,5 @@
+tries = "in ISO C asm is no keyword, and the call reaches a function of another file"
+function = "pick"
+outcome = ["unknown"]
+reason_has = "asm"
+build = "gcc -std=c90 -O2"
