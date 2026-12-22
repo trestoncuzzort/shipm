@@ -1,18 +1,24 @@
 # Posts the result of a finished shipm check as one comment on its pull
-# request, and updates that comment on every push.
+# request, and updates that comment on every push. When the pull request
+# changes and the comment is about its commits as they were, a notice takes its
+# place until the next result, also when no check starts.
 #
 # This half holds a write token, so it touches no code from the pull request:
 # it checks nothing out and builds nothing. It reads the receipt the first
 # workflow uploaded as data that may be forged, and writes the report anew.
+# Add no checkout step to its job. Pin it to the same release as the check: a
+# receipt from another version of shipm is refused.
 #
 #     on:
 #       workflow_run:
 #         workflows: [shipm]  # the first workflow's `name`
 #         types: [completed]
+#       pull_request_target:
+#         types: [synchronize, edited, reopened]
 #     permissions: {}
 #     jobs:
 #       comment:
-#         if: github.event.workflow_run.event == 'pull_request'
+#         if: github.event_name == 'pull_request_target' || github.event.workflow_run.event == 'pull_request'
 #         runs-on: ubuntu-24.04
 #         permissions:
 #           actions: read
@@ -43,10 +49,13 @@ runs:
     - name: Check the trigger
       shell: bash
       run: |
-        if [ "$GITHUB_EVENT_NAME" != workflow_run ]; then
-          echo "::error::the shipm comment action runs on workflow_run only, not on $GITHUB_EVENT_NAME"
-          exit 1
-        fi
+        case "$GITHUB_EVENT_NAME" in
+          workflow_run | pull_request_target) ;;
+          *)
+            echo "::error::the shipm comment action runs on workflow_run and pull_request_target only, not on $GITHUB_EVENT_NAME"
+            exit 1
+            ;;
+        esac
 
     - name: Install shipm
       shell: bash

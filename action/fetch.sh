@@ -47,8 +47,14 @@ fetch() {
 git init --quiet --bare --template= "$dir/history.git"
 git -C "$dir/history.git" remote add origin "$url"
 fetch "$dir/history.git" --filter=tree:0 origin "$target" "$head"
-if ! merge_base="$(git -C "$dir/history.git" merge-base "$target" "$head")"; then
+if ! merge_base="$(git -C "$dir/history.git" merge-base --all "$target" "$head")"; then
   echo "::error::the pull request shares no commit with the branch it targets"
+  exit 1
+fi
+# With several, no single range holds all that merging changes: a merge in the
+# pull request can take back what the target has since the one git would pick.
+if [ "$(wc -l <<<"$merge_base")" -ne 1 ]; then
+  echo "::error::the pull request and the branch it targets have more than one merge base, so no one range shows what merging changes: rebase the pull request"
   exit 1
 fi
 

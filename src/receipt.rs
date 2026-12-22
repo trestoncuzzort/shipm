@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::harness::Bounds;
 use crate::model::Outcome;
+use crate::tools::PINNED_CBMC;
 
 pub const SCHEMA: &str = "shipm.receipt/1";
 
@@ -166,8 +167,9 @@ pub fn is_sha(text: &str) -> bool {
 /// Reads a receipt that anyone may have written. It must be, byte for byte,
 /// what [`Receipt::to_json`] writes for the receipt it holds. That one rule
 /// refuses an unknown field, a repeated one and a missing one at every
-/// level, and it follows the types above when they change. Its `limits` are
-/// replaced with this program's own.
+/// level, and it follows the types above when they change. It must also come
+/// from this version of shipm and its CBMC: an older one can hold a mistake
+/// that is fixed since. Its `limits` are replaced with this program's own.
 ///
 /// Its strings can still hold anything: a file name in a pull request can,
 /// so refusing one here would let its author keep a finding from being
@@ -192,6 +194,12 @@ pub fn from_untrusted(bytes: &[u8]) -> Result<Receipt> {
     for (what, sha) in [("base", &receipt.base), ("head", &receipt.head)] {
         if !is_sha(sha) {
             bail!("the receipt's {what} is not a full commit SHA");
+        }
+    }
+    let own = env!("CARGO_PKG_VERSION");
+    for (what, version, wanted) in [("shipm", &receipt.tools.shipm, own), ("CBMC", &receipt.tools.cbmc, PINNED_CBMC)] {
+        if version != wanted {
+            bail!("the receipt is from {what} {version:?}, and only one from {what} {wanted} is read");
         }
     }
     receipt.limits = LIMITS.iter().map(|l| l.to_string()).collect();

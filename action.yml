@@ -1,11 +1,15 @@
 # Checks what a pull request changes in a C program's behaviour, and uploads
-# the result, receipt.json, as the artifact `shipm-receipt`. The action in
-# comment/ turns that into a comment, from a second workflow.
+# the result as the artifact `receipt.json`. The action in comment/ turns that
+# into a comment, from a second workflow. Pin both to the same release: the
+# comment refuses a receipt from another version of shipm.
 #
 # This half meets code from strangers, so it needs nothing worth stealing: run
 # it on `pull_request`, with `permissions: contents: read` and no secrets.
 #
-#     on: pull_request
+#     on:
+#       pull_request:
+#         # `edited`: a new target branch changes what is compared.
+#         types: [opened, synchronize, reopened, edited]
 #     permissions:
 #       contents: read
 #     jobs:
@@ -100,9 +104,13 @@ runs:
     - name: Upload the receipt
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
-        name: shipm-receipt
         path: ${{ runner.temp }}/shipm/out/receipt.json
+        # As it is, so that the job that comments has no archive to unpack.
+        archive: false
         if-no-files-found: error
         # A second attempt of a run must not fail on the first one's receipt.
+        # An unarchived artifact is named after its file, but what to
+        # overwrite is looked up by `name`.
+        name: receipt.json
         overwrite: true
         retention-days: 14

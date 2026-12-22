@@ -115,6 +115,14 @@ pub fn spike(variant: u32) -> Pair {
     pair(&new_unit, &old_unit, &globals, &["ext"])
 }
 
+/// Writes an executable script through a child process. One that this
+/// process held open for writing could be inherited by a program another
+/// thread starts, and running it would then fail with "Text file busy".
+pub fn script(path: &Path, text: &str) {
+    let write = r#"printf %s "$1" > "$0" && chmod 755 "$0""#;
+    assert!(Command::new("sh").args(["-c", write]).arg(path).arg(text).status().unwrap().success());
+}
+
 /// The `shipm` program cargo built for this test run.
 pub const SHIPM: &str = env!("CARGO_BIN_EXE_shipm");
 

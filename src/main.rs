@@ -36,7 +36,8 @@ enum Commands {
     Eval(EvalArgs),
     /// Post what a finished check found as one comment on its pull request.
     /// For a workflow that runs on `workflow_run`: it reads the receipt the
-    /// check uploaded as untrusted data, and reaches GitHub through `gh`.
+    /// check uploaded as untrusted data, and reaches GitHub through `gh`. On
+    /// `pull_request_target` it only replaces a comment about older commits.
     Comment(CommentArgs),
     /// Offer `check` to coding agents: a Model Context Protocol server on
     /// standard input and output, started by the agent's client.
@@ -45,7 +46,7 @@ enum Commands {
 
 #[derive(Args)]
 struct CommentArgs {
-    /// The `workflow_run` event, as GitHub wrote it ($GITHUB_EVENT_PATH).
+    /// The event, as GitHub wrote it ($GITHUB_EVENT_PATH).
     #[arg(long)]
     event: PathBuf,
     /// The workflow whose runs hold receipts, as its path in the repository.

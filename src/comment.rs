@@ -4,14 +4,19 @@
 //! checks out, builds or runs anything from the pull request. The check had
 //! a stranger's code on its machine, so its receipt is only data here: it
 //! must be about the pull request's current commit, compared from where the
-//! pull request starts, and written by a workflow the pull request did not
-//! change. The report is then rendered again from it.
+//! pull request starts, and written by a workflow that merging the pull
+//! request does not change. The report is then rendered again from it.
 //!
 //! A run that left no receipt to accept is said to have none, in fixed words,
 //! so that an older result does not stay on screen; nothing from the receipt
-//! or from an error goes into them. The exit code is 0 when a result was
-//! posted or nothing needs saying, and 2 when the receipt is refused or
-//! missing or GitHub cannot be reached; the log says why.
+//! or from an error goes into them. A check can also not start at all: a
+//! commit message can skip it. So the same workflow runs when the pull
+//! request itself changes, and then only looks: a comment about other commits
+//! than the pull request has now gives way to a notice, also in fixed words.
+//!
+//! The exit code is 0 when a result was posted or nothing needs saying, and 2
+//! when the receipt is refused or missing or GitHub cannot be reached; the
+//! log says why.
 
 use std::fs;
 use std::path::Path;
@@ -20,15 +25,18 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::github::{Comment, Folder, GitHub, Pull};
+use crate::github::{Comment, Folder, GitHub, Pull, Run};
 use crate::receipt::{self, is_sha, Receipt};
 use crate::report::{self, outcome_word};
 
 /// The workflow that runs the check, unless `--workflow` names another.
 pub const WORKFLOW: &str = ".github/workflows/shipm.yml";
-/// The artifact the check's workflow uploads, and the file in it.
-pub const ARTIFACT: &str = "shipm-receipt";
-pub const RECEIPT_FILE: &str = "receipt.json";
+/// The artifact the check's workflow uploads: the receipt itself, whose name
+/// GitHub takes from the file. It must end in `.json`. `gh` writes a control
+/// character in a JSON answer as text (`^G`), which leaves a receipt that is
+/// still valid; in any other text it refuses to print one, and a file name in
+/// a pull request can hold one.
+pub const ARTIFACT: &str = "receipt.json";
 
 /// How often a job writes its text again when another job takes it away.
 const TRIES: usize = 5;
@@ -46,11 +54,13 @@ const WORKFLOW_FOLDERS: [&str; 2] = ["workflows", "actions"];
 /// `compare` lists no more files than this.
 const COMPARED_FILES: usize = 300;
 
+/// Of the two events, each holds its own one of `workflow_run` and `pull_request`.
 #[derive(Deserialize)]
 struct Event {
     action: String,
-    workflow_run: Run,
     repository: Repository,
+    workflow_run: Option<Run>,
+    pull_request: Option<Numbered>,
 }
 
 #[derive(Deserialize)]
@@ -58,33 +68,13 @@ struct Repository {
     full_name: String,
 }
 
-/// The finished run of the check. GitHub wrote it, but the branch's name is
-/// the pull request author's choice.
+/// The pull request of an event. The rest is read anew: it can have changed since.
 #[derive(Deserialize)]
-struct Run {
-    id: u64,
-    run_attempt: u64,
-    /// The workflow's file. A name proves nothing: any workflow can take it.
-    path: String,
-    event: String,
-    conclusion: Option<String>,
-    head_sha: String,
-    head_branch: Option<String>,
-    head_repository: Option<HeadRepository>,
+struct Numbered {
+    number: u64,
 }
 
-#[derive(Deserialize)]
-struct HeadRepository {
-    id: u64,
-    owner: Owner,
-}
-
-#[derive(Deserialize)]
-struct Owner {
-    login: String,
-}
-
-/// Comments on the pull request of the run in `event`; the exit code.
+/// Comments on the pull request `event` is about; the exit code.
 pub fn run(event: &Path, workflow: &str) -> u8 {
     let results = match handle(event, workflow) {
         Ok(results) => results,
@@ -111,11 +101,20 @@ fn log_line(text: &str) -> String {
     format!("shipm: {}", line.replace("##[", "## ["))
 }
 
-/// What was done, or why it was not, for each pull request the run is about.
+/// What was done, or why it was not, for each pull request the event is about.
 fn handle(event: &Path, workflow: &str) -> Result<Vec<Result<String>>> {
     let text = fs::read(event).with_context(|| format!("reading {}", event.display()))?;
-    let event: Event = serde_json::from_slice(&text).context("the event is not a workflow_run event")?;
-    let run = event.workflow_run;
+    let neither = "the event is not a workflow_run event, nor one of a pull request";
+    let event: Event = serde_json::from_slice(&text).context(neither)?;
+    let run = match (event.workflow_run, event.pull_request) {
+        (Some(run), None) => run,
+        (None, Some(Numbered { number })) => {
+            let done = look(&GitHub::new(&event.repository.full_name)?, number, workflow);
+            let done = done.map(|d| format!("pull request {number}: {d}"));
+            return Ok(vec![done.with_context(|| format!("pull request {number}"))]);
+        }
+        _ => bail!(neither),
+    };
     let nothing = |why: String| Ok(vec![Ok(format!("nothing to post: {why}"))]);
     if event.action != "completed" || run.event != "pull_request" {
         return nothing(format!("run {} is not a finished run for a pull request", run.id));
@@ -154,15 +153,28 @@ fn comment_on(github: &GitHub, run: &Run, pull: &Pull, workflow: &str, only: boo
     let c = |f: &String| f.ends_with(".c") || f.ends_with(".h");
     let changes_c = range.files.len() >= COMPARED_FILES || range.files.iter().any(c);
     if changes_workflows(github, &base, &run.head_sha)? {
-        let body = workflow_notice(&base, &run.head_sha);
-        return post(github, run, pull, &base, Some(&body), changes_c);
+        let body = workflow_notice(&base, &run.head_sha, false);
+        return post(github, workflow, pull, &Text::result(run, &base, body, changes_c));
     }
     if run.path != workflow {
         bail!("run {} is of {}, not of {workflow}", run.id, run.path);
     }
-    let why = match read_receipt(github, run) {
+    // GitHub ran the check from the merge, not from the head, and the two can
+    // differ where the comparison above shows nothing: a merge in the pull
+    // request can take back what its base has since.
+    let merge = github.merge(pull.number, &run.head_sha);
+    let read = match merge.and_then(|(merge, onto)| changes_workflows(github, &onto, &merge)) {
+        Ok(true) => {
+            let body = workflow_notice(&base, &run.head_sha, true);
+            return post(github, workflow, pull, &Text::result(run, &base, body, changes_c));
+        }
+        Ok(false) => read_receipt(github, run),
+        Err(why) => Err(why),
+    };
+    let why = match read {
         Ok(receipt) if receipt.base == base => {
-            return post(github, run, pull, &base, Some(&render(&receipt)), names_anything(&receipt));
+            let text = Text::result(run, &base, render(&receipt), names_anything(&receipt));
+            return post(github, workflow, pull, &text);
         }
         Ok(receipt) => {
             let why = format!("the receipt compares from {}, but the pull request starts at {base}", receipt.base);
@@ -177,7 +189,9 @@ fn comment_on(github: &GitHub, run: &Run, pull: &Pull, workflow: &str, only: boo
     // nothing by design: it ends an older result, but starts no comment.
     let conclusion = run.conclusion.as_deref().unwrap_or("none");
     let start = changes_c && !matches!(conclusion, "action_required" | "skipped");
-    let done = post(github, run, pull, &base, None, start);
+    let text = no_receipt_notice(github, run, &base);
+    let mark = Mark { run: NO_RECEIPT, range: format!("{base}..{}", run.head_sha) };
+    let done = post(github, workflow, pull, &Text { run: Some(run), mark, text, start });
     // A failed post is the smaller news, and still in the log.
     let done = done.unwrap_or_else(|e| format!("the notice could not be posted: {e:#}"));
     match conclusion {
@@ -186,39 +200,70 @@ fn comment_on(github: &GitHub, run: &Run, pull: &Pull, workflow: &str, only: boo
     }
 }
 
+/// The pull request changed: a comment that is about its commits as they
+/// were must not stand there as if it were about these. No check has to have
+/// started for them, so this starts no comment and waits for none.
+fn look(github: &GitHub, number: u64, workflow: &str) -> Result<String> {
+    let pull = github.pull(number)?;
+    if pull.state != "open" {
+        return Ok("nothing to post: it is closed".to_string());
+    }
+    let base = github.compare(&pull.base.sha, &pull.head.sha)?.merge_base;
+    if !is_sha(&base) || !is_sha(&pull.head.sha) {
+        bail!("GitHub named no commits the pull request goes from and to");
+    }
+    let mark = Mark { run: WAITING, range: format!("{base}..{}", pull.head.sha) };
+    let text = waiting_notice(&base, &pull.head.sha);
+    post(github, workflow, &pull, &Text { run: None, mark, text, start: false })
+}
+
 fn read_receipt(github: &GitHub, run: &Run) -> Result<Receipt> {
-    let receipt = receipt::from_untrusted(&github.artifact_file(run.id, ARTIFACT, RECEIPT_FILE)?)?;
+    let receipt = receipt::from_untrusted(&github.artifact(run.id, ARTIFACT)?)?;
     if receipt.head != run.head_sha {
         bail!("the receipt is for commit {}, but the run was for {}", receipt.head, run.head_sha);
     }
     Ok(receipt)
 }
 
-/// Makes `result`, or without one the notice that there is none, shipm's one
-/// comment on the pull request, unless a comment that must stay is there;
-/// `start` is whether it is worth a first one.
+/// What a job wants shipm's comment to say.
+struct Text<'a> {
+    /// The run the job is for; None when the pull request changed and the job only looks.
+    run: Option<&'a Run>,
+    mark: Mark,
+    text: String,
+    /// Whether it is worth a first comment.
+    start: bool,
+}
+
+impl Text<'_> {
+    fn result<'a>(run: &'a Run, base: &str, text: String, start: bool) -> Text<'a> {
+        let mark = Mark { run: (run.id, run.run_attempt), range: format!("{base}..{}", run.head_sha) };
+        Text { run: Some(run), mark, text, start }
+    }
+}
+
+/// Makes `wanted` shipm's one comment on the pull request, unless a comment
+/// that must stay is there.
 ///
 /// Two jobs can do this at once, and GitHub has no way to write only if
 /// nothing changed. So all of them write to the oldest comment, which none
 /// deletes, and each looks again after it wrote: it removes the others, and
 /// writes again when its text did not stay.
 ///
-/// The notice never replaces a result for the same two commits, and any
-/// result replaces the notice: the result is still true, and the run without
-/// one can have been for another pull request of the same branch, opened to
-/// hide it.
-fn post(github: &GitHub, run: &Run, pull: &Pull, base: &str, result: Option<&str>, start: bool) -> Result<String> {
+/// A notice never replaces a result for the same two commits, and any result
+/// replaces a notice: the result is still true, and the run without one can
+/// have been for another pull request of the same branch, opened to hide it.
+fn post(github: &GitHub, workflow: &str, pull: &Pull, wanted: &Text) -> Result<String> {
     let now = github.pull(pull.number)?;
-    if now.state != "open" || now.head.sha != run.head_sha || now.base.branch != pull.base.branch {
-        return Ok(format!("nothing to post: it moved on from {} while this ran", run.head_sha));
+    if now.state != "open" || now.head.sha != pull.head.sha || now.base.branch != pull.base.branch {
+        return Ok(format!("nothing to post: it moved on from {} while this ran", pull.head.sha));
     }
-    let this = (run.id, run.run_attempt);
-    // The notice is written as from no run, so that every result is newer.
-    let mine = Mark { run: result.map_or((0, 0), |_| this), range: format!("{base}..{}", run.head_sha) };
-    let stays =
-        |other: &Mark| if result.is_some() { other.run > this } else { other.run > this || other.range == mine.range };
-    let text = result.map_or_else(|| no_receipt_notice(github, run, base), str::to_string);
-    let body = format!("{MARKER}run={} attempt={} range={} -->\n{text}", mine.run.0, mine.run.1, mine.range);
+    let mine = &wanted.mark;
+    let this = wanted.run.map(|run| (run.id, run.run_attempt));
+    let newer = |other: &Mark| this.is_some_and(|this| other.run > this);
+    let notice = mine.run <= NO_RECEIPT;
+    let stays = |other: &Mark| newer(other) || (notice && other.range == mine.range && other.run >= mine.run);
+    let body = format!("{MARKER}run={} attempt={} range={} -->\n{}", mine.run.0, mine.run.1, mine.range, wanted.text);
     let mut created: Option<Comment> = None;
     let mut done = None;
     for _ in 0..TRIES {
@@ -229,25 +274,37 @@ fn post(github: &GitHub, run: &Run, pull: &Pull, base: &str, result: Option<&str
             own.push(new.clone());
         }
         own.sort_by_key(|c| c.id);
-        let marks: Vec<Mark> = own.iter().map(mark_of).collect();
+        let mut marks: Vec<Mark> = own.iter().map(mark_of).collect();
+        for mark in &mut marks {
+            let counts = match wanted.run {
+                Some(run) => !newer(mark) || is_from_a_run(github, mark, run, workflow)?,
+                None => mark.range == mine.range,
+            };
+            if !counts {
+                *mark = Mark::default();
+            }
+        }
         let written = done.is_some();
-        if let Some(newer) = marks.iter().find(|m| stays(m) && !(written && **m == mine)) {
-            remove_extras(github, &own, &marks, &mine, this)?;
-            return Ok(match newer.run {
-                (0, 0) => "nothing to post: the comment says already that there is no result".to_string(),
+        if let Some(there) = marks.iter().find(|m| stays(m) && !(written && *m == mine)) {
+            remove_extras(github, &own, &marks, mine, this)?;
+            return Ok(match there.run {
+                WAITING | NO_RECEIPT => "nothing to post: the comment says already that there is no result".to_string(),
                 (id, attempt) => format!("nothing to post: the comment has the result of run {id}, attempt {attempt}"),
             });
         }
         match own.first() {
-            Some(_) if written && marks[0] == mine => {
-                remove_extras(github, &own, &marks, &mine, this)?;
+            Some(_) if written && marks[0] == *mine => {
+                remove_extras(github, &own, &marks, mine, this)?;
                 return Ok(done.unwrap_or_default());
             }
             Some(oldest) => {
                 github.update_comment(oldest.id, &body)?;
                 done = Some("comment updated".to_string());
             }
-            None if !start => return Ok("nothing to post: it changes no C function that was checked".to_string()),
+            None if wanted.run.is_none() => return Ok("nothing to post: it has no comment of shipm's".to_string()),
+            None if !wanted.start => {
+                return Ok("nothing to post: it changes no C function that was checked".to_string());
+            }
             None => {
                 created = Some(github.create_comment(pull.number, &body)?);
                 done = Some("comment created".to_string());
@@ -257,13 +314,29 @@ fn post(github: &GitHub, run: &Run, pull: &Pull, base: &str, result: Option<&str
     bail!("other jobs kept changing the comment")
 }
 
+/// Whether the run in `mark`, newer than `this`, is one of the check for the
+/// same branch. Another workflow of the project can post a stranger's words
+/// under the same name, and a made-up number would never be passed, so that
+/// shipm stayed silent for good.
+fn is_from_a_run(github: &GitHub, mark: &Mark, this: &Run, workflow: &str) -> Result<bool> {
+    let Some(run) = github.run(mark.run.0)? else { return Ok(false) };
+    let from = |run: &Run| (run.head_repository.as_ref().map(|r| r.id), run.head_branch.clone());
+    Ok(run.path == workflow && mark.run.1 <= run.run_attempt && from(&run) == from(this))
+}
+
 /// Deletes shipm's comments but the oldest. One newer than all the others
 /// stays too, unless `this` run is newer and about other commits: its job
 /// still has to move that text to the oldest.
-fn remove_extras(github: &GitHub, own: &[Comment], marks: &[Mark], mine: &Mark, this: (u64, u64)) -> Result<()> {
+fn remove_extras(
+    github: &GitHub,
+    own: &[Comment],
+    marks: &[Mark],
+    mine: &Mark,
+    this: Option<(u64, u64)>,
+) -> Result<()> {
     let newest = marks.iter().map(|m| m.run).max().unwrap_or_default();
     for (comment, mark) in own.iter().zip(marks).skip(1) {
-        let outdated = mark.run < this && mark.range != mine.range;
+        let outdated = this.is_some_and(|this| mark.run < this) && mark.range != mine.range;
         if mark.run <= marks[0].run || mark.run < newest || outdated {
             github.delete_comment(comment.id).context("removing a second comment")?;
         }
@@ -271,13 +344,13 @@ fn remove_extras(github: &GitHub, own: &[Comment], marks: &[Mark], mine: &Mark, 
     Ok(())
 }
 
-/// Whether the pull request changes a file workflows are read from. GitHub
-/// takes the check's workflow from the pull request merged into its base, so
-/// one that does may have written the receipt itself; and one that adds a
-/// workflow can leave the check a cache it filled. What cannot be told counts
-/// as changed.
-fn changes_workflows(github: &GitHub, base: &str, head: &str) -> Result<bool> {
-    let (Some(old), Some(new)) = (github.folder(base)?, github.folder(head)?) else { return Ok(true) };
+/// Whether a file workflows are read from differs between two commits.
+/// GitHub takes the check's workflow from the pull request merged into its
+/// base, so one that changes it may have written the receipt itself; and one
+/// that adds a workflow can leave the check a cache it filled. What cannot be
+/// told counts as changed.
+fn changes_workflows(github: &GitHub, old: &str, new: &str) -> Result<bool> {
+    let (Some(old), Some(new)) = (github.folder(old)?, github.folder(new)?) else { return Ok(true) };
     let (old, new) = (old.get(".github"), new.get(".github"));
     if old == new {
         return Ok(false);
@@ -298,8 +371,12 @@ fn is_own(comment: &Comment) -> bool {
         && comment.body.as_ref().is_some_and(|b| b.starts_with(MARKER))
 }
 
-/// Which run and attempt a comment of shipm's is from (0 and 0 for the
-/// notice that there is no result), and the two commits it is about.
+/// In place of a run in the mark of a notice, so that every result is newer:
+/// no result yet, and none from a run that has ended.
+const WAITING: (u64, u64) = (0, 0);
+const NO_RECEIPT: (u64, u64) = (0, 1);
+
+/// Which run and attempt a comment of shipm's is from, and the two commits it is about.
 #[derive(Debug, Clone, Default, PartialEq)]
 struct Mark {
     run: (u64, u64),
@@ -330,11 +407,23 @@ fn no_receipt_notice(github: &GitHub, run: &Run, base: &str) -> String {
     )
 }
 
-fn workflow_notice(base: &str, head: &str) -> String {
+fn waiting_notice(base: &str, head: &str) -> String {
+    let short = &head[..12];
     format!(
-        "**shipm** `{}..{}`: no result. This pull request changes files under `.github/workflows` or \
+        "**shipm** `{}..{short}`: no result yet for commit `{short}`. What stood here was about an earlier state of \
+         this pull request. Until a check of this one has ended, shipm says nothing about what this change does.\n",
+        &base[..12]
+    )
+}
+
+/// `hidden` is for a change that only the merge shows.
+fn workflow_notice(base: &str, head: &str, hidden: bool) -> String {
+    let who = if hidden { "Merging this pull request" } else { "This pull request" };
+    let list = if hidden { " (GitHub's list of changed files can leave it out)" } else { "" };
+    format!(
+        "**shipm** `{}..{}`: no result. {who} changes files under `.github/workflows` or \
          `.github/actions`, and the check runs from those, so its receipt proves nothing and is not shown. Read \
-         that change first; `shipm check {base}..{head}` on a machine of your own gives a result to trust.\n",
+         that change first{list}; `shipm check {base}..{head}` on a machine of your own gives a result to trust.\n",
         &base[..12],
         &head[..12]
     )
