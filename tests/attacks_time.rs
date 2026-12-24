@@ -184,8 +184,8 @@ fn running(mark: &str) -> Vec<String> {
 }
 
 /// No limit ends the walk over a file once it is parsed. Each of these files
-/// takes shipm the better part of a minute here, so whenever it looks at the
-/// time, the next one lasts past the end.
+/// takes shipm a second or more, and it is held up inside the first one until
+/// the check is given up, however fast the machine is.
 #[test]
 fn files_that_are_read_past_the_run_cap_leave_a_receipt_that_names_them() {
     let many: String = (0..40_000).map(|i| format!("int g{i}(){{}}\n")).collect();
@@ -201,12 +201,14 @@ fn files_that_are_read_past_the_run_cap_leave_a_receipt_that_names_them() {
     pr.commit();
     let cap = Duration::from_secs(5);
     let mut slow = Slow::start(&pr, cap);
-    // git, which the run cap stops, is done by then.
-    thread::sleep(cap);
-    let (from, used) = (Instant::now(), slow.processor_seconds());
+    // What git lists comes first, and costs shipm itself next to nothing.
+    while slow.runs() && slow.processor_seconds() < 0.2 {
+        thread::sleep(Duration::from_millis(2));
+    }
+    slow.signal("-STOP");
+    thread::sleep((cap + GRACE + Duration::from_secs(1)).saturating_sub(slow.since.elapsed()));
+    slow.signal("-CONT");
     while slow.runs() {
-        let allowed = from.elapsed().as_secs_f64() * 0.12;
-        slow.signal(if slow.processor_seconds() - used > allowed { "-STOP" } else { "-CONT" });
         thread::sleep(Duration::from_millis(20));
     }
     let took = slow.since.elapsed();
