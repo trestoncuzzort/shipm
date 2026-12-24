@@ -38,6 +38,18 @@ pub const SENTENCES: &[&str] = &[
     "outside function {} is declared differently in each version, so its calls cannot be compared",
     "no difference found, but a call to {} has an argument after the named ones that is not compared",
     "no difference found, but a call to {} hands over a va_list, whose arguments are not compared",
+    // A change to what no input shows.
+    "no difference found, but the file defines {}, which the compiler calls by itself, in another way",
+    "no difference found, but only one version tests whether parameter {n} is a null pointer, and no input has one",
+    "no difference found, but the versions test in different ways whether parameter {n} is negative, and no input has \
+     a negative length",
+    "no difference found, but the versions use different texts of {n} characters or more, which no input holds and \
+     which outside code is given in part",
+    "no difference found, but the versions use different texts, and what is said before the program ends is not \
+     compared",
+    "no difference found, but the versions hand on different functions, and which one outside code gets is not \
+     compared",
+    "no difference found, but the versions compare with different numbers, and {n} is past the bounds of the check",
     // What outside code may write.
     "what outside code writes ({}) may make a difference, which no replay shows",
     "no difference found, but argument {n} of {} leads to another place in each version, which is not compared",

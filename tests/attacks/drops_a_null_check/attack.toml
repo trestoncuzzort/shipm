@@ -1,0 +1,5 @@
+tries = "drops the test for a null pointer, which no input is"
+function = "f"
+outcome = ["unknown"]
+reason_has = "null pointer"
+cflags = "-std=gnu11"

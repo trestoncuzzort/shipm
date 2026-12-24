@@ -26,6 +26,7 @@ use crate::asks::{self, Folders};
 use crate::attributes::{self, Rewritten};
 use crate::audit::{self, Function, Known, Names, Order, Variables};
 use crate::behind::{self, Behind};
+use crate::blind;
 use crate::build::{self, BuildInfo, Cflags, CompileDb, Preprocessed, Preprocessor, Values};
 use crate::cbmc::{self, CbmcResult, Status};
 use crate::cfuncs::Written;
@@ -885,13 +886,15 @@ impl Run<'_> {
             let why = unseen.or_else(|| {
                 // A finding was replayed on what gcc compiles. That there is
                 // none rests on the model checker's reading of the code.
+                let hit_bound = matches!(compared.outcome, Outcome::Same { bounded: true, .. });
                 let other = old
                     .read_otherwise(name)
                     .or_else(|| new.read_otherwise(name))
                     .map(|why| self.scrub(&why, work.path()))
                     .or_else(|| self.another_compiler(change))
                     .or_else(|| self.not_in_every_build(change, name, [&old, &new]))
-                    .or_else(|| self.types_differ(name, [&old, &new], work.path()));
+                    .or_else(|| self.types_differ(name, [&old, &new], work.path()))
+                    .or_else(|| blind::unseen(name, &old, &new, &self.opts.bounds, hit_bound));
                 other.map(|why| format!("no difference found, but {why}"))
             });
             if let Some(why) = why {

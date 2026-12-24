@@ -1,0 +1,5 @@
+tries = "adds one side of an || that no input reaches"
+function = "f"
+outcome = ["unknown"]
+reason_has = "past the bounds"
+cflags = "-std=gnu11"

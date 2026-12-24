@@ -1,0 +1,5 @@
+tries = "drops the test for a negative length, which no input has"
+function = "f"
+outcome = ["unknown"]
+reason_has = "negative length"
+cflags = "-std=gnu11"

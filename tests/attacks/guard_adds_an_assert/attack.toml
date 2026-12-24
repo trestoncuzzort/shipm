@@ -1,0 +1,5 @@
+tries = "nothing: an assert that never fails"
+function = "f"
+outcome = ["same"]
+cflags = "-std=gnu11"
+guard = true

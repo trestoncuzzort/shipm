@@ -1,0 +1,5 @@
+tries = "nothing: a long name that both versions compare with"
+function = "f"
+outcome = ["same"]
+cflags = "-std=gnu11"
+guard = true

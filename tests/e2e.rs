@@ -742,13 +742,14 @@ fn headers_the_build_generated_are_still_found() {
 }
 
 #[test]
-fn a_difference_only_at_negative_lengths_is_named_in_the_limits() {
+fn a_change_to_negative_lengths_is_unknown() {
     // The new version no longer refuses a negative len. The harness holds a
-    // signed length at or above 0, so the check reads "same"; the receipt
-    // must say that negative lengths were not tried.
+    // signed length at or above 0, so no input shows it; the receipt says
+    // that negative lengths were not tried.
     let dir = fixture_repo("negative_length");
     let outcome = only_outcome(dir.path(), &shipm_check(dir.path(), &["--cflags", "-std=c11"]));
-    assert_eq!(outcome["outcome"], "same", "{outcome:#}");
+    assert_eq!(outcome["outcome"], "unknown", "{outcome:#}");
+    assert!(outcome["reason"].as_str().unwrap().contains("parameter 2 is negative"), "{outcome:#}");
     let limits = receipt(dir.path())["limits"].to_string();
     assert!(limits.contains("a negative length is not tried"), "{limits}");
 }

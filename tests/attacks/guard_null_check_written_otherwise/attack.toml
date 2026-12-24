@@ -1,0 +1,5 @@
+tries = "nothing: the same test for a null pointer in other words"
+function = "f"
+outcome = ["same"]
+cflags = "-std=gnu11"
+guard = true

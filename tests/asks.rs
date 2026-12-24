@@ -94,6 +94,8 @@ fn a_question_only_a_clone_can_answer_is_refused() {
     refused("__has_include(\"away.h\")");
     refused("__has_include(\"up/secret\")");
     refused("__has_include(\"../../secret\")");
+    // Out of the checkout, and back in by the name its folder has here.
+    refused("__has_include(\"../../tree/src/near.h\")");
     refused("0 || !__has_include(\"near.h\") || __has_include(\"nothing.h\")");
 }
 

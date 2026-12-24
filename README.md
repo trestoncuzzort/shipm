@@ -271,15 +271,15 @@ These eight cases are three fixes shipm was developed on (in libuv, msgpack-c an
 
 **What gives a wrong `same` today.** shipm answers `same` for a change that rests on one of these:
 
-- what outside code is handed through a pointer: the bytes for `write`, the function for `qsort`, a text after its 16th character, the text of `die()`;
-- something past the bounds: a name of 8 characters or more (`strcmp(user, "maintainer")`), a test for `len > 64`, the thirtieth round of a loop;
-- a null pointer, a negative length, or two pointers to the same place;
+- the bytes outside code is handed through a pointer, as `write` is;
+- something past the bounds that no text, no function's name and no comparison with a written-out number shows: `len > LIMIT` where the constant of an `enum` changes, or `!(x ^ 1515870810)` in front of a loop of 100 rounds;
+- what a function does with a null pointer or a negative length, when both versions test for one: `return -1` that becomes `return 0` there. The report names the line;
+- two pointers to the same place;
 - a part of a line that no tried input reaches, such as one side of an `||`, or a check that was removed. At best the report names a line;
 - a declaration that changes while no function does: a function or a variable becomes `static`, a `typedef` loses its sign;
 - what only the optimizer acts on, such as an `int` written through a `float *`, or whether two arrays lie side by side;
 - a header that git tracks and the build changes (the committed one is read), or two committed headers that hold the same, of which `#import` skips one;
-- a file that the check finds where the build does not, or the other way round. Eight such ways are known, among them a path that climbs out of the checkout and back in (`#if __has_include("../../tree/src/a.c")`, since shipm's own checkout is always a folder named `tree`), a header beside the checkout or behind a link in a header folder, a project's own `ctype.h`, a committed precompiled header, and a copy of a header that keeps its time stamp;
-- a function the pull request defines under a name gcc calls by itself, such as `__popcountdi2` for `__builtin_popcountl`;
+- a file that the check finds where the build does not, or the other way round. Seven such ways are known, among them a header beside the checkout or behind a link in a header folder, a project's own `ctype.h`, a committed precompiled header, and a copy of a header that keeps its time stamp;
 - a variable that has the name of a constant of a 64-bit enumeration;
 - the order of writes that another thread can see.
 
@@ -293,7 +293,8 @@ Each way that was found and closed is a test: [`tests/attacks`](tests/attacks) h
 - a function that uses a vector, or computes with a bit-field wider than an `int`. None of 415 functions in libuv and c-ares lost its answer to the comparison of types;
 - a function whose result could depend on an order C leaves open, such as `size += count(&b)` where `count` is in another file and could change `size`. In 14 files of four C projects this was 15 of 534 functions;
 - a function that hands outside code a structure, a pointer to a pointer, as `strtol(s, &end, 10)` does, or more than 1,024 bytes to fill;
-- a function that calls something like `die("bad %d", x)`, or hands `printf` a pointer.
+- a function that calls something like `die("bad %d", x)`, or hands `printf` a pointer;
+- a function whose change is about what no input shows: only one version tests a pointer for NULL or a length for being negative, or the versions hold different texts of 8 characters or more, hand on different functions, or compare with different numbers past the bounds. Moving such a test into a helper counts too. Code like this that the change leaves alone costs nothing.
 
 These are `unknown` in any case:
 
@@ -344,7 +345,7 @@ shipm is at **milestone 2 of 9**.
 
 **What is left of milestone 2:**
 
-1. Close the known ways to a wrong `same`, [listed above](#limits), each with its test.
+1. Close the known ways to a wrong `same` that are left, [listed above](#limits), each with its test.
 2. Run the evaluation over every set and publish the numbers here, with a written look at each false alarm.
 3. Release v0.2.0: the program and its hash, the Action's workflow files at work on this repository, and pull requests that show the comment.
 

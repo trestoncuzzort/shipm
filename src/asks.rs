@@ -17,7 +17,7 @@
 //! folders are read as well, for their macros only.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use crate::flags::DIR_FLAGS;
 use crate::origin::Origins;
@@ -72,6 +72,11 @@ impl<'a> Folders<'a> {
         if relative.is_absolute() {
             return None;
         }
+        // `../../tree/a.h` leaves the tree and comes back by the name the
+        // folder has here.
+        if climbs_out(relative) {
+            return None;
+        }
         let (root, path) = (self.tree.canonicalize().ok()?, self.tree.join(relative).canonicalize().ok()?);
         let inside = path.strip_prefix(root).ok()?.to_path_buf();
         let is_git = inside.components().any(|part| part.as_os_str().eq_ignore_ascii_case(".git"));
@@ -86,6 +91,20 @@ impl<'a> Folders<'a> {
         let found = path.is_file() && self.system.iter().any(is_there);
         found.then(|| std::fs::read(&path).ok()).flatten().map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
     }
+}
+
+/// Whether `path`, relative to a folder, leaves that folder on the way.
+fn climbs_out(path: &Path) -> bool {
+    let mut depth = 0usize;
+    for part in path.components() {
+        match part {
+            Component::ParentDir if depth == 0 => return true,
+            Component::ParentDir => depth -= 1,
+            Component::Normal(_) => depth += 1,
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Why the preprocessed code may not be the code of a real build, or `None`.

@@ -1,0 +1,5 @@
+tries = "hands qsort another function, which is not compared"
+function = "f"
+outcome = ["unknown"]
+reason_has = "different functions"
+cflags = "-std=gnu11"

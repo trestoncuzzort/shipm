@@ -5,6 +5,7 @@ pub mod asks;
 pub mod attributes;
 pub mod audit;
 pub mod behind;
+pub mod blind;
 pub mod build;
 pub mod buildfiles;
 pub mod cbmc;
