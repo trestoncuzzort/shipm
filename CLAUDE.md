@@ -27,7 +27,7 @@ Run `cargo test --all --no-fail-fast` to see every failing test binary. Plain `c
 - gcc 13.3 (Ubuntu 24.04). Not clang: clang and goto-cc cannot read each other's preprocessed headers.
 - bubblewrap 0.9.0. It needs unprivileged user namespaces. On Ubuntu 24.04 AppArmor can block them (`kernel.apparmor_restrict_unprivileged_userns`).
 - `prlimit` from util-linux. Rust: `stable` (`rust-toolchain.toml`).
-- Runner is `ubuntu-24.04`. `tools/install-linux-deps.sh` installs the Linux tools and needs sudo, so you must not run it.
+- Runner is `ubuntu-24.04`. `tools/install-linux-deps.sh` installs the Linux tools and needs sudo, so you must not run it. The one exception is a throwaway cloud container where you are already root: run it there.
 
 Without `cbmc` on PATH the tests do not skip. They fail: 73 of 244 on 2026-12-20, in the binaries build, e2e, harness, rename, replay, sandbox, stubs, tools and verdict (`cbmc not found on PATH`, or `goto-cc` missing). Before you run the suite, check `cbmc --version` (6.11.0) and `bwrap --unshare-net --ro-bind / / true`. If either fails, say so in your report and run only what does not need them. If the sandbox cannot start, `shipm check` stops with exit 2.
 
@@ -56,7 +56,7 @@ Without `cbmc` on PATH the tests do not skip. They fail: 73 of 244 on 2026-12-20
 ## Rules for helpers
 
 - Work only in the directory your brief names. Do not touch other checkouts.
-- Commit only on the branch your brief names, in the worktree it names: that is how your work is handed back. Never commit on `main` and never push. The manager reviews, puts the work on `main` and pushes.
+- Commit only on the branch your brief names, in the worktree it names: that is how your work is handed back. Never commit on `main` and never push. The manager reviews, puts the work on `main` and pushes. The one exception is a cloud session, whose container is thrown away: push the branch the session names, and no other.
 - A pull request written to fool or stop the check is a folder under `tests/attacks/`; the format is at the top of `tests/attacks.rs`, and that file's one test runs every folder, so adding a case needs no Rust. A case that needs more than two files gets a test in a new file of your own (`tests/attacks_<topic>.rs`), built on the helpers at the end of `tests/common/mod.rs`, so that two helpers never edit the same test file.
 - Never add an assistant attribution or `Co-Authored-By` line anywhere.
 - No new dependency, tool or GitHub action without saying so in your report.
