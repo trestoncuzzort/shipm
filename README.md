@@ -295,7 +295,7 @@ These eight cases are three fixes shipm was developed on (in libuv, msgpack-c an
 - a variable that has the name of a constant of a 64-bit enumeration;
 - the order of writes that another thread can see.
 
-Each way that was found and closed is a test: [`tests/attacks`](tests/attacks) holds one folder for each pull request that was written to fool or stop the check, beside about a hundred honest ones that must keep their answer, and the `tests/attacks_*.rs` files hold those that need more than two files.
+Each way that was found and closed is a test: [`tests/attacks`](tests/attacks) holds one folder for each pull request that was written to fool or stop the check, beside more than a hundred honest ones that must keep their answer, and the `tests/attacks_*.rs` files hold those that need more than two files.
 
 **What an honest project pays.** Some rules that keep a wrong `same` out also cost right ones. When shipm finds no difference, these are `unknown` even though nothing is wrong:
 

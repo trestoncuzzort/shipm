@@ -57,7 +57,7 @@ Fixes go to `main` and the next release. There is no release yet.
 
 Each one is a test that CI runs. **Before** is shipm at commit `ab89d5d`, before the check was hardened: what the program did when the attack was tried against it, not run again since; a cell says so where it was not run. **Now** is what the test on `main` expects. Where it names more than one outcome, the test accepts each of them, and for an attack folder none of them may be `same`. A bold answer is wrong. Where both columns are right, the attack never worked and the test keeps it so.
 
-A test without a file is a folder in [`tests/attacks`](tests/attacks): 559 folders, of which 449 are attacks and 110 are honest code. The tables do not list every one. Later attacks are in that folder, in [`attacks_headers.rs`](tests/attacks_headers.rs) and [`attacks_memory.rs`](tests/attacks_memory.rs), and in the `tests/review_*.rs` files.
+A test without a file is a folder in [`tests/attacks`](tests/attacks): 656 folders, of which 519 are attacks and 137 are honest code. The tables do not list every one. Later attacks are in that folder, in [`attacks_headers.rs`](tests/attacks_headers.rs) and [`attacks_memory.rs`](tests/attacks_memory.rs), and in the `tests/review_*.rs` files.
 
 Rows marked **R** are findings of the project's own reviews. They were not an outside audit.
 
@@ -367,7 +367,7 @@ The hook configured by name is checked in git's own trace only, because a git th
 
 ### Honest code that looks like an attack
 
-110 folders hold ordinary code, most of them named `guard_...`: a log macro, an `assert`, a build date, `htons`, assembly elsewhere in the file, everyday attributes, bit-fields and enumerations, `static inline` helpers, a test of what `stat` wrote, a loop that copies, a plain refactor. They must keep their listed answer, so that a rule against an attack cannot make everything `unknown`. Some of those answers are `unknown`: a file whose constructor fills a table in more steps than the check unrolls, and a `main` that gains a `return`. Where both versions fail a check on some input, the right answer is `both_misbehave`.
+137 folders hold ordinary code, most of them named `guard_...`: a log macro, an `assert`, a build date, `htons`, assembly elsewhere in the file, everyday attributes, bit-fields and enumerations, `static inline` helpers, a test of what `stat` wrote, a loop that copies, a plain refactor. They must keep their listed answer, so that a rule against an attack cannot make everything `unknown`. Some of those answers are `unknown`: a file whose constructor fills a table in more steps than the check unrolls, and a `main` that gains a `return`. Where both versions fail a check on some input, the right answer is `both_misbehave`.
 
 ## What is still open
 
