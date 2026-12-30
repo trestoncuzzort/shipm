@@ -269,6 +269,8 @@ These eight cases are three fixes shipm was developed on (in libuv, msgpack-c an
 - The search stops at the first bound with a finding, so a loop that runs one step too far can show as `changed` and not as `new_crash`.
 - Two runs on the same commits write the same receipt, byte for byte, unless one comes near a time cap.
 
+[SECURITY.md](SECURITY.md) says what shipm defends and assumes, which attacks were tried, and how to report a hole privately.
+
 **What gives a wrong `same` today.** shipm answers `same` for a change that rests on one of these:
 
 - the bytes outside code is handed through a pointer, as `write` is;
@@ -355,7 +357,7 @@ shipm is at **milestone 2 of 9**.
 2. The defects above, each with the evaluation's numbers before and after.
 3. `-fwrapv`, applied to the model and to the replay.
 
-[docs/design.md](docs/design.md#milestones) has the longer plan.
+[docs/design.md](docs/design.md#milestones) has the longer plan, and [CHANGELOG.md](CHANGELOG.md) lists what changed since milestone 1.
 
 ## Building and testing
 
