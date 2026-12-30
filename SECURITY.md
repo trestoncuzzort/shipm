@@ -356,7 +356,7 @@ The hook configured by name is checked in git's own trace only, because a git th
 
 ### Honest code that looks like an attack
 
-105 folders hold ordinary code, most of them named `guard_...`: a log macro, an `assert`, a build date, `htons`, assembly elsewhere in the file, everyday attributes, bit-fields and enumerations, `static inline` helpers, a test of what `stat` wrote, a loop that copies, a plain refactor. They must keep their listed answer, so that a rule against an attack cannot make everything `unknown`. Some of those answers are `unknown`: a file whose constructor fills a table in more steps than the check unrolls, and a `main` that gains a `return`. Where both versions fail a check on some input, the right answer is `both_misbehave`.
+110 folders hold ordinary code, most of them named `guard_...`: a log macro, an `assert`, a build date, `htons`, assembly elsewhere in the file, everyday attributes, bit-fields and enumerations, `static inline` helpers, a test of what `stat` wrote, a loop that copies, a plain refactor. They must keep their listed answer, so that a rule against an attack cannot make everything `unknown`. Some of those answers are `unknown`: a file whose constructor fills a table in more steps than the check unrolls, and a `main` that gains a `return`. Where both versions fail a check on some input, the right answer is `both_misbehave`.
 
 ## What is still open
 
