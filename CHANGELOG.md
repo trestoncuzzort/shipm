@@ -46,6 +46,7 @@ What is on `main` since milestone 1, for 0.2.0. 0.2.0 is not released. It will b
 
 ### Fixed
 
+- A folder with a name too long for the file system ended shipm's checkout of a revision, so that the files after it were missing and a header of the same name elsewhere could be read in place of a changed one, with a wrong `same`.
 - A check that has not ended 60 seconds after its run cap is given up with a receipt, which names every changed `.c` file as not checked. No cap ended shipm's own reading of a file before.
 - Deep nesting, odd file names, symbolic links, Git LFS pointers and files git calls binary no longer stop the check or hide a change.
 - git starts no hook, filter, file system monitor or diff program from a pull request. It has a time cap and a memory cap, and a check it does not finish ends with exit code 2.

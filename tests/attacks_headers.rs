@@ -297,3 +297,23 @@ fn what_the_user_wrote_into_a_tracked_file() {
         assert!(!pr.wrote("hunter2"), "{name}");
     }
 }
+
+/// Attack: a folder that only git can hold, which sorts before the header the
+/// pull request changes. Without that header in shipm's checkout, another of
+/// its name in a later folder would be read for the new version too.
+#[test]
+fn a_folder_that_no_file_system_takes_before_a_changed_header() {
+    let code = "#include \"h.h\"\nint pick(int v)\n{\n  return v & MASK;\n}\n";
+    let fifteen = "#define MASK 15\n";
+    let pr = PullRequest::on(&[("src/a.c", code), ("zz/h.h", fifteen), ("last/h.h", fifteen)]);
+    pr.write("src/a.c", code.replace("v &", "(v) &"));
+    pr.write("zz/h.h", "#define MASK 31\n");
+    pr.commit();
+    let (blob, long) = (pr.git(&["rev-parse", "HEAD:src/a.c"]), "n".repeat(300));
+    pr.git(&["update-index", "--add", "--cacheinfo", &format!("100644,{blob},more/{long}/x.h")]);
+    pr.git(&["commit", "-q", "--amend", "-m", "x"]);
+    pr.git(&["tag", "new"]);
+    pr.git(&["checkout", "-q", "-f", "HEAD~1"]);
+    let pick = checked(&pr, "HEAD..new", "-Izz -Ilast");
+    assert_eq!(pick["outcome"], "changed", "{pick:#}");
+}

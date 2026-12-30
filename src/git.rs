@@ -60,6 +60,11 @@ const FALSE: (&str, &str) = ("SHIPM_GIT_FALSE", "false");
 /// files were changed. A file past it counts as changed.
 const COMPARED_BYTES: u64 = 64 << 20;
 
+/// The longest name of a file or folder a Linux file system takes, and the
+/// longest path, in bytes.
+const NAME_BYTES: usize = 255;
+const PATH_BYTES: usize = 4096;
+
 /// The run cap of `shipm check` when nobody names another.
 const DEFAULT_CAP: Duration = Duration::from_secs(600);
 
@@ -204,6 +209,27 @@ impl Git {
 
     fn text(&self, args: &[&str]) -> Result<String> {
         Ok(String::from_utf8_lossy(&self.bytes(args)?).into_owned())
+    }
+
+    /// Writes the files of the checked-out commit whose names a file system
+    /// takes, when it holds one that does not. `git reset` ends at a folder
+    /// with such a name and writes none of the files after it.
+    fn write_what_fits(&self) -> Result<()> {
+        let listed = self.bytes(&["ls-tree", "-r", "-z", "--name-only", "--full-tree", "HEAD"])?;
+        let fits = |path: &[u8]| path.len() < PATH_BYTES && path.split(|b| *b == b'/').all(|n| n.len() <= NAME_BYTES);
+        let paths = listed.split(|b| *b == 0).filter(|path| !path.is_empty());
+        if paths.clone().all(fits) {
+            return Ok(());
+        }
+        let mut list = tempfile::tempfile().context("making a list of files")?;
+        for path in paths.filter(|path| fits(path)) {
+            list.write_all(path)?;
+            list.write_all(&[0])?;
+        }
+        list.rewind()?;
+        self.bytes(&["read-tree", "HEAD"])?;
+        self.run(&["checkout-index", "--force", "-z", "--stdin"], None, list.into())?;
+        Ok(())
     }
 }
 
@@ -535,8 +561,8 @@ impl Repo {
 
     /// A detached checkout of `rev` in a temporary directory, with no filter
     /// run. A file the disk does not take (a name longer than a file name may
-    /// be) is left out and the others are there: what needs it then fails by
-    /// itself, and says so.
+    /// be, of the file or of a folder on the way) is left out and the others
+    /// are there: what needs it then fails by itself, and says so.
     pub fn worktree(&self, rev: &str) -> Result<TempWorktree> {
         let dir = tools::folder(tempfile::Builder::new().prefix("shipm-wt-"))?;
         let path = dir.path().join("tree");
@@ -547,8 +573,10 @@ impl Repo {
         let tree = TempWorktree { repo: git, path, _dir: dir };
         // Asked again there: a configuration can include a file for some
         // folders only.
-        if let Err(e) = Git::at(&tree.path, &self.git.clock, LEAST)?.text(&["reset", "--hard", "--quiet"]) {
+        let there = Git::at(&tree.path, &self.git.clock, LEAST)?;
+        if let Err(e) = there.text(&["reset", "--hard", "--quiet"]) {
             self.finished()?;
+            there.write_what_fits().with_context(|| format!("checking out {rev}"))?;
             // git goes on past a file it cannot write and fails at the end.
             // With nothing written, the checkout itself is what failed.
             let wrote = fs::read_dir(&tree.path)?.flatten().any(|f| f.file_name() != ".git");
