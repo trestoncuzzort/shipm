@@ -17,6 +17,12 @@
 //! it runs or reads: its own, a helper's, an entry of a table. A change that
 //! no such line shows (a macro, a type, a header) leaves the answer open, and
 //! then none is given: an empty list would say that every line was reached.
+//!
+//! The same run gives the inputs on which both versions then run as real
+//! programs (see [`crate::verdict::try_out`]): one for each question answered
+//! yes. For that it asks about more than the changed lines: about every place
+//! of either version's code where the way there parts, and about the kinds of
+//! value each input can have.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
@@ -29,8 +35,9 @@ use crate::cbmc::{CbmcResult, Status};
 use crate::cfuncs::{file_scope_items, function_name, parse};
 use crate::changed::is_file;
 use crate::ctypes::{Kind, Typedefs};
-use crate::model::{FileChange, LineRange};
-use crate::names::{Tag, NEW_SUFFIX};
+use crate::harness::Input;
+use crate::model::{FileChange, InputValue, LineRange};
+use crate::names::{Tag, NEW_SUFFIX, OLD_SUFFIX};
 use crate::origin::Origins;
 use crate::parsed::ParsedUnit;
 use crate::probe::{each_node, tokens};
@@ -349,17 +356,40 @@ pub const COMPARED: &str = "shipm_compared";
 /// call that does not return.
 pub const ENDED: &str = "shipm_ended";
 
-/// What the model checker is asked about one function's changed lines.
+/// What the model checker is asked about one function.
 pub struct Questions {
-    /// The new unit with the marks in it, whose names carry the check's tag:
-    /// the code under check must not set one.
+    /// The new and the old unit with the marks in them, whose names carry the
+    /// check's tag: the code under check must not set one.
     pub unit: String,
-    /// The functions that ask, for after the unit. Generated text, which has
-    /// yet to get the tag.
+    pub old_unit: String,
+    /// The functions that ask, for after the new unit; the statements that
+    /// look at the inputs, for before the runs; and what goes after the
+    /// stand-ins. Generated text, which has yet to get the tag.
     pub asks: String,
+    pub before: String,
+    pub after: String,
     /// `None` when the lines cannot be asked about.
     lines: Option<Vec<Line>>,
+    /// The checks whose inputs are run, the ones that matter most first.
+    wanted: Vec<String>,
 }
+
+/// One version's side of the questions.
+pub struct Version<'a> {
+    /// The unit in the model.
+    pub unit: &'a str,
+    pub origins: &'a Origins,
+    /// The functions the compared one can run, by their names in the source.
+    pub functions: &'a BTreeSet<String>,
+}
+
+/// The most places, and the most kinds of value, that inputs are asked for.
+const PLACES_ASKED: usize = 48;
+const VALUES_ASKED: usize = 40;
+
+/// The most inputs that both versions run on as real programs; the receipt's
+/// `limits` name the number.
+pub const INPUTS_RUN: usize = 64;
 
 /// A changed line and the marks that say whether it is reached.
 struct Line {
@@ -392,6 +422,8 @@ struct Marked<'t, 'a> {
     marks: Vec<Mark>,
     /// The tokens of each function read so far, by where it starts.
     bodies: HashMap<usize, Vec<Token>>,
+    /// The marks where the way through these functions parts.
+    places: HashMap<usize, Vec<usize>>,
     tables: Vec<Table>,
 }
 
@@ -405,20 +437,42 @@ struct Read {
     index: Option<Range<usize>>,
 }
 
-impl<'t> Marked<'t, '_> {
+impl<'t, 'a> Marked<'t, 'a> {
+    fn read(version: &Version<'a>, tree: &'t Tree, path: &'a str, suffix: String) -> Marked<'t, 'a> {
+        let Version { unit, origins, .. } = *version;
+        let (marks, bodies, places, tables) = Default::default();
+        Marked { unit, origins, path, suffix, tree, marks, bodies, places, tables }
+    }
+
     /// The line of the source that a line of the unit comes from.
     fn source_line(&self, line: u32) -> Option<u32> {
         self.origins.at(line).filter(|(file, _)| is_file(file, self.path)).map(|(_, line)| line)
     }
 
     fn body(&mut self, def: Node<'t>) -> &[Token] {
-        let Marked { marks, bodies, unit, .. } = self;
+        let Marked { marks, bodies, places, unit, .. } = self;
         bodies.entry(def.start_byte()).or_insert_with(|| {
             let mut body = Body::read(def, unit);
             body.tokens.iter_mut().for_each(|t| t.mark += marks.len());
+            places.insert(def.start_byte(), body.places.iter().map(|k| k + marks.len()).collect());
             marks.append(&mut body.marks);
             body.tokens
         })
+    }
+
+    /// The places of `functions`, those of `first` before the others'.
+    fn places(&mut self, first: &str, functions: &BTreeSet<String>) -> Vec<usize> {
+        let others = functions.iter().map(String::as_str).filter(|f| *f != first);
+        let mut places = Vec::new();
+        for name in std::iter::once(first).chain(others) {
+            if let Some(def) = self.definition(&format!("{name}{}", self.suffix)) {
+                if def.kind() == "function_definition" {
+                    self.body(def);
+                    places.extend(&self.places[&def.start_byte()]);
+                }
+            }
+        }
+        places
     }
 
     /// The only definition of `name`; `None` too when it did not read as C,
@@ -603,79 +657,90 @@ fn is_constant(statement: Node) -> bool {
 }
 
 impl Questions {
+    /// The questions about `name`: what `asked` holds, lines of the file
+    /// `path`; the places of both versions' code; and the values of `inputs`
+    /// and of the stand-ins for `answers`. The functions of the new unit have
+    /// [`NEW_SUFFIX`] on their names, and those of the old one [`OLD_SUFFIX`].
+    pub fn new(
+        name: &str,
+        versions: [&Version; 2],
+        path: &str,
+        asked: Option<&Asked>,
+        (inputs, answers): (&[Input], &[String]),
+        tag: &Tag,
+    ) -> Result<Questions> {
+        let [old, new] = versions;
+        let trees = [parse(old.unit)?, parse(new.unit)?];
+        let mut was = Marked::read(old, &trees[0], path, tag.apply(OLD_SUFFIX));
+        let mut is = Marked::read(new, &trees[1], path, tag.apply(NEW_SUFFIX));
+        let lines = asked.and_then(|asked| {
+            let mut lines = Vec::new();
+            for part in &asked.parts {
+                lines.extend(match &part.variable {
+                    Some(variable) => is.variable(part, variable, &asked.functions)?,
+                    None => is.function(part)?,
+                });
+            }
+            Some(lines)
+        });
+        if lines.is_none() {
+            // Whatever was found before the line that cannot be asked about.
+            is.tables.clear();
+        }
+        let of_line = |l: &Line| l.needs.iter().flatten().chain(&l.doubt).copied().collect::<Vec<_>>();
+        let of_lines: Vec<usize> = lines.iter().flatten().flat_map(of_line).collect();
+
+        // The new version's places first: most of the old one's are the same.
+        let (is_at, was_at) = (is.places(name, new.functions), was.places(name, old.functions));
+        let mut places: Vec<(bool, usize)> = Vec::new();
+        for k in 0..is_at.len().max(was_at.len()) {
+            places.extend(is_at.get(k).map(|mark| (true, *mark)));
+            places.extend(was_at.get(k).map(|mark| (false, *mark)));
+        }
+        places.truncate(PLACES_ASKED);
+        let used = |new: bool| places.iter().filter(move |(of_new, _)| *of_new == new).map(|(_, mark)| *mark);
+        let is_used: BTreeSet<usize> = of_lines.iter().copied().chain(used(true)).collect();
+        let was_used: BTreeSet<usize> = used(false).collect();
+
+        let values = Values::of(inputs, answers);
+        let mut wanted = vec!["shipm.compared".to_string()];
+        wanted.extend(of_lines.iter().map(|k| format!("shipm.mark.{k}")));
+        wanted.extend(values.checks().take(KINDS));
+        wanted.extend(places.iter().map(|(new, k)| format!("shipm.mark.{}{k}", if *new { "" } else { OF_OLD })));
+        wanted.extend(values.checks().skip(KINDS));
+        wanted.push("shipm.ended".into());
+        Ok(Questions {
+            unit: written(new.unit, &is.marks, &is.tables, &is_used, "", tag),
+            old_unit: written(old.unit, &was.marks, &[], &was_used, OF_OLD, tag),
+            asks: format!("{}{}", asks(&is_used, &was_used), values.declared),
+            before: values.before,
+            after: values.after,
+            lines,
+            wanted,
+        })
+    }
+
+    /// Only whether an input reaches the comparison, and with which values:
+    /// for units that marks cannot go into.
+    pub fn plain([old, new]: [&str; 2], (inputs, answers): (&[Input], &[String])) -> Questions {
+        let values = Values::of(inputs, answers);
+        let mut wanted = vec!["shipm.compared".to_string()];
+        wanted.extend(values.checks());
+        wanted.push("shipm.ended".into());
+        Questions {
+            unit: new.to_string(),
+            old_unit: old.to_string(),
+            asks: format!("{}{}", asks(&BTreeSet::new(), &BTreeSet::new()), values.declared),
+            before: values.before,
+            after: values.after,
+            lines: None,
+            wanted,
+        }
+    }
+
     /// Only whether an input reaches the comparison.
     pub fn none(unit: &str) -> Questions {
-        Questions { unit: unit.to_string(), asks: asks(&BTreeSet::new()), lines: None }
-    }
-
-    /// The questions about what `asked` holds, lines of the file `path`, in
-    /// `unit`, whose lines are those of `origins` and whose functions have
-    /// [`NEW_SUFFIX`] on their names.
-    pub fn new(unit: &str, origins: &Origins, path: &str, asked: &Asked, tag: &Tag) -> Result<Questions> {
-        let tree = parse(unit)?;
-        let (marks, bodies, tables) = Default::default();
-        let suffix = tag.apply(NEW_SUFFIX);
-        let mut marked = Marked { unit, origins, path, suffix, tree: &tree, marks, bodies, tables };
-        let mut lines = Vec::new();
-        for part in &asked.parts {
-            let found = match &part.variable {
-                Some(variable) => marked.variable(part, variable, &asked.functions),
-                None => marked.function(part),
-            };
-            let Some(found) = found else { return Ok(Questions::none(unit)) };
-            lines.extend(found);
-        }
-        Ok(Questions::write(unit, &marked.marks, &marked.tables, lines, tag))
-    }
-
-    fn write(unit: &str, marks: &[Mark], tables: &[Table], lines: Vec<Line>, tag: &Tag) -> Questions {
-        let of_line = |l: &Line| l.needs.iter().flatten().chain(&l.doubt).copied().collect::<Vec<_>>();
-        let used: BTreeSet<usize> = lines.iter().flat_map(of_line).collect();
-        let mut edits: Vec<(usize, i64, String)> = Vec::new();
-        let mut declared = String::new();
-        for &k in &used {
-            let name = tag.apply(&format!("shipm_mark_{k}"));
-            let _ = write!(declared, "unsigned char {name}; ");
-            // At one place, what closes comes before what opens, and the
-            // inner of two closes first and opens last.
-            let order = k as i64 + 1;
-            let mut around = |at: &Range<usize>, before: String, after: &str| {
-                edits.push((at.start, order, before));
-                edits.push((at.end, -order, after.replace("MARK", &name)));
-            };
-            match &marks[k] {
-                Mark::Before(at) => edits.push((*at, order, format!(" {name} = 1; "))),
-                Mark::Block(at) => around(at, format!("{{ {name} = 1; "), " }"),
-                Mark::Operand(at) => around(at, format!("({name} = 1, "), ")"),
-                Mark::Branch(at, true) => around(at, "(".into(), " ? (MARK = 1, 1) : 0)"),
-                Mark::Branch(at, false) => around(at, "(".into(), " ? 1 : (MARK = 1, 0))"),
-                // Set where the table is read.
-                Mark::Entry => {}
-            }
-        }
-        for (i, Table { indexes, entries }) in tables.iter().enumerate() {
-            let function = tag.apply(&format!("shipm_index_{i}"));
-            let _ = write!(declared, "static long long {function}(long long at) {{ ");
-            for (place, k) in entries {
-                let _ = write!(declared, "if (at == {place}) {} = 1; ", tag.apply(&format!("shipm_mark_{k}")));
-            }
-            declared.push_str("return at; } ");
-            // Around every mark in the index.
-            for at in indexes {
-                edits.push((at.start, 0, format!("{function}(")));
-                edits.push((at.end, 0, ")".into()));
-            }
-        }
-        edits.sort();
-        let mut text = declared;
-        let mut last = 0;
-        for (at, _, insert) in edits {
-            text.push_str(&unit[last..at]);
-            text.push_str(&insert);
-            last = at;
-        }
-        text.push_str(&unit[last..]);
-        Questions { unit: text, asks: asks(&used), lines: Some(lines) }
+        Questions::plain(["", unit], (&[], &[]))
     }
 
     /// What the model checker answered; `None` when it did not finish.
@@ -707,7 +772,20 @@ impl Questions {
             }
             Some(unreached.into_iter().collect())
         });
+        let by_check: HashMap<&str, &Vec<InputValue>> = found
+            .properties
+            .iter()
+            .filter(|p| p.status == Status::Failure)
+            .map(|p| (p.description.as_str(), &p.inputs))
+            .collect();
+        let mut inputs: Vec<Vec<InputValue>> = Vec::new();
+        for input in self.wanted.iter().filter_map(|check| by_check.get(check.as_str())) {
+            if inputs.len() < INPUTS_RUN && !inputs.contains(input) {
+                inputs.push((*input).clone());
+            }
+        }
         Some(Answer {
+            inputs,
             compared: asked("shipm.compared")?,
             // Nothing asks where no run can end that way.
             ended: asked("shipm.ended").unwrap_or(false),
@@ -716,20 +794,166 @@ impl Questions {
     }
 }
 
-/// The functions that ask about the marks in `used`.
-fn asks(used: &BTreeSet<usize>) -> String {
-    let mut s = String::from("\nvoid shipm_ask_marks(void)\n{\n");
-    for k in used {
-        let _ = writeln!(s, "  __CPROVER_assert(!shipm_mark_{k}, \"shipm.mark.{k}\");");
+/// `unit` with the marks in `used` in it. `of` is in the name of each.
+fn written(unit: &str, marks: &[Mark], tables: &[Table], used: &BTreeSet<usize>, of: &str, tag: &Tag) -> String {
+    let mut edits: Vec<(usize, i64, String)> = Vec::new();
+    let mut declared = String::new();
+    for &k in used {
+        let name = tag.apply(&format!("shipm_mark_{of}{k}"));
+        let _ = write!(declared, "unsigned char {name}; ");
+        // At one place, what closes comes before what opens, and the
+        // inner of two closes first and opens last.
+        let order = k as i64 + 1;
+        let mut around = |at: &Range<usize>, before: String, after: &str| {
+            edits.push((at.start, order, before));
+            edits.push((at.end, -order, after.replace("MARK", &name)));
+        };
+        match &marks[k] {
+            Mark::Before(at) => edits.push((*at, order, format!(" {name} = 1; "))),
+            Mark::Block(at) => around(at, format!("{{ {name} = 1; "), " }"),
+            Mark::Operand(at) => around(at, format!("({name} = 1, "), ")"),
+            Mark::Branch(at, true) => around(at, "(".into(), " ? (MARK = 1, 1) : 0)"),
+            Mark::Branch(at, false) => around(at, "(".into(), " ? 1 : (MARK = 1, 0))"),
+            // Set where the table is read.
+            Mark::Entry => {}
+        }
+    }
+    for (i, Table { indexes, entries }) in tables.iter().enumerate() {
+        let function = tag.apply(&format!("shipm_index_{i}"));
+        let _ = write!(declared, "static long long {function}(long long at) {{ ");
+        for (place, k) in entries {
+            let _ = write!(declared, "if (at == {place}) {} = 1; ", tag.apply(&format!("shipm_mark_{of}{k}")));
+        }
+        declared.push_str("return at; } ");
+        // Around every mark in the index.
+        for at in indexes {
+            edits.push((at.start, 0, format!("{function}(")));
+            edits.push((at.end, 0, ")".into()));
+        }
+    }
+    edits.sort();
+    let mut text = declared;
+    let mut last = 0;
+    for (at, _, insert) in edits {
+        text.push_str(&unit[last..at]);
+        text.push_str(&insert);
+        last = at;
+    }
+    text.push_str(&unit[last..]);
+    text
+}
+
+/// What stands before the number of a mark of the old version's.
+const OF_OLD: &str = "old_";
+
+/// The functions that ask about the marks in the new and in the old unit.
+fn asks(used: &BTreeSet<usize>, old: &BTreeSet<usize>) -> String {
+    let mut s = String::from("\nvoid shipm_ask_values(void);\n");
+    for k in old {
+        let _ = writeln!(s, "extern unsigned char shipm_mark_{OF_OLD}{k};");
+    }
+    s.push_str("void shipm_ask_marks(void)\n{\n");
+    let marks = used.iter().map(|k| k.to_string()).chain(old.iter().map(|k| format!("{OF_OLD}{k}")));
+    for mark in marks {
+        let _ = writeln!(s, "  __CPROVER_assert(!shipm_mark_{mark}, \"shipm.mark.{mark}\");");
     }
     s.push_str("}\n");
+    // Every input has to be in some question: one that is in none is not in
+    // the answers either.
     for (function, place) in [(COMPARED, "compared"), (ENDED, "ended")] {
         let _ = write!(
             s,
-            "\nvoid {function}(void)\n{{\n  __CPROVER_assert(0, \"shipm.{place}\");\n  shipm_ask_marks();\n}}\n"
+            "\nvoid {function}(void)\n{{\n  __CPROVER_assert(0, \"shipm.{place}\");\n  shipm_ask_marks();\n  \
+             shipm_ask_values();\n}}\n"
         );
     }
     s
+}
+
+/// How many kinds of value [`kinds`] has.
+const KINDS: usize = 5;
+
+/// The kinds of value that inputs are asked for, each as a condition on the
+/// bytes of the object `at`. A type that the model checker takes for a wider,
+/// a narrower or a signed one, or a table it fills another way, shows on some
+/// of these, and on no input that is all zeros.
+fn kinds(at: &str) -> [String; KINDS] {
+    let last = format!("((const unsigned char *)&{at})[sizeof({at}) - 1]");
+    // The lowest byte is the first one; past the last, 0.
+    let byte =
+        |k: usize| format!("(sizeof({at}) > {k} ? ((const unsigned char *)&{at})[sizeof({at}) > {k} ? {k} : 0] : 0)");
+    let [b0, b1, b2, b3, b4, b5, b6, b7] = [0, 1, 2, 3, 4, 5, 6, 7].map(byte);
+    [
+        // Odd, and more than 1: an index past a table's first entries.
+        format!("({b0} & 3) == 3"),
+        // Negative, or past what the signed type holds.
+        format!("({last} & 0x80) != 0"),
+        // More than 32 bits hold.
+        format!("{b4} != 0 && ({last} & 0x80) == 0"),
+        // A small letter, and as a number a small one: a size that can be
+        // had.
+        format!("{b0} >= 'a' && {b0} <= 'z' && ({b1} | {b2} | {b3} | {b4} | {b5} | {b6} | {b7}) == 0"),
+        // Every byte another one.
+        format!(
+            "{b0} == 0xef && (sizeof({at}) < 2 || {b1} == 0xcd) && \
+             (sizeof({at}) < 4 || ({b2} == 0xab && {b3} == 0x49))"
+        ),
+    ]
+}
+
+/// The questions about the inputs' values.
+struct Values {
+    /// For after the marks' questions, before the runs, and after the
+    /// stand-ins.
+    declared: String,
+    before: String,
+    after: String,
+    count: usize,
+}
+
+impl Values {
+    /// Of each kind first every input at once, then one input at a time.
+    fn of(inputs: &[Input], answers: &[String]) -> Values {
+        // What the harness holds is looked at before the runs, which write to
+        // the buffers. An answer is where its stand-in keeps it, and stays.
+        let of_input: Vec<Vec<[String; KINDS]>> =
+            inputs.iter().map(|i| i.elements.iter().map(|at| kinds(at)).collect()).collect();
+        let of_answer: Vec<[String; KINDS]> = answers.iter().map(|f| kinds(&format!("shipm_ret_{f}[0]"))).collect();
+        let all = |of: Vec<&String>| match of.is_empty() {
+            true => "1".to_string(),
+            false => of.into_iter().map(|holds| format!("({holds})")).collect::<Vec<_>>().join(" && "),
+        };
+        let mut conditions: Vec<(String, String)> = Vec::new();
+        if !inputs.is_empty() || !answers.is_empty() {
+            for kind in 0..KINDS {
+                let every = of_input.iter().flatten().map(|of| &of[kind]).collect();
+                conditions.push((all(every), all(of_answer.iter().map(|of| &of[kind]).collect())));
+            }
+        }
+        for kind in 0..KINDS {
+            let first = of_input.iter().filter_map(|elements| elements.first());
+            conditions.extend(first.map(|of| (of[kind].clone(), "1".to_string())));
+            conditions.extend(of_answer.iter().map(|of| ("1".to_string(), of[kind].clone())));
+        }
+        // With one input, "every input" is that one.
+        let mut seen = BTreeSet::new();
+        conditions.retain(|condition| seen.insert(condition.clone()));
+        conditions.truncate(VALUES_ASKED);
+        let mut values =
+            Values { declared: String::new(), before: String::new(), after: String::new(), count: conditions.len() };
+        values.after.push_str("\nvoid shipm_ask_values(void)\n{\n");
+        for (k, (before, after)) in conditions.iter().enumerate() {
+            let _ = writeln!(values.declared, "unsigned char shipm_is_{k};");
+            let _ = writeln!(values.before, "  shipm_is_{k} = {before};");
+            let _ = writeln!(values.after, "  __CPROVER_assert(!(shipm_is_{k} && ({after})), \"shipm.value.{k}\");");
+        }
+        values.after.push_str("}\n");
+        values
+    }
+
+    fn checks(&self) -> impl Iterator<Item = String> {
+        (0..self.count).map(|k| format!("shipm.value.{k}"))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -742,6 +966,16 @@ pub struct Answer {
     /// The changed lines no input reaches, sorted; `None` when that is not
     /// known.
     pub unreached: Option<Vec<u32>>,
+    /// Inputs that go through the code to the comparison or to such an end,
+    /// each another one: at most [`INPUTS_RUN`].
+    pub inputs: Vec<Vec<InputValue>>,
+}
+
+impl Answer {
+    /// Nothing is left that a run with more freedom could still reach.
+    pub fn reached_all(&self) -> bool {
+        self.compared && !self.unreached.as_ref().is_some_and(|lines| !lines.is_empty())
+    }
 }
 
 /// How a mark is set, by byte positions in the unit.
@@ -793,13 +1027,17 @@ enum Place {
 struct Body {
     marks: Vec<Mark>,
     tokens: Vec<Token>,
+    /// The marks that are not reached whenever the one before them is.
+    places: Vec<usize>,
 }
 
 impl Body {
     fn read(def: Node, src: &str) -> Body {
         // Mark 0 is the function's own: set when it is entered.
         let entry = def.child_by_field_name("body").map_or(def.end_byte(), |b| b.start_byte() + 1);
-        let mut body = Body { marks: vec![Mark::Before(entry)], tokens: Vec::new() };
+        let mut body = Body { marks: vec![Mark::Before(entry)], tokens: Vec::new(), places: vec![0] };
+        // Statements that run whenever the one before them has.
+        let mut goes_on: BTreeSet<usize> = BTreeSet::new();
         // Each node with the mark it is under, where it stands, and whether
         // an assignment may be written into an expression there.
         let mut todo = vec![(def, 0, Place::Inside, false)];
@@ -824,6 +1062,9 @@ impl Body {
                         (_, _, Place::List) => Mark::Before(node.start_byte()),
                         _ => Mark::Block(node.byte_range()),
                     });
+                    if !goes_on.contains(&node.id()) {
+                        body.places.push(mark);
+                    }
                 }
             } else {
                 free &= holds_expressions(node, src);
@@ -839,6 +1080,7 @@ impl Body {
                             "declaration" => Mark::Before(child.start_byte()),
                             _ => Mark::Block(child.byte_range()),
                         });
+                        body.places.push(mark);
                     }
                 }
                 "do_statement" => {
@@ -856,14 +1098,18 @@ impl Body {
                 "binary_expression" if free => {
                     let lazy = field("operator").is_some_and(|o| matches!(o.kind(), "&&" | "||"));
                     if let Some(right) = field("right").filter(|_| lazy) {
-                        marked.insert(right.id(), body.mark(Mark::Operand(right.byte_range())));
+                        let own = body.mark(Mark::Operand(right.byte_range()));
+                        body.places.push(own);
+                        marked.insert(right.id(), own);
                     }
                 }
                 "conditional_expression" if free => {
                     let parts = (field("condition"), field("consequence"), field("alternative"));
                     if let (Some(condition), Some(yes), Some(no)) = parts {
                         for (branch, when) in [(yes, true), (no, false)] {
-                            marked.insert(branch.id(), body.mark(Mark::Branch(condition.byte_range(), when)));
+                            let own = body.mark(Mark::Branch(condition.byte_range(), when));
+                            body.places.push(own);
+                            marked.insert(branch.id(), own);
                         }
                     }
                 }
@@ -879,6 +1125,16 @@ impl Body {
                     _ if ones.contains(&Some(*child)) && kind != "switch_statement" => Place::Single,
                     _ => Place::Inside,
                 };
+                let before = children[..i].iter().rev().find(|c| c.kind() != "comment");
+                let is_straight = |c: &Node| matches!(c.kind(), "expression_statement" | "declaration");
+                // The function's mark, or the `case`'s, is that of its first one.
+                let is_marked = |c: &Node| match c.kind() {
+                    "{" => node.parent().is_some_and(|p| p.id() == def.id()),
+                    kind => kind == ":",
+                };
+                if before.is_some_and(|c| is_straight(c) || is_marked(c)) {
+                    goes_on.insert(child.id());
+                }
                 todo.push((*child, marked.get(&child.id()).copied().unwrap_or(mark), place, free));
             }
         }

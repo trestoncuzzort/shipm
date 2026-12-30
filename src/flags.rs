@@ -190,6 +190,13 @@ impl Flags {
         }
     }
 
+    /// The flags among those applied that say which C this is, for a text
+    /// that is preprocessed already.
+    pub fn dialect(&self) -> Vec<String> {
+        let says = |f: &&String| f.starts_with("-std=") || matches!(f.as_str(), "-ansi" | "-m64" | "-pthread");
+        self.applied.iter().filter(says).cloned().collect()
+    }
+
     /// Whether the language is ISO C and not gcc's dialect of it.
     pub fn iso_c(&self) -> bool {
         let last = self.applied.iter().rfind(|f| f.starts_with("-std=") || *f == "-ansi");

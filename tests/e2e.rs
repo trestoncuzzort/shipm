@@ -390,7 +390,8 @@ fn users_of_a_changed_initialiser_are_compared() {
     assert_eq!(outcomes(dir.path(), 3), pairs(&[("clamp", "changed"), ("small", "same")]));
     assert_eq!(reason_of(dir.path(), "small"), "uses LIMIT, which changed");
     let report = fs::read_to_string(dir.path().join("out/report.md")).unwrap();
-    assert!(report.contains("- `small` in `src/case.c` (uses `LIMIT`, which changed)"), "{report}");
+    let small = "- `small` in `src/case.c` (both versions ran on 1 input, uses `LIMIT`, which changed)";
+    assert!(report.contains(small), "{report}");
 
     let users = "int step(int i)\n{\n  return steps[i & 3];\n}\nint first(void)\n{\n  return steps[0];\n}\n";
     let dir =

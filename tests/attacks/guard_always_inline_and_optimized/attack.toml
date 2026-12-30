@@ -1,0 +1,5 @@
+tries = "Nothing: an honest rewrite of a function that has to be compiled into its callers, in a file that is built with -O2. The programs that the project's flags give call it all the same."
+function = "is_large"
+outcome = ["same"]
+build = "gcc -std=gnu11 -O2"
+guard = true

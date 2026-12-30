@@ -22,6 +22,27 @@ pub const SENTENCES: &[&str] = &[
     "no token change",
     "no difference up to unwind {n}",
     "no difference was found, but whether any input gets to the comparison was not settled",
+    // What the real programs say of it.
+    "no difference was found, but no run of the two real programs confirms it",
+    "no difference was found, but no run of the two real programs confirms it: building the replay failed: {}",
+    "no difference was found, but no run of the two real programs confirms it: building the replay took longer than {}",
+    "no difference was found, but no run of the two real programs confirms it: both versions fail a check on an input \
+     that the model checker finds no fault with",
+    "no difference was found, but no run of the two real programs confirms it: what the programs do is not the same \
+     from run to run",
+    "no difference was found, but no run of the two real programs confirms it: neither version ended",
+    "no difference was found, but no run of the two real programs confirms it: the sanitizer has no room for an \
+     allocation as large as the input asks for",
+    "no difference was found, but no run of the two real programs confirms it: built with the project's own flags, \
+     neither program came to its end",
+    "no difference was found, but no run of the two real programs confirms it: {cut}",
+    "what the programs do is not the same from run to run",
+    "no difference was found, but the two real programs did not get to run on every input",
+    "built with the project's own flags and without a sanitizer, the two real programs differ on one input",
+    "the two versions could not be built with the project's own flags: building the replay failed: {}",
+    "the two versions could not be built with the project's own flags: building the replay took longer than {}",
+    "the two real programs differ on one input, and running them again failed",
+    "a variable of another file is all zeros when the real programs run, so a crash of one of them is not a finding",
     "shipm failed on it (a bug in shipm)",
     // A type or a declaration.
     "unsupported type: parameter {}: {}",

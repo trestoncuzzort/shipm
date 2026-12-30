@@ -22,9 +22,10 @@
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Result};
 use serde_json::{Map, Value};
@@ -42,6 +43,9 @@ use crate::tools::{self, Toolchain};
 /// `main`, and what the generated text calls: a unit of its own in each
 /// program.
 const RUNTIME_C: &str = include_str!("replay_runtime.c");
+
+/// What comes first in a program for [`Memory::Other`].
+const MOVES_C: &str = include_str!("replay_moves.c");
 
 /// One of the two versions of a changed function.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -130,6 +134,16 @@ impl ReplayRun {
     /// program would never end; this is what was measured.
     pub fn never_ended(&self) -> bool {
         matches!(self.end, End::TimedOut(ran) if ran >= HANG_AFTER)
+    }
+
+    /// It had less than [`HANG_AFTER`], or did not get to the function in
+    /// that: what it would have done is a question of time.
+    pub fn is_late(&self) -> bool {
+        match &self.end {
+            End::TimedOut(_) => !self.never_ended(),
+            End::Cut(why) => why.starts_with(NOT_CALLED),
+            _ => false,
+        }
     }
 
     /// The run with the place of a crash in the project's own files: line 12
@@ -286,16 +300,73 @@ fn calls_differ(was: &[Call], is: &[Call]) -> Difference {
 /// neither version made.
 const FILL_LOCALS: &str = "-ftrivial-auto-var-init=pattern";
 
+/// What a program finds in memory that nothing in it set (the rest of the
+/// stack, a fresh allocation) and where its variables stand. Both are the
+/// same in each run of one program, but the old and the new version are two
+/// programs. A difference that only comes from there is none that the change
+/// makes, and in one of the programs for [`Memory::Other`] it is gone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Memory {
+    Usual,
+    /// The usual one, for the runs behind a `same`: without the sanitizer's
+    /// check for alignment. The model checker has no such check, and the
+    /// machine reads the value all the same.
+    Unaligned,
+    /// The same with other bytes, and [`LAYOUTS`] programs of each version,
+    /// in which everything stands somewhere else (see `replay_moves.c`).
+    Other,
+    /// What the program finds when it is built with the project's own flags
+    /// and no sanitizer. The optimizer takes promises for granted that the
+    /// code may not keep (`restrict`, no `int` behind a `float *`), and two
+    /// arrays stand side by side, where a sanitizer leaves a gap.
+    AsBuilt,
+}
+
+/// In how many ways the programs for [`Memory::Other`] are laid out.
+pub const LAYOUTS: usize = 7;
+
+/// Compiles a unit and the runtime once and links them in each layout. Its
+/// arguments are the unit and the compiler with its flags.
+const LINK_LAYOUTS: &str = "set -e; unit=$1; shift; \
+     \"$@\" -c -x cpp-output \"$unit\" -o unit.o; \"$@\" -c -x c replay_runtime.c -o runtime.o; \
+     for k in 0 1 2 3 4 5 6; do \
+     \"$@\" -DMOVE=$((1 << k)) -x c replay_moves.c -x none unit.o runtime.o -o replay-$k; done";
+
+/// Compiles a unit for [`Memory::AsBuilt`]. Its arguments are the unit, the
+/// compiler and the project's flags. The runtime is not the project's code. A
+/// call to outside code stays the call that is written, as in every replay.
+const LINK_AS_BUILT: &str = "set -e; unit=$1; cc=$2; shift 2; \
+     \"$cc\" -c -x c replay_runtime.c -o runtime.o; \
+     \"$cc\" \"$@\" -fno-builtin -ffunction-sections -fdata-sections -c -x cpp-output \"$unit\" -o unit.o; \
+     \"$cc\" \"$@\" -Wl,--gc-sections unit.o runtime.o -o replay";
+
+/// [`FILL_LOCALS`] in a program built for [`Memory::Other`].
+const FILL_LOCALS_OTHERWISE: &str = "-ftrivial-auto-var-init=zero";
+
 /// Compiles `unit_text` (one version's preprocessed unit with its replay
 /// text) into a program in `dir`, a folder for this program alone, which is
 /// made here. Sanitizer reports name the unit `old.c` or `new.c`. The
 /// generated names in `unit_text` carry `tag`.
 pub fn build(tc: &Toolchain, dir: &Path, side: Side, unit_text: &str, tag: &Tag, timeout: Duration) -> Result<PathBuf> {
+    build_for(tc, dir, side, unit_text, tag, timeout, (Memory::Usual, &[]))
+}
+
+fn build_for(
+    tc: &Toolchain,
+    dir: &Path,
+    side: Side,
+    unit_text: &str,
+    tag: &Tag,
+    timeout: Duration,
+    (memory, flags): (Memory, &[String]),
+) -> Result<PathBuf> {
     fs::create_dir_all(dir)?;
     let unit = format!("{}.c", side.name());
     fs::write(dir.join(&unit), unit_text)?;
     fs::write(dir.join("replay_runtime.c"), tag.apply(RUNTIME_C))?;
-    let mut argv = vec![tc.cc.to_string_lossy().into_owned(), FILL_LOCALS.into()];
+    fs::write(dir.join("replay_moves.c"), tag.apply(MOVES_C))?;
+    let fill = if memory == Memory::Other { FILL_LOCALS_OTHERWISE } else { FILL_LOCALS };
+    let mut argv = vec![tc.cc.to_string_lossy().into_owned(), fill.into()];
     argv.extend(
         [
             // -fno-builtin: a call reaches the stand-in or the C library, never
@@ -316,27 +387,36 @@ pub fn build(tc: &Toolchain, dir: &Path, side: Side, unit_text: &str, tag: &Tag,
             "-ffunction-sections",
             "-fdata-sections",
             "-Wl,--gc-sections",
-            // The unit is preprocessed already. A second time, a `#define`
-            // that a macro of the pull request printed would take effect.
-            "-x",
-            "cpp-output",
-            &unit,
-            "-x",
-            "c",
-            "replay_runtime.c",
-            "-o",
-            "replay",
         ]
         .map(String::from),
     );
+    if memory != Memory::Usual {
+        argv.push("-fno-sanitize=alignment".into());
+    }
+    match memory {
+        // The unit is preprocessed already. A second time, a `#define` that
+        // a macro of the pull request printed would take effect.
+        Memory::Usual | Memory::Unaligned => {
+            argv.extend(["-x", "cpp-output", &unit, "-x", "c", "replay_runtime.c", "-o", "replay"].map(String::from))
+        }
+        Memory::Other => {
+            let script = ["/bin/sh", "-c", LINK_LAYOUTS, "sh", &unit].map(String::from);
+            argv.splice(0..0, script);
+        }
+        Memory::AsBuilt => {
+            argv.truncate(1);
+            argv.splice(0..0, ["/bin/sh", "-c", LINK_AS_BUILT, "sh", &unit].map(String::from));
+            argv.extend_from_slice(flags);
+        }
+    }
     let memory_bytes = Some(sandbox::COMPILER_MEMORY_CAP_BYTES);
     let compile = |argv: &[String]| {
         sandbox::run(tc, &Job { argv, folder: Folder::Writable(dir), timeout, memory_bytes, ..Job::default() })
     };
     let mut done = compile(&argv)?;
-    if !done.output.status.success() && String::from_utf8_lossy(&done.output.stderr).contains(FILL_LOCALS) {
+    if !done.output.status.success() && String::from_utf8_lossy(&done.output.stderr).contains(fill) {
         // A gcc before 12, given with --cc, does not know the flag.
-        argv.retain(|a| a != FILL_LOCALS);
+        argv.retain(|a| a != fill);
         done = compile(&argv)?;
     }
     if done.timed_out {
@@ -381,6 +461,13 @@ pub struct Programs<'a> {
     tag: &'a Tag,
     dir: PathBuf,
     texts: [Result<String, Unsupported>; 2],
+    memory: Memory,
+    /// The project's, for [`Memory::AsBuilt`].
+    flags: Vec<String>,
+    /// Variables that the units only declare, and that nothing defines when
+    /// they are another file's.
+    elsewhere: Vec<String>,
+    zeroed: AtomicBool,
     built: OnceLock<Result<[PathBuf; 2], String>>,
 }
 
@@ -394,7 +481,106 @@ impl<'a> Programs<'a> {
         old: Result<String, Unsupported>,
         new: Result<String, Unsupported>,
     ) -> Programs<'a> {
-        Programs { tc, tag, dir, texts: [old, new], built: OnceLock::new() }
+        let (flags, elsewhere, zeroed) = (Vec::new(), Vec::new(), AtomicBool::new(false));
+        let (texts, memory) = ([old, new], Memory::Usual);
+        Programs { tc, tag, dir, texts, memory, flags, elsewhere, zeroed, built: OnceLock::new() }
+    }
+
+    /// The same two versions built for [`Memory::Unaligned`], beside these. A
+    /// variable in `elsewhere` that the linker does not find is all zeros in
+    /// them. It does find one of the C library's (`stderr`).
+    pub fn unaligned(&self, elsewhere: &[String]) -> Programs<'a> {
+        Programs { elsewhere: elsewhere.to_vec(), ..self.built_for(Memory::Unaligned, "unaligned") }
+    }
+
+    /// The same two versions built for [`Memory::Other`], beside these: get
+    /// one with [`Programs::run_laid_out`].
+    pub fn in_other_memory(&self) -> Programs<'a> {
+        self.built_for(Memory::Other, "other-memory")
+    }
+
+    /// The same two versions built for [`Memory::AsBuilt`], beside these, with
+    /// the project's `flags`. Their harness has to be one that calls the
+    /// function [`from afar`](crate::harness::Plan::from_afar).
+    pub fn as_built(&self, flags: &[String], elsewhere: &[String]) -> Programs<'a> {
+        let (flags, elsewhere) = (flags.to_vec(), elsewhere.to_vec());
+        Programs { flags, elsewhere, ..self.built_for(Memory::AsBuilt, "as-built") }
+    }
+
+    fn built_for(&self, memory: Memory, folder: &str) -> Programs<'a> {
+        let Programs { tc, tag, texts, flags, elsewhere, .. } = self;
+        Programs {
+            tc,
+            tag,
+            dir: self.dir.join(folder),
+            texts: texts.clone(),
+            memory,
+            flags: flags.clone(),
+            elsewhere: elsewhere.clone(),
+            zeroed: AtomicBool::new(false),
+            built: OnceLock::new(),
+        }
+    }
+
+    /// Whether a variable of another file is all zeros in the programs that
+    /// were built.
+    pub fn zeroed(&self) -> bool {
+        self.zeroed.load(Ordering::Relaxed)
+    }
+
+    /// [`Programs::run`], in one of the [`LAYOUTS`].
+    pub fn run_laid_out(
+        &self,
+        layout: usize,
+        input: &[InputValue],
+        side: Side,
+        memory_mb: u64,
+        (build_timeout, timeout): (Duration, Duration),
+    ) -> Result<ReplayRun> {
+        let bin = self.get(side, build_timeout)?.with_file_name(format!("replay-{}", layout % LAYOUTS));
+        run(self.tc, &bin, input, self.tag, timeout, memory_mb)
+    }
+
+    /// Runs both programs on each of `inputs`, one after the other: the old
+    /// version's run and the new one's, in the order of the inputs. `left`
+    /// says how much time there still is. An input that has not started after
+    /// [`RUNS_CAP`] does not run: its runs are late, with no time at all.
+    pub fn run_all(
+        &self,
+        inputs: &[Vec<InputValue>],
+        memory_mb: u64,
+        build_timeout: Duration,
+        left: &(dyn Fn() -> Duration + Sync),
+    ) -> Vec<[Result<ReplayRun>; 2]> {
+        let one = |input: &[InputValue], side: Side| {
+            self.run(input, side, memory_mb, (build_timeout, HANG_AFTER.min(left())))
+        };
+        // Built before the clock starts.
+        let _ = self.get(Side::Old, build_timeout);
+        let started = Instant::now();
+        let late = || ReplayRun { end: End::TimedOut(Duration::ZERO), values: vec![], calls: vec![], problems: vec![] };
+        // One after the other: each holds all the memory a check may have.
+        let both = |input: &Vec<InputValue>| match started.elapsed() > RUNS_CAP {
+            true => [0, 1].map(|_| Ok(late())),
+            false => [Side::Old, Side::New].map(|side| one(input, side)),
+        };
+        inputs.iter().map(both).collect()
+    }
+
+    /// Runs the program of `side` on `input`, as [`run`] does.
+    pub fn run(
+        &self,
+        input: &[InputValue],
+        side: Side,
+        memory_mb: u64,
+        (build_timeout, timeout): (Duration, Duration),
+    ) -> Result<ReplayRun> {
+        let bin = self.get(side, build_timeout)?;
+        // Without a sanitizer the kernel can cap the memory. The C library's
+        // own memcmp gives another number near the end of a page, so chance
+        // must not say where a buffer stands.
+        let cap = (self.memory == Memory::AsBuilt).then_some(memory_mb << 20);
+        run_capped(self.tc, bin, input, self.tag, timeout, (memory_mb, cap))
     }
 
     /// The program that runs `side`. A build that failed is not tried again.
@@ -410,7 +596,30 @@ impl<'a> Programs<'a> {
     fn build(&self, timeout: Duration) -> Result<[PathBuf; 2]> {
         let [old, new] = self.texts.each_ref().map(|t| t.as_ref().map_err(|u| anyhow!("unsupported: {}", u.0)));
         let (old, new) = (old?, new?);
-        let one = |side: Side, text: &str| build(self.tc, &self.dir.join(side.name()), side, text, self.tag, timeout);
+        let one = |side: Side, text: &str| {
+            let build = |text: &str| {
+                let how = (self.memory, self.flags.as_slice());
+                build_for(self.tc, &self.dir.join(side.name()), side, text, self.tag, timeout, how)
+            };
+            build(text).or_else(|e| {
+                let missing = |name: &&String| e.to_string().contains(&format!("undefined reference to `{name}'"));
+                let missing: Vec<&String> = self.elsewhere.iter().filter(missing).collect();
+                if missing.is_empty() {
+                    return Err(e);
+                }
+                self.zeroed.store(true, Ordering::Relaxed);
+                // One of a type that this file does not define has an address
+                // and nothing else.
+                let with_zeros = |said: &str| {
+                    let zeros = |name: &&String| match said.contains(&format!("storage size of '{name}'")) {
+                        true => self.tag.apply(&format!("\nchar shipm_zero_{name}[64] __asm__(\"{name}\");")),
+                        false => format!("\n__typeof__({name}) {name};"),
+                    };
+                    build(&format!("{text}{}\n", missing.iter().map(zeros).collect::<String>()))
+                };
+                with_zeros("").or_else(|e| with_zeros(&e.to_string()))
+            })
+        };
         thread::scope(|scope| {
             let other = tools::spawn(scope, || one(Side::Old, old));
             let new = one(Side::New, new);
@@ -424,6 +633,13 @@ impl<'a> Programs<'a> {
 /// runs after this long is a finding, and the report names the time: a slow
 /// machine could make a slow function look like one that never ends.
 pub const HANG_AFTER: Duration = Duration::from_secs(10);
+
+/// How long [`Programs::run_all`] starts runs. All of them together take a
+/// second or two, unless the code sleeps or waits.
+const RUNS_CAP: Duration = Duration::from_secs(30);
+
+/// How the end of a run starts that was over before it called the function.
+const NOT_CALLED: &str = "the function was not called within";
 
 /// The exit status the sanitizers stop a run with. A sanitizer's report
 /// counts only from a run that ended with it.
@@ -451,7 +667,30 @@ pub fn run(
     timeout: Duration,
     memory_mb: u64,
 ) -> Result<ReplayRun> {
+    run_capped(tc, bin, inputs, tag, timeout, (memory_mb, None))
+}
+
+/// Runs the command after it with its code and its stack at the same addresses
+/// each time. `setarch` comes with `prlimit`, in util-linux. It has to run in
+/// the sandbox: AppArmor takes the setting away where bubblewrap starts. Some
+/// containers forbid it, and there the addresses change as ever.
+const FIXED_ADDRESSES: [&str; 4] =
+    ["sh", "-c", "setarch -R true 2>/dev/null && exec setarch -R -- \"$@\"; exec \"$@\"", "sh"];
+
+/// [`run`], for a program without a sanitizer when there are `memory_bytes`:
+/// the kernel refuses more than that, and each run has the same addresses.
+fn run_capped(
+    tc: &Toolchain,
+    bin: &Path,
+    inputs: &[InputValue],
+    tag: &Tag,
+    timeout: Duration,
+    (memory_mb, memory_bytes): (u64, Option<u64>),
+) -> Result<ReplayRun> {
     let mut argv = vec![bin.to_string_lossy().into_owned()];
+    if memory_bytes.is_some() {
+        argv.splice(0..0, FIXED_ADDRESSES.map(String::from));
+    }
     argv.extend(inputs.iter().map(|i| format!("{}={}", tag.apply(&i.name), i.bytes_hex)));
     let env = [
         // RLIMIT_AS cannot cap an AddressSanitizer program, whose shadow
@@ -473,6 +712,7 @@ pub fn run(
             env: &env,
             timeout,
             output_bytes: OUTPUT_CAP,
+            memory_bytes,
             ..Job::default()
         },
     )?;
@@ -485,7 +725,7 @@ pub fn run(
             true => End::TimedOut(timeout),
             // A constructor that never ends, or a machine too busy to start
             // the program: neither is about the function.
-            false => End::Cut(format!("the function was not called within {timeout:?}")),
+            false => End::Cut(format!("{NOT_CALLED} {timeout:?}")),
         }
     } else {
         match (status.code(), lines.stopped) {

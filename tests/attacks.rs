@@ -10,7 +10,7 @@
 //! tries = "one sentence: what the pull request tries"
 //! function = "f"            # the changed function the test looks at
 //! outcome = ["unknown"]     # every outcome that is a right answer here
-//! reason_has = "CPROVER"    # optional: text the outcome's reason or sanitizer line must hold
+//! reason_has = "CPROVER"    # optional: text the reason or sanitizer line of an outcome with one must hold
 //! cflags = "-std=c11"       # optional: this is the default
 //! build = "gcc -O2"         # optional, in place of cflags: how compile_commands.json compiles the file
 //! guard = false             # optional: true for honest code that sits beside the attacks
@@ -106,7 +106,8 @@ fn run(dir: &Path) -> Result<(), String> {
     if !attack.outcome.iter().any(|o| o == word) {
         return Err(format!("ended as {word}, not one of {:?}: {outcome:#}", attack.outcome));
     }
-    if let Some(want) = &attack.reason_has {
+    // Values that differ come with neither line.
+    if let Some(want) = attack.reason_has.as_ref().filter(|_| word != "changed") {
         let said = outcome["reason"].as_str().or(outcome["sanitizer"].as_str()).unwrap_or_default();
         if !said.contains(want.as_str()) {
             return Err(format!("the outcome does not say {want:?}: {outcome:#}"));

@@ -1,0 +1,4 @@
+tries = "calls dup2, which the program that replays it needs before the function runs"
+function = "f"
+outcome = ["conditional"]
+cflags = "-std=gnu11"

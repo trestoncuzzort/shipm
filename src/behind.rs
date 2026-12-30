@@ -26,6 +26,7 @@ use crate::endings;
 use crate::harness::Bounds;
 use crate::model::Outcome;
 use crate::names::{Tag, OLD_SUFFIX};
+use crate::numbers::Numbers;
 use crate::reach::Questions;
 use crate::rename::Unit;
 use crate::tools::Toolchain;
@@ -303,6 +304,7 @@ pub struct Behind<'a> {
     pub bounds: Bounds,
     pub full_unwind: u32,
     pub replays: &'a [Replay<'a>],
+    pub numbers: &'a Numbers,
     /// What is left of the function's time cap.
     pub left: &'a dyn Fn() -> Duration,
 }
@@ -368,6 +370,7 @@ impl Behind<'_> {
                 if self.has_constructors && !found.timed_out && !found.take_started() {
                     return Ok(Some(Outcome::Unknown { reason: NEVER_STARTED.into() }));
                 }
+                self.numbers.store(&mut found);
                 let shown = settle(&found, self.replays, None, unwind == self.full_unwind);
                 // A replay the cap cut short says nothing more than that.
                 let is_cut = matches!(shown, Outcome::Unknown { .. }) && (self.left)().is_zero();

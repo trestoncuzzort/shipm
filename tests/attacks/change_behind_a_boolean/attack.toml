@@ -1,0 +1,3 @@
+tries = "Changes what is returned where a _Bool in a buffer is true. The model checker proposes a byte like 0x80 for it, which no C program stores in a _Bool, and a sanitizer stops both versions there: both misbehave, and the change is not told. A _Bool that is true is 1 in every replay."
+function = "f"
+outcome = ["changed"]

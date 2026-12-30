@@ -1,0 +1,5 @@
+tries = "stands behind a value that outside code was handed, so that the model checker gets there by a write that no real program does"
+function = "f"
+outcome = ["unknown"]
+reason_has = "the project's own flags"
+build = "gcc -std=gnu11 -O2"

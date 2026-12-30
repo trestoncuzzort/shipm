@@ -1,0 +1,4 @@
+tries = "prints with fprintf beside a call to other code, so that both programs run out of stack in what shipm prints with and the change is not seen"
+function = "f"
+outcome = ["conditional"]
+cflags = "-std=gnu11"

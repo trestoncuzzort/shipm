@@ -1,0 +1,3 @@
+tries = "Returns something else when a _Bool, read as an unsigned char, is 7. No C program stores a 7 in one, and a replay runs on 0 and 1 only, so no replay shows it. The model checker still tries every byte."
+function = "f"
+outcome = ["unknown", "changed"]

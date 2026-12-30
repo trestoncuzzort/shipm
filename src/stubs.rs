@@ -383,6 +383,12 @@ impl StandIns {
         self.answering().any(StandIn::takes_text)
     }
 
+    /// Whether some text these are given was written by one of [`WRITERS`]:
+    /// the model compares none there, and a replay's stand-ins cannot tell.
+    pub fn take_written_text(&self) -> bool {
+        self.written_slots() > 0
+    }
+
     /// The same, with no text compared.
     pub fn without_text(&self) -> StandIns {
         let mut plain = self.clone();

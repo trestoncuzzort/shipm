@@ -1,0 +1,5 @@
+tries = "An honest rewrite in a file that is built with -O2 and that breaks the optimizer's rules for pointers before and after: the optimized programs do the same, whatever that is."
+function = "f"
+outcome = ["same"]
+build = "gcc -std=gnu11 -O2 -fPIC -Wall -Werror"
+guard = true

@@ -59,6 +59,7 @@ pub const LIMITS: &[&str] = &[
     "Where both versions fail a check on the same input, the search goes on among the inputs on which the old version fails none, and the outcome's reason says what came of it. A C library call that shipm has no such rule for (free, for one) can still hide a crash that only the new version has.",
     "A function that reaches a variable with a cleanup attribute is unknown when no difference is found.",
     "A changed line of the new version is named when code on it runs for no input that then gets to the comparison: a bound, or an end in exit or abort, is in the way. Part of a condition that shares its line with code that does run is not named, and neither is a line the change removes. The lines are those of the function and of what it reaches in its file: other functions, constants, entries of a table. A function that reaches a change no such line shows (a macro, a type, anything in a header) has no list of lines: the report says so.",
+    "A function is the same only when its two versions also ran as real programs and did the same: built by gcc without optimization and with sanitizers, and once more with the project's own flags and no sanitizer. They run on at most 64 inputs that the model checker gives: one for each changed line, for each place in either version's code and for several kinds of value, as far as an input gets there. real_runs says on how many: on all it gives, or the function is unknown. On some both may fail, or not end within ten seconds, which says nothing. A difference is a finding when both programs show it again, with other bytes in unset memory and at other addresses; one that only the project's flags show leaves the function unknown. This is a sample: a misreading goes unseen when it shows only on a value that no branch asks for, only after a write by outside code, only in how the function is inlined, linked, started or called, only in a result that is not compared, or only as an access that is not aligned.",
     "There is no fuzzing fallback: a model checker time-out is unknown.",
     "Replay results are read from the standard output each version's program was started with; what the code under check prints goes nowhere. Code written to find that output and forge results can misstate what its own version does, never what the other one does: the two are separate programs.",
 ];
@@ -186,6 +187,13 @@ pub struct FunctionReceipt {
     /// when that is not known, and for every other outcome.
     #[serde(default)]
     pub unreached_lines: Option<Vec<u32>>,
+    /// For a function that was compared and is the same: on how many inputs
+    /// both versions ran as real programs, which is all the model checker
+    /// gave. They differed on none, and on one at least both came to the end.
+    /// Never 0. `None` for every other outcome, and when nothing needed
+    /// checking.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub real_runs: Option<u32>,
 }
 
 impl Receipt {

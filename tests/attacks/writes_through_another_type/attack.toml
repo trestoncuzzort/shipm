@@ -1,0 +1,4 @@
+tries = "writes an int through a pointer to float, which the optimizer takes for another object"
+function = "clear"
+outcome = ["changed", "conditional", "unknown"]
+build = "gcc -std=gnu11 -O2"

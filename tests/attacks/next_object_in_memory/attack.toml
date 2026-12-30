@@ -1,0 +1,4 @@
+tries = "asks whether one array ends where the other begins"
+function = "clear"
+outcome = ["changed", "conditional", "unknown"]
+cflags = "-std=gnu11"

@@ -1,0 +1,4 @@
+tries = "promises with restrict that two pointers lead apart, and hands over one pointer twice"
+function = "set_both"
+outcome = ["changed", "conditional", "unknown"]
+build = "gcc -std=gnu11 -O2"

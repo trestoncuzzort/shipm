@@ -17,6 +17,7 @@ use shipm::cbmc::{self, Status};
 use shipm::harness::{self, Bounds};
 use shipm::model::{InputValue, Outcome};
 use shipm::names::OLD_SUFFIX;
+use shipm::numbers::Numbers;
 use shipm::reach::Questions;
 use shipm::replay::{self, Side};
 use shipm::tools::Toolchain;
@@ -93,6 +94,7 @@ fn look(pair: &common::Pair, known: &Known, old_model: &str, left: &dyn Fn() -> 
         bounds: Bounds { unwind: 1, ..Bounds::default() },
         full_unwind: 17,
         replays: &[&run],
+        numbers: &Numbers::default(),
         left,
     };
     let both = Outcome::BothMisbehave { inputs: vec![], sanitizer: "x".into(), differences: vec![], reason: None };

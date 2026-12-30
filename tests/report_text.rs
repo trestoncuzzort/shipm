@@ -63,6 +63,7 @@ fn function(outcome: Outcome) -> FunctionReceipt {
         stand_in_types: [("outside".to_string(), types)].into(),
         library_models: vec!["memcpy".into()],
         unreached_lines: Some(vec![3, 1234567, 1234568]),
+        real_runs: None,
     }
 }
 

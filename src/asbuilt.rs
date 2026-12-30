@@ -53,8 +53,7 @@ pub struct BuildMacros {
 impl BuildMacros {
     /// Asks the compiler, in the sandbox: the flags come from the project.
     pub fn ask(tc: &Toolchain, flags: &Flags) -> Result<BuildMacros> {
-        let dialect = |f: &&String| f.starts_with("-std=") || matches!(f.as_str(), "-ansi" | "-m64" | "-pthread");
-        let applied: Vec<String> = flags.applied.iter().filter(dialect).cloned().collect();
+        let applied = flags.dialect();
         let plain = predefined(tc, &applied)?;
         let changed_by = |extra: &[String]| -> Result<BTreeSet<String>> {
             let there = predefined(tc, &[&applied, extra].concat())?;

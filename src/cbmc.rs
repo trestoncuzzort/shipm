@@ -235,9 +235,14 @@ pub fn run(tc: &Toolchain, workdir: &Path, tag: &Tag, bounds: &Bounds, timeout: 
     run_with(tc, workdir, tag, &flags(bounds), timeout)
 }
 
-/// [`run`] with [`reach_flags`]: an assertion fails when an input reaches it.
+/// [`run`] with [`reach_flags`]: an assertion fails when an input reaches it,
+/// and comes with that input.
 pub fn reached(tc: &Toolchain, workdir: &Path, tag: &Tag, bounds: &Bounds, timeout: Duration) -> Result<CbmcResult> {
-    run_with(tc, workdir, tag, &reach_flags(bounds), timeout)
+    let mut flags = reach_flags(bounds);
+    // CBMC would take a small array apart, slicing would drop the elements
+    // that no question names, and the trace would not show the rest either.
+    flags.extend(["--no-array-field-sensitivity", "--trace"].map(str::to_string));
+    run_with(tc, workdir, tag, &flags, timeout)
 }
 
 /// [`run`], for inputs on which no check that CBMC adds fails either: they are

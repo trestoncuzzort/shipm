@@ -14,9 +14,13 @@
 
 use std::fmt::Write as _;
 
-use crate::ctypes::{declare, global_kind, is_length_name, is_unsigned, unqualified, GlobalKind, Kind, Typedefs};
+use crate::ctypes::{
+    declare, global_kind, global_type, is_length_name, is_unsigned, number_text, unqualified, GlobalKind, Kind,
+    Typedefs,
+};
 use crate::model::{CFunction, Unsupported};
 use crate::names::{NEW_SUFFIX, OLD_SUFFIX};
+use crate::numbers::Numbers;
 use crate::replay::Side;
 use crate::stubs::{ERRNO, TEXT_CHARS};
 
@@ -80,6 +84,14 @@ enum Arg {
     /// A pointer right after a cursor, of the same element type: the end of
     /// the cursor's buffer, at offset input `shipm_end_<k>` from its start.
     End { cursor: usize },
+}
+
+/// An input of the model, for questions about its value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Input {
+    /// Its elements, as expressions in the harness: one, unless it is a
+    /// buffer.
+    pub elements: Vec<String>,
 }
 
 impl Arg {
@@ -201,6 +213,7 @@ pub struct Plan {
     errno: bool,
     bounds: Bounds,
     after_constructors: bool,
+    from_afar: bool,
 }
 
 impl Plan {
@@ -274,6 +287,7 @@ impl Plan {
             errno: false,
             bounds: *bounds,
             after_constructors: false,
+            from_afar: false,
         })
     }
 
@@ -282,6 +296,13 @@ impl Plan {
     /// the harness holds: the model then says whether it was reached at all.
     pub fn after_constructors(self) -> Plan {
         Plan { after_constructors: true, ..self }
+    }
+
+    /// The same, and in a replay program the harness calls the function as code
+    /// in another file does: the optimizer cannot see which one it is, and
+    /// works out nothing about either from the other.
+    pub fn from_afar(self, afar: bool) -> Plan {
+        Plan { from_afar: afar, ..self }
     }
 
     /// The same, and with `errno` compared when `used`: it starts from one
@@ -369,9 +390,47 @@ impl Plan {
 
     /// The same runs, and in place of the assertions a call of `compared`,
     /// the function that asks what reaches the comparison (see
-    /// [`crate::reach`]).
-    pub fn reach(&self, ends: bool, compared: &str) -> String {
-        self.model_asking(ends, Some(compared))
+    /// [`crate::reach`]). The statements in `before` stand before the runs.
+    pub fn reach(&self, ends: bool, before: &str, compared: &str) -> String {
+        self.model_asking(ends, Some((before, compared)))
+    }
+
+    /// Every input that the harness holds, for what [`Plan::reach`] asks.
+    pub fn inputs(&self) -> Vec<Input> {
+        let of_arg = |(k, arg): (usize, &Arg)| match arg {
+            Arg::Scalar { .. } | Arg::Record { .. } => vec![format!("shipm_in_{k}")],
+            Arg::End { .. } => vec![format!("shipm_end_{k}")],
+            Arg::Buffer { .. } | Arg::Cursor { .. } => {
+                (0..self.bounds.buf_len).map(|at| format!("shipm_buf_{k}[{at}]")).collect()
+            }
+        };
+        let args = self.args.iter().enumerate().map(of_arg);
+        let globals = self.tracked.iter().map(|g| vec![format!("shipm_init_{}", g.name)]);
+        let errno = self.errno.then(|| vec!["shipm_init_errno".to_string()]);
+        args.chain(globals).chain(errno).map(|elements| Input { elements }).collect()
+    }
+
+    /// The function's own numbers and arrays of them, for the programs that
+    /// run on them.
+    pub fn numbers(&self, types: &Typedefs) -> Numbers {
+        let mut numbers = Numbers::default();
+        let mut add = |input: String, result: String, c_type: &str| {
+            let own = types.number_type(c_type).or_else(|| number_text(c_type)).unwrap_or_default();
+            numbers.add(&input, &result, &own);
+        };
+        for (k, arg) in self.args.iter().enumerate() {
+            match arg {
+                Arg::Scalar { c_type, .. } => add(format!("shipm_in_{k}"), String::new(), c_type),
+                Arg::Buffer { elem, label, .. } | Arg::Cursor { elem, label, .. } => {
+                    add(format!("shipm_buf_{k}"), format!("param.{label}"), elem)
+                }
+                Arg::Record { .. } | Arg::End { .. } => {}
+            }
+        }
+        for g in &self.tracked {
+            add(format!("shipm_init_{}", g.name), format!("global.{}", g.name), &global_type(&g.decl));
+        }
+        numbers
     }
 
     /// The text that compares how both versions end, for a function whose
@@ -386,8 +445,8 @@ impl Plan {
         self.model_text(true, None, true)
     }
 
-    fn model_asking(&self, ends: bool, compared: Option<&str>) -> String {
-        self.model_text(ends, compared, false)
+    fn model_asking(&self, ends: bool, asking: Option<(&str, &str)>) -> String {
+        self.model_text(ends, asking, false)
     }
 
     /// A declaration of `name` that holds what argument `k` is called with.
@@ -422,7 +481,7 @@ impl Plan {
         s
     }
 
-    fn model_text(&self, ends: bool, compared: Option<&str>, both_end: bool) -> String {
+    fn model_text(&self, ends: bool, asking: Option<(&str, &str)>, both_end: bool) -> String {
         let n = self.bounds.buf_len;
         let mut s = String::new();
         s.push('\n');
@@ -517,6 +576,9 @@ impl Plan {
             let _ = writeln!(s, "  memcpy(&{name}{OLD_SUFFIX}, &shipm_init_{name}, sizeof {name});");
             let _ = writeln!(s, "  memcpy(&{name}, &shipm_init_{name}, sizeof {name});");
         }
+        if let Some((before, _)) = asking {
+            s.push_str(before);
+        }
         s.push_str("  shipm_stubs_begin();\n");
         if both_end {
             for (k, argument) in self.arguments("").iter().enumerate() {
@@ -543,7 +605,7 @@ impl Plan {
             s.push_str("  shipm_second = 1;\n");
         }
         self.model_run(&mut s, Side::New);
-        if let Some(compared) = compared {
+        if let Some((_, compared)) = asking {
             let _ = writeln!(s, "  {compared}();\n}}");
             return s;
         }
@@ -697,6 +759,10 @@ impl Plan {
                  shipm_read_input(\"shipm_init_errno\", &shipm_init_errno, sizeof shipm_init_errno);\n",
             );
         }
+        if self.from_afar {
+            let function = format!("{}{function_suffix}", self.name);
+            let _ = writeln!(s, "  __typeof__({function}) *volatile shipm_far = {function};");
+        }
         s.push_str("  shipm_stubs_begin();\n");
         // Right around the call: reading an input or reporting a result can
         // set errno too.
@@ -705,7 +771,10 @@ impl Plan {
             false => ("", ""),
         };
         s.push_str(before);
-        let call = self.call(function_suffix, "");
+        let mut call = self.call(function_suffix, "");
+        if self.from_afar {
+            call = format!("shipm_far({})", self.arguments("").join(", "));
+        }
         match &self.returned {
             Some(r) => {
                 let report = if r.float { "shipm_report_float" } else { "shipm_report_value" };

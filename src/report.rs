@@ -83,8 +83,23 @@ pub fn markdown(r: &Receipt) -> String {
 
 /// The report for `place`: whole, or with as many of its entries, the most
 /// serious first, as fit there.
+///
+/// What is said in every report can be too long by itself. Then fewer of the
+/// files that are not C are named, which can have long names.
 pub fn markdown_for(r: &Receipt, place: &Place) -> String {
-    let report = Report::new(r);
+    let mut text = markdown_naming(OTHERS_NAMED, r, place);
+    for named in (1..OTHERS_NAMED).rev() {
+        if (place.size)(&text) <= place.most {
+            break;
+        }
+        text = markdown_naming(named, r, place);
+    }
+    text
+}
+
+/// The same with `named` of the files that are not C.
+fn markdown_naming(named: usize, r: &Receipt, place: &Place) -> String {
+    let report = Report::new(r, named);
     let fits = |kept: usize| Some(report.text(kept, place)).filter(|text| (place.size)(text) <= place.most);
     let all = report.entries.len();
     if let Some(whole) = fits(all) {
@@ -142,12 +157,12 @@ struct Report {
 }
 
 impl Report {
-    fn new(r: &Receipt) -> Report {
+    fn new(r: &Receipt, named: usize) -> Report {
         let w = Writer { r, cut: Cell::new(false) };
         let end = w.end();
         let (first, entries, bounds) = (w.first_line(), w.entries(), w.bounds());
         w.cut.set(false);
-        let others = w.others();
+        let others = w.others(named);
         Report { first, stopped: w.stopped(), entries, others, others_cut: w.cut.take(), bounds, end }
     }
 
@@ -297,26 +312,30 @@ impl Writer<'_> {
         let mut entries: Vec<Entry> = Vec::new();
         self.cut.set(false);
         for (section, word) in ORDER.iter().copied().enumerate() {
-            // What the last entry says of its functions, and in which file.
-            let mut last: Option<(&str, String, Vec<String>)> = None;
+            // What the last entry says of its functions, in which file, and the
+            // fewest real runs behind one of them.
+            let mut last: Option<(&str, String, Vec<String>, Option<u32>)> = None;
             for f in r.functions.iter().filter(|f| outcome_word(&f.outcome) == word) {
-                let says = self.says(f);
+                let says = self.says(f, "");
+                let runs = |least: Option<u32>, count: usize| least.map(|n| real_runs(n, count)).unwrap_or_default();
                 let name = self.code(&f.name);
                 let is_finding = !matches!(f.outcome, Outcome::Same { .. } | Outcome::Unknown { .. });
                 match (&mut last, entries.last_mut()) {
-                    (Some((path, said, names)), Some(entry))
+                    (Some((path, said, names, least)), Some(entry))
                         if !is_finding && *path == f.path && *said == says && names.len() < TOGETHER =>
                     {
                         names.push(name);
+                        *least = (*least).min(f.real_runs);
+                        let says = self.says(f, &runs(*least, names.len()));
                         entry.line = format!("{} in {}{says}", names.join(", "), self.code(path));
                         entry.count += 1;
                         entry.cut |= self.cut.take();
                     }
                     _ => {
-                        let line = format!("{name} in {}{says}", self.code(&f.path));
+                        let line = format!("{name} in {}{}", self.code(&f.path), self.says(f, &runs(f.real_runs, 1)));
                         let details = self.details(f);
                         entries.push(Entry { section, line, details, word, count: 1, cut: self.cut.take() });
-                        last = Some((&f.path, says, vec![name]));
+                        last = Some((&f.path, says, vec![name], f.real_runs));
                     }
                 }
             }
@@ -357,13 +376,13 @@ impl Writer<'_> {
         entries
     }
 
-    /// How many changed files shipm does not read as C, and a few names.
-    fn others(&self) -> String {
+    /// How many changed files shipm does not read as C, and the names of `named`.
+    fn others(&self, named: usize) -> String {
         let files: Vec<&UncheckedFile> =
             self.r.unchecked_files.iter().filter(|f| FileKind::of(f) == FileKind::Other).collect();
-        let mut names: Vec<String> = files.iter().take(OTHERS_NAMED).map(|f| self.code(&f.path)).collect();
-        if files.len() > OTHERS_NAMED {
-            names.push(format!("{} more", files.len() - OTHERS_NAMED));
+        let mut names: Vec<String> = files.iter().take(named).map(|f| self.code(&f.path)).collect();
+        if files.len() > named {
+            names.push(format!("{} more", files.len() - named));
         }
         match files.len() {
             0 => String::new(),
@@ -372,8 +391,9 @@ impl Writer<'_> {
         }
     }
 
-    /// What the report says of a function, after its name and its file.
-    fn says(&self, f: &FunctionReceipt) -> String {
+    /// What the report says of a function, after its name and its file. For
+    /// one that is the same, `runs` says how many real runs stand behind it.
+    fn says(&self, f: &FunctionReceipt, runs: &str) -> String {
         let o = &f.outcome;
         let on = match self.arguments(f, o.inputs()) {
             args if args.is_empty() => String::new(),
@@ -449,6 +469,7 @@ impl Writer<'_> {
             Outcome::Same { bounded, reason } => {
                 let mut notes = Vec::new();
                 notes.extend(bounded.then(|| "bounded".to_string()));
+                notes.extend((!runs.is_empty()).then(|| runs.to_string()));
                 notes.extend(reason.as_ref().map(|why| self.reason(why)));
                 let notes = if notes.is_empty() { String::new() } else { format!(" ({})", notes.join(", ")) };
                 match f.unreached_lines.as_deref() {
@@ -1042,4 +1063,16 @@ pub fn outcome_word(o: &Outcome) -> &'static str {
 
 fn short(sha: &str) -> &str {
     sha.char_indices().nth(12).map_or(sha, |(end, _)| &sha[..end])
+}
+
+/// What was run of each of `count` functions that are the same: both
+/// versions, on `least` inputs or more.
+fn real_runs(least: u32, count: usize) -> String {
+    match (count, least) {
+        (1, 1) => "both versions ran on 1 input".into(),
+        (1, n) => format!("both versions ran on {} inputs", number(n.into())),
+        (_, n) => {
+            format!("both versions of each ran on at least {} input{}", number(n.into()), if n == 1 { "" } else { "s" })
+        }
+    }
 }

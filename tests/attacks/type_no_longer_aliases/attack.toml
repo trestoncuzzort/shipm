@@ -1,0 +1,4 @@
+tries = "drops may_alias from the type through which it writes an int"
+function = "clear"
+outcome = ["changed", "conditional", "unknown"]
+build = "gcc -std=gnu11 -O2"

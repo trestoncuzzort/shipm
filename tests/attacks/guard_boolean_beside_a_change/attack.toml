@@ -1,0 +1,4 @@
+tries = "An honest change that also asks for a _Bool first. The new version reads the _Bool where the old one did not, and a byte that is no _Bool would look like a new crash."
+function = "f"
+outcome = ["changed"]
+guard = true

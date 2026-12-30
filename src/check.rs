@@ -6,8 +6,10 @@
 //! audit the linked program, run CBMC on it, run each version as a program of
 //! its own on the inputs it proposes, and decide by what the two programs do.
 //! After a `same`, CBMC is asked once more, for the changed lines no input
-//! reached.
+//! reached and for inputs that go through the code, and the two programs run
+//! on those: a `same` needs both.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -46,6 +48,7 @@ use crate::model::{
     CFunction, ChangeStatus, ChangedFunction, FileChange, FunctionChange, InputValue, LineRange, Outcome, Unsupported,
 };
 use crate::names::{Tag, NEW_SUFFIX, OLD_SUFFIX};
+use crate::numbers::Numbers;
 use crate::observed;
 use crate::others;
 use crate::parsed::ParsedUnit;
@@ -55,7 +58,7 @@ use crate::receipt::{
     FunctionReceipt, FunctionRef, Parameter, Receipt, StandInTypes, Tools, UncheckedFile, LIMITS, RUN_CAP, SCHEMA,
 };
 use crate::rename::Unit;
-use crate::replay::{self, Programs, Side};
+use crate::replay::{self, End, Programs, ReplayRun, Side};
 use crate::report::outcome_word;
 use crate::stubs::{self, StandIns};
 use crate::text::{
@@ -64,7 +67,7 @@ use crate::text::{
 use crate::tools::{self, Started, Toolchain, PINNED_CBMC};
 use crate::uses::Differs;
 use crate::variadic::{self, Calls};
-use crate::verdict::{deepen, settle, unwind_schedule, Replay};
+use crate::verdict::{deepen, settle, try_out, unwind_schedule, Replay, Tried, Twice, NOT_ALL_RAN};
 use crate::writes::{self, Writes};
 
 /// The largest source file that is read. The largest hand-kept C files are
@@ -95,6 +98,10 @@ const MAIN_ENDS_OPEN: &str = "main may end without a return statement, which ret
 pub const NEVER_STARTED: &str =
     "a constructor in the code, which runs before main, ends the program or loops past the \
                              unwind bound, so the model checker never reaches the function";
+/// Why a crash of only one version is no finding when both read a variable
+/// that only another file defines (see [`Programs::unaligned`]).
+const ZEROED: &str =
+    "a variable of another file is all zeros when the real programs run, so a crash of one of them is not a finding";
 /// The search found no difference, and the run that asks whether any input
 /// was compared at all gave no answer.
 const NOT_ASKED: &str = "no difference was found, but whether any input gets to the comparison was not settled";
@@ -397,7 +404,7 @@ fn work(opts: &Options, shared: &Shared, progress: &mut dyn FnMut(&str)) -> Resu
             compared.outcome = Outcome::Unknown { reason: RUN_CAP.into() };
         }
         if rewritten.hold_back(&cf.path, &mut compared.outcome) {
-            compared.unreached_lines = None;
+            (compared.unreached_lines, compared.real_runs) = (None, None);
         }
         let why = cf.why.as_deref().map(shorten);
         let shown = why.iter().map(|why| format!(" ({why})")).collect::<String>();
@@ -431,6 +438,7 @@ fn work(opts: &Options, shared: &Shared, progress: &mut dyn FnMut(&str)) -> Resu
             stand_in_types: compared.stand_in_types,
             library_models: compared.library_models,
             unreached_lines: compared.unreached_lines,
+            real_runs: compared.real_runs,
         });
     }
     repo.finished()?;
@@ -578,6 +586,8 @@ struct Compared {
     globals: Vec<Parameter>,
     /// See [`FunctionReceipt::unreached_lines`].
     unreached_lines: Option<Vec<u32>>,
+    /// See [`FunctionReceipt::real_runs`].
+    real_runs: Option<u32>,
     /// What the return type and each parameter's type stand for, when the
     /// unit names them through a typedef (see `Parameter::base_type`).
     return_base_type: String,
@@ -594,6 +604,7 @@ impl Compared {
             library_models: Vec::new(),
             globals: Vec::new(),
             unreached_lines: None,
+            real_runs: None,
             return_base_type: String::new(),
             base_types: Vec::new(),
         }
@@ -675,6 +686,53 @@ struct Run<'a> {
     traced: HashMap<String, Traced>,
     /// What the build's flags change, by the flags (applied and compared).
     macros: HashMap<(Vec<String>, Vec<String>), Rc<BuildMacros>>,
+}
+
+/// Two programs and their first runs on `inputs`, made ahead of the rest. A
+/// run asked for a second time is made then.
+struct Runs<'a> {
+    programs: &'a Programs<'a>,
+    inputs: Vec<Vec<InputValue>>,
+    first: RefCell<Vec<[Option<Result<ReplayRun>>; 2]>>,
+    left: &'a (dyn Fn() -> Duration + Sync),
+}
+
+impl<'a> Runs<'a> {
+    fn of(
+        programs: &'a Programs<'a>,
+        inputs: Vec<Vec<InputValue>>,
+        left: &'a (dyn Fn() -> Duration + Sync),
+    ) -> Runs<'a> {
+        let (build_cap, _) = replay_caps(left);
+        let first = programs.run_all(&inputs, REPLAY_MEMORY_CAP_MB, build_cap, left);
+        Runs { programs, inputs, first: RefCell::new(first.into_iter().map(|runs| runs.map(Some)).collect()), left }
+    }
+
+    /// The inputs on which both first runs came to an end that the function
+    /// chose.
+    fn ended(&self) -> Vec<Vec<InputValue>> {
+        let ended = |run: &Option<Result<ReplayRun>>| {
+            matches!(run, Some(Ok(ReplayRun { end: End::Returned | End::Stopped(_), .. })))
+        };
+        let first = self.first.borrow();
+        self.inputs
+            .iter()
+            .zip(first.iter())
+            .filter(|(_, runs)| runs.iter().all(ended))
+            .map(|(i, _)| i.clone())
+            .collect()
+    }
+
+    fn run(&self, input: &[InputValue], side: Side) -> Result<ReplayRun> {
+        let at = self.inputs.iter().position(|i| i == input);
+        let known = at.and_then(|at| self.first.borrow_mut()[at][usize::from(side == Side::New)].take());
+        known.unwrap_or_else(|| self.programs.run(input, side, REPLAY_MEMORY_CAP_MB, replay_caps(self.left)))
+    }
+}
+
+/// How long building a replay may take, and running it.
+fn replay_caps(left: &(dyn Fn() -> Duration + Sync)) -> (Duration, Duration) {
+    (REPLAY_BUILD_CAP.min(left()), replay::HANG_AFTER.min(left()))
 }
 
 /// One run of the search: the inputs its harness tries, the stand-ins it has,
@@ -904,7 +962,7 @@ impl Run<'_> {
                 other.map(|why| format!("no difference found, but {why}"))
             });
             if let Some(why) = why {
-                compared.unreached_lines = None;
+                (compared.unreached_lines, compared.real_runs) = (None, None);
                 leave_open(&mut compared.outcome, why);
             }
         }
@@ -999,12 +1057,14 @@ impl Run<'_> {
         let mut reached = old_unit.reachable(name).globals;
         reached.extend(new_unit.reachable(name).globals);
         let mut globals = Vec::new();
+        let mut elsewhere = Vec::new();
         for g in &reached {
             let (Some(old_decl), Some(decl)) = (old_vars.get(g), new_vars.get(g)) else { continue };
             let (defined_in_old, defined_in_new) = (old_defined.contains(g), new_defined.contains(g));
             // What is left out here, `audit::unseen` looks for before a `same`.
             let kinds = [global_kind(old_decl, &old.types), global_kind(decl, types)];
             if !defined_in_old && !defined_in_new && kinds != [GlobalKind::Tracked, GlobalKind::Tracked] {
+                elsewhere.push(g.clone());
                 continue;
             }
             // `const` in one version only: neither a constant of both nor one
@@ -1259,14 +1319,15 @@ impl Run<'_> {
         // version has stand-ins for what it calls, from its own prototypes.
         // The real library sets errno too, so there it counts only for a
         // function that names it.
-        let programs = |folder: &str,
+        let programs = |(folder, afar): (&str, bool),
                         texts: [&str; 2],
                         errno: bool,
                         stand_ins: &dyn Fn(&ParsedUnit) -> Result<StandIns, Unsupported>| {
             let text = |unit: &ParsedUnit, text: &str, plan: &Plan, side: Side| {
                 let endings = if side == Side::Old { &old_endings } else { &new_endings };
                 let stand_ins = stand_ins(unit)?.with_assert(asserts).with_endings(endings.clone()).in_program_of(side);
-                let generated = format!("{}{}", plan.clone().with_errno(errno).replay(side), stand_ins.replay());
+                let plan = plan.clone().with_errno(errno).from_afar(afar);
+                let generated = format!("{}{}", plan.replay(side), stand_ins.replay());
                 Ok(format!("{text}{}", tag.apply(&generated)))
             };
             Programs::new(
@@ -1277,14 +1338,19 @@ impl Run<'_> {
                 text(new, texts[1], &new_plan, Side::New),
             )
         };
-        let library = programs("library", [&old_text, &new_text], names_errno, &|_| Ok(StandIns::none()));
-        let stand_ins = programs("stand-ins", [&replayed[0], &replayed[1]], errno, &|unit| {
-            let used = unit.unit.names_used(name);
-            let outside: Vec<String> = outside.iter().filter(|n| used.contains(*n)).cloned().collect();
-            let stand_ins = StandIns::new(&outside, &unit.prototypes, bounds, &unit.types, [&unit.no_return; 2])?;
-            let stand_ins = stand_ins.with_more(calls.with(), &unit.prototypes, &unit.types)?;
-            Ok(stand_ins.showing(&shown, shows_errno, &unit.types))
-        });
+        let library_programs = |to| programs(to, [&old_text, &new_text], names_errno, &|_| Ok(StandIns::none()));
+        let library = library_programs(("library", false));
+        let stand_in_programs = |to, text: bool| {
+            programs(to, [&replayed[0], &replayed[1]], errno, &|unit| {
+                let used = unit.unit.names_used(name);
+                let outside: Vec<String> = outside.iter().filter(|n| used.contains(*n)).cloned().collect();
+                let all = StandIns::new(&outside, &unit.prototypes, bounds, &unit.types, [&unit.no_return; 2])?
+                    .with_more(calls.with(), &unit.prototypes, &unit.types)?
+                    .showing(&shown, shows_errno, &unit.types);
+                Ok(if text { all } else { all.without_text() })
+            })
+        };
+        let stand_ins = stand_in_programs(("stand-ins", false), true);
         let run = |programs: &Programs, inputs: &[InputValue], side: Side| {
             let bin = programs.get(side, REPLAY_BUILD_CAP.min(left()))?;
             let done = replay::run(&self.tc, bin, inputs, &tag, replay::HANG_AFTER.min(left()), REPLAY_MEMORY_CAP_MB)?;
@@ -1306,6 +1372,12 @@ impl Run<'_> {
             }
             _ => None,
         });
+        let mut answers = model_stand_ins.number_types(types);
+        answers.retain(|_, t| !t.answer.is_empty());
+        let mut numbers = plan.numbers(types);
+        for (name, t) in &answers {
+            numbers.add(&format!("shipm_rets_{name}"), "", &t.answer);
+        }
         // Small unwind bounds first: most differences show within a loop
         // iteration or two, and a run at the full bound can outgrow the time
         // or memory cap where a small one finishes in seconds.
@@ -1335,6 +1407,7 @@ impl Run<'_> {
                 if t.full {
                     hit = HitBounds::of(&found, &bounds_now);
                 }
+                numbers.store(&mut found);
                 match settle(&found, &replays, crash_doubt.as_deref(), t.full && unwind == bounds.unwind) {
                     // A replay the cap cut short says nothing more than that.
                     Outcome::Unknown { .. } if left().is_zero() => time_cap(),
@@ -1416,10 +1489,10 @@ impl Run<'_> {
         let mut generated = tried.generated();
         // The same runs with questions in place of the checks. Text takes no
         // part in what is reached, and costs the most.
-        let asking = |questions: &Questions| {
-            let harness = plan.reach(ends_runs, reach::COMPARED);
-            let stand_ins = writing.without_text().asking(reach::ENDED).model();
-            let generated = tag.apply(&format!("{}{harness}{stand_ins}", questions.asks));
+        let asking = |questions: &Questions, stand_ins: &StandIns| {
+            let harness = plan.reach(ends_runs, &questions.before, reach::COMPARED);
+            let stand_ins = stand_ins.without_text().asking(reach::ENDED).model();
+            let generated = tag.apply(&format!("{}{harness}{stand_ins}{}", questions.asks, questions.after));
             tell(&format!("{}{generated}", questions.unit))
         };
         if let Outcome::BothMisbehave { .. } = outcome {
@@ -1433,11 +1506,12 @@ impl Run<'_> {
                 old_model: &enums[0].tell(&old_model),
                 models: texts.iter().map(|text| model(text)).collect(),
                 ends: ends.as_ref().map(|t| model(&t.generated_behind())),
-                asks: (asking(&questions), &questions),
+                asks: (asking(&questions, &writing), &questions),
                 has_constructors,
                 bounds: hit.within,
                 full_unwind: bounds.unwind,
                 replays: &replays,
+                numbers: &numbers,
                 left: &left,
             };
             let (found, asked) = behind.look(outcome);
@@ -1465,7 +1539,7 @@ impl Run<'_> {
                 leave_open(&mut outcome, why);
             }
         }
-        let mut unreached_lines = None;
+        let (mut unreached_lines, mut real_runs) = (None, None);
         if let Outcome::Same { bounded, .. } = outcome {
             // The same pair at the same bounds, with questions in place of
             // the checks. The search alone cannot tell "no difference" from
@@ -1474,28 +1548,91 @@ impl Run<'_> {
             // program. A constructor that never lets the harness start needs
             // no check of its own: nothing is compared then, which is the
             // first question.
-            let ask = |questions: &Questions| -> Option<Result<reach::Answer, String>> {
-                fs::write(model_dir.join("reach.i"), asking(questions)).ok()?;
-                let files = [PathBuf::from("reach.i"), PathBuf::from("old.i")];
+            let ask_with = |questions: &Questions, stand_ins: &StandIns| -> Option<Result<reach::Answer, String>> {
+                fs::write(model_dir.join("reach.i"), asking(questions, stand_ins)).ok()?;
+                fs::write(model_dir.join("reach-old.i"), enums[0].tell(&questions.old_unit)).ok()?;
+                let files = [PathBuf::from("reach.i"), PathBuf::from("reach-old.i")];
                 let program = cbmc::link(&self.tc, &model_dir, &files, &tag, left()).ok()??;
                 if let Some(why) = audit::objection(&program, &known) {
                     return Some(Err(why));
                 }
                 questions.read(&cbmc::reached(&self.tc, &model_dir, &tag, &hit.within, left()).ok()?).map(Ok)
             };
+            // The real programs' stand-ins write nothing. An input that leads
+            // somewhere only after such a write would not lead there in them,
+            // so the inputs come from a run without. What that one does not
+            // reach, the one with the writes may.
+            let ask = |questions: &Questions| -> Option<Result<reach::Answer, String>> {
+                let answer = match ask_with(questions, &model_stand_ins)? {
+                    Ok(answer) if writing.is_writing() && !answer.reached_all() => answer,
+                    other => return Some(other),
+                };
+                let wide = ask_with(questions, &writing)?;
+                Some(wide.map(|wide| match answer.inputs.is_empty() {
+                    true => wide,
+                    false => reach::Answer { inputs: answer.inputs, ..wide },
+                }))
+            };
             let asked = |t: &Traced| reach::asked(name, change, source, old, new, &t.differs).ok().flatten();
             let asked = self.traced.get(&change.path).and_then(asked);
-            let questions = asked.and_then(|a| Questions::new(&new_model, &new.origins, &change.path, &a, &tag).ok());
-            // Marks that do not compile must not hide that nothing was
-            // compared.
-            match questions.and_then(|q| ask(&q)).or_else(|| ask(&Questions::none(&new_model))) {
+            let answers: Vec<String> = answers.into_keys().collect();
+            let inputs = plan.inputs();
+            let functions = [old_unit, new_unit].map(|unit| unit.reachable(name).functions);
+            let versions = [
+                reach::Version { unit: &old_model, functions: &functions[0], origins: &old.origins },
+                reach::Version { unit: &new_model, functions: &functions[1], origins: &new.origins },
+            ];
+            let [was, is] = &versions;
+            let questions =
+                Questions::new(name, [was, is], &change.path, asked.as_ref(), (&inputs, &answers), &tag).ok();
+            let plain = || Questions::plain([&old_model, &new_model], (&inputs, &answers));
+            // The programs are built while the model checker answers. Marks
+            // that do not compile must not hide that nothing was compared.
+            // Text that the C library would have written is not compared in
+            // the model, so not in these programs either.
+            let written = model_stand_ins.take_written_text();
+            let without_text = written.then(|| stand_in_programs(("without-text", false), false));
+            let stand_ins = without_text.as_ref().unwrap_or(&stand_ins);
+            let pairs: Vec<Programs> = if outside.is_empty() { vec![stand_ins] } else { vec![&library, stand_ins] }
+                .into_iter()
+                .map(|programs| programs.unaligned(&elsewhere))
+                .collect();
+            let flags = self.flags_of(change).map(|f| [f.dialect(), f.compared].concat()).unwrap_or_default();
+            let far_stand_ins = stand_in_programs(("far-stand-ins", true), false);
+            let far_library = library_programs(("far-library", true));
+            let built: Vec<Programs> =
+                if outside.is_empty() { vec![&far_stand_ins] } else { vec![&far_library, &far_stand_ins] }
+                    .into_iter()
+                    .map(|programs| programs.as_built(&flags, &elsewhere))
+                    .collect();
+            let build_cap = REPLAY_BUILD_CAP.min(left());
+            let answer = std::thread::scope(|scope| {
+                for programs in pairs.iter().chain(&built) {
+                    tools::spawn(scope, || programs.get(Side::Old, build_cap).is_ok());
+                }
+                questions.and_then(|q| ask(&q)).or_else(|| ask(&plain()))
+            });
+            match answer {
                 Some(Err(reason)) => outcome = Outcome::Unknown { reason },
                 // Without a bound in the way, two runs that both end in a
                 // failed assert, or a call that does not return, end alike.
                 Some(Ok(answer)) if !answer.compared && (bounded || !answer.ended) => {
                     outcome = Outcome::Unknown { reason: hit.nothing_compared() };
                 }
-                Some(Ok(answer)) => unreached_lines = answer.unreached,
+                Some(Ok(answer)) => {
+                    let inputs = (answer.inputs.as_slice(), &numbers);
+                    let tried = self.try_real(inputs, (&pairs, &built), [old, new], crash_doubt.as_deref(), &left);
+                    match tried {
+                        Tried::Same(runs) => (unreached_lines, real_runs) = (answer.unreached, Some(runs)),
+                        Tried::Not(Outcome::Unknown { reason }) => {
+                            let cap = if left().is_zero() { "time cap; " } else { "" };
+                            let reason =
+                                if left().is_zero() { NOT_ALL_RAN.to_string() } else { self.scrub(&reason, dir) };
+                            outcome = Outcome::Unknown { reason: format!("{cap}{reason}") };
+                        }
+                        Tried::Not(found) => outcome = found,
+                    }
+                }
                 None => {
                     let cap = if left().is_zero() { "time cap; " } else { "" };
                     outcome = Outcome::Unknown { reason: format!("{cap}{NOT_ASKED}") };
@@ -1520,9 +1657,50 @@ impl Run<'_> {
             library_models,
             globals: compared_globals,
             unreached_lines,
+            real_runs,
             return_base_type: types.base_type(&f.return_type).unwrap_or_default(),
             base_types: f.params.iter().map(|p| types.number_type(&p.type_text).unwrap_or_default()).collect(),
         })
+    }
+
+    /// Runs both versions of `units` as real programs on `inputs`, each of
+    /// `pairs` in turn (see [`try_out`]). `built` are the same pairs as the
+    /// project builds them.
+    fn try_real(
+        &self,
+        (inputs, numbers): (&[Vec<InputValue>], &Numbers),
+        (pairs, built): (&[Programs], &[Programs]),
+        units: [&ParsedUnit; 2],
+        crash_doubt: Option<&str>,
+        left: &(dyn Fn() -> Duration + Sync),
+    ) -> Tried {
+        let inputs = &numbers.stored(inputs);
+        let located = |run: ReplayRun, side: Side| {
+            let run = numbers.one_nan(run);
+            run.located(&units[usize::from(side == Side::New)].origins, &|file| self.source_name(file))
+        };
+        // The first runs are made here, the few that follow when they are asked for.
+        let first: Vec<Runs> = pairs.iter().map(|p| Runs::of(p, inputs.clone(), left)).collect();
+        let first_built: Vec<Runs> = built.iter().zip(&first).map(|(p, f)| Runs::of(p, f.ended(), left)).collect();
+        let zeroed = pairs.iter().any(Programs::zeroed).then_some(ZEROED);
+        let others: Vec<Programs> = pairs.iter().map(|p| p.in_other_memory()).collect();
+        let of = |runs: &Runs, input: &[InputValue], side: Side| Ok(located(runs.run(input, side)?, side));
+        let of = &of;
+        let runs: Vec<_> = first.iter().map(|runs| move |i: &[InputValue], side: Side| of(runs, i, side)).collect();
+        let builts: Vec<_> =
+            first_built.iter().map(|runs| move |i: &[InputValue], side: Side| of(runs, i, side)).collect();
+        let agains: Vec<_> = others
+            .iter()
+            .map(|programs| {
+                move |layout: usize, input: &[InputValue], side: Side| {
+                    let run = programs.run_laid_out(layout, input, side, REPLAY_MEMORY_CAP_MB, replay_caps(left));
+                    Ok(located(run?, side))
+                }
+            })
+            .collect();
+        let pairs: Vec<Twice> =
+            runs.iter().zip(&agains).zip(&builts).map(|((run, again), built)| Twice { run, again, built }).collect();
+        try_out(inputs, &pairs, crash_doubt.or(zeroed))
     }
 
     /// Why finding no difference in `name` says nothing, or `None`: its

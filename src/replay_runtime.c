@@ -23,10 +23,17 @@
  * version: src/replay.rs reads these lines as untrusted text. */
 #include <errno.h>
 #include <fcntl.h>
-#include <sanitizer/asan_interface.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#ifdef __SANITIZE_ADDRESS__
+#include <sanitizer/asan_interface.h>
+#else
+/* As the project builds it: nothing says where an object ends, so no text is
+ * read, and none is compared. */
+#define __asan_region_is_poisoned(from, size) 1
+#endif
 
 /* src/replay.rs reads this status as "a failed assert, exit, or a call to
  * a function that does not return, ended the run". */
@@ -39,32 +46,99 @@ void shipm_harness(void);
 
 static int input_count;
 static char **input_args;
-static FILE *results;
+/* Where the results go; -1 before main(). */
+static int results = -1;
 /* A pipe that bytes of the code under check are copied through. */
 static int copy_from, copy_to;
 
-static void put_string(const char *s)
+/* The program can have stand-ins of its own for what the C library calls
+ * fprintf, write or dup2, and they report through this file. So it writes with
+ * no function of stdio, and asks the kernel through names of the C library
+ * that no code under check calls. */
+extern ssize_t kernel_write(int, const void *, size_t) __asm__("__write");
+extern ssize_t kernel_read(int, void *, size_t) __asm__("__read");
+extern int kernel_open(const char *, int, ...) __asm__("__open");
+extern int kernel_close(int) __asm__("__close");
+extern int kernel_fcntl(int, int, ...) __asm__("__fcntl");
+extern int kernel_dup2(int, int) __asm__("__dup2");
+extern int kernel_pipe(int[2]) __asm__("__pipe");
+extern int library_setvbuf(FILE *, char *, int, size_t) __asm__("_IO_setvbuf");
+
+static char waiting[4096];
+static size_t waiting_size;
+
+static void hand_on(void)
 {
-  fputc('"', results);
+  size_t done = 0;
+  while (done < waiting_size) {
+    ssize_t n = kernel_write(results, waiting + done, waiting_size - done);
+    if (n < 0 && errno == EINTR)
+      continue;
+    if (n <= 0)
+      break;
+    done += (size_t)n;
+  }
+  waiting_size = 0;
+}
+
+static void put_char(char c)
+{
+  if (waiting_size == sizeof waiting)
+    hand_on();
+  waiting[waiting_size++] = c;
+}
+
+static void put(const char *s)
+{
+  for (; *s; s++)
+    put_char(*s);
+}
+
+static void put_byte(unsigned char c)
+{
+  put_char("0123456789abcdef"[c >> 4]);
+  put_char("0123456789abcdef"[c & 15]);
+}
+
+/* What stands between the quotes of a JSON string. */
+static void put_escaped(const char *s)
+{
   for (; *s; s++) {
     unsigned char c = (unsigned char)*s;
+    if (c < 0x20) {
+      put("\\u00");
+      put_byte(c);
+      continue;
+    }
     if (c == '"' || c == '\\')
-      fprintf(results, "\\%c", c);
-    else if (c < 0x20)
-      fprintf(results, "\\u%04x", c);
-    else
-      fputc(c, results);
+      put_char('\\');
+    put_char(*s);
   }
-  fputc('"', results);
+}
+
+static void put_string(const char *s)
+{
+  put_char('"');
+  put_escaped(s);
+  put_char('"');
+}
+
+static void put_strings(const char *before, const char *what, const char *after)
+{
+  put_char('"');
+  put_escaped(before);
+  put_escaped(what);
+  put_escaped(after);
+  put_char('"');
 }
 
 static void put_hex(const void *from, unsigned long size)
 {
   const unsigned char *p = from;
-  fputc('"', results);
+  put_char('"');
   for (unsigned long k = 0; k < size; k++)
-    fprintf(results, "%02x", p[k]);
-  fputc('"', results);
+    put_byte(p[k]);
+  put_char('"');
 }
 
 /* Any NaN equals any NaN, so each is written as the same one. */
@@ -91,16 +165,14 @@ static void put_float_hex(const void *from, unsigned long size)
  * takes none of them with it. */
 static void end_line(void)
 {
-  fputs("}\n", results);
-  fflush(results);
+  put("}\n");
+  hand_on();
 }
 
 static void problem(const char *before, const char *what, const char *after)
 {
-  char text[512];
-  snprintf(text, sizeof text, "%s%s%s", before, what, after);
-  fputs("{\"problem\":", results);
-  put_string(text);
+  put("{\"problem\":");
+  put_strings(before, what, after);
   end_line();
 }
 
@@ -113,7 +185,34 @@ static int hex_digit(int c)
   return -1;
 }
 
-void shipm_read_input(const char *name, void *to, unsigned long size)
+/* Of replay_moves.c, which is only in a program for other memory. */
+extern __attribute__((weak)) const int shipm_other_memory;
+extern __attribute__((weak)) volatile char shipm_moves_data[];
+extern __attribute__((weak)) const volatile char shipm_moves_constants[];
+extern __attribute__((weak)) void shipm_moves_code(void);
+
+/* Leaves other bytes where the function's locals will be. */
+static __attribute__((noinline, no_sanitize("address"))) void fill_stack(void)
+{
+  volatile char below[1 << 15];
+  if (&shipm_other_memory)
+    for (unsigned long k = 0; k < sizeof below; k++)
+      below[k] = 90;
+}
+
+/* The allocator hands out the same addresses in each run, of each size one
+ * after the other. Naming the rest here keeps it in the program. */
+static void move_memory(void)
+{
+  if (!&shipm_other_memory || !shipm_moves_code || !shipm_moves_data[0] || !shipm_moves_constants[0])
+    return;
+  for (unsigned long size = 1; size < 1 << 12; size += size / 4 + 1)
+    for (int k = 0; k < shipm_other_memory; k++)
+      if (!malloc(size))
+        return;
+}
+
+static void read_input(const char *name, void *to, unsigned long size)
 {
   size_t len = strlen(name);
   unsigned char *out = to;
@@ -141,6 +240,12 @@ void shipm_read_input(const char *name, void *to, unsigned long size)
   problem("input ", name, " missing");
 }
 
+void shipm_read_input(const char *name, void *to, unsigned long size)
+{
+  read_input(name, to, size);
+  fill_stack();
+}
+
 void shipm_report_assume(const char *what, int holds)
 {
   if (!holds)
@@ -156,18 +261,18 @@ void shipm_report_bound(const char *id)
 
 void shipm_report_value(const char *what, const void *from, unsigned long size)
 {
-  fputs("{\"value\":", results);
+  put("{\"value\":");
   put_string(what);
-  fputs(",\"hex\":", results);
+  put(",\"hex\":");
   put_hex(from, size);
   end_line();
 }
 
 void shipm_report_float(const char *what, const void *from, unsigned long size)
 {
-  fputs("{\"value\":", results);
+  put("{\"value\":");
   put_string(what);
-  fputs(",\"hex\":", results);
+  put(",\"hex\":");
   put_float_hex(from, size);
   end_line();
 }
@@ -180,23 +285,23 @@ static int errno_at_call;
 void shipm_report_call(const char *name)
 {
   errno_at_call = errno;
-  fputs("{\"call\":", results);
+  put("{\"call\":");
   put_string(name);
-  fputs(",\"args\":[", results);
+  put(",\"args\":[");
   call_args = 0;
 }
 
 void shipm_report_arg(const void *from, unsigned long size)
 {
   if (call_args++)
-    fputc(',', results);
+    put_char(',');
   put_hex(from, size);
 }
 
 void shipm_report_float_arg(const void *from, unsigned long size)
 {
   if (call_args++)
-    fputc(',', results);
+    put_char(',');
   put_float_hex(from, size);
 }
 
@@ -207,7 +312,7 @@ static int copy_byte(const char *p, unsigned char *to)
 {
   if (__asan_region_is_poisoned((void *)p, 1))
     return 0;
-  return write(copy_to, p, 1) == 1 && read(copy_from, to, 1) == 1;
+  return kernel_write(copy_to, p, 1) == 1 && kernel_read(copy_from, to, 1) == 1;
 }
 
 /* At most `most` characters, up to and with a zero byte. What cannot be read
@@ -236,7 +341,7 @@ void shipm_report_text(const char *what, const char *text)
 
 void shipm_report_call_end(void)
 {
-  fputc(']', results);
+  put_char(']');
   end_line();
   errno = errno_at_call;
 }
@@ -253,13 +358,10 @@ int shipm_get_errno(void)
 
 static void stop(const char *before, const char *what, const char *after)
 {
-  if (!results)
+  if (results < 0)
     _exit(2); /* a constructor, before main(): not the function's doing */
-  size_t size = strlen(before) + strlen(what) + strlen(after) + 1;
-  char text[size];
-  snprintf(text, size, "%s%s%s", before, what, after);
-  fputs("{\"stopped\":", results);
-  put_string(text);
+  put("{\"stopped\":");
+  put_strings(before, what, after);
   end_line();
   _exit(STOPPED);
 }
@@ -270,27 +372,41 @@ void shipm_report_assert(const char *assertion)
 }
 
 /* The integers handed to a function that does not return, which say how the
- * run ends: quit(1). */
+ * run ends: "(1" for quit(1). A list that is too long ends early. */
 static char end_numbers[256];
+static size_t end_numbers_size;
+
+static void add_number(long long value)
+{
+  char digits[24];
+  int n = 0;
+  unsigned long long left = value < 0 ? -(unsigned long long)value : (unsigned long long)value;
+  do
+    digits[n++] = (char)('0' + left % 10);
+  while (left /= 10);
+  if (value < 0)
+    digits[n++] = '-';
+  digits[n++] = end_numbers_size ? ',' : '(';
+  while (n > 0 && end_numbers_size < sizeof end_numbers - 1)
+    end_numbers[end_numbers_size++] = digits[--n];
+}
 
 void shipm_report_number(long long value)
 {
-  size_t used = strlen(end_numbers);
-  snprintf(end_numbers + used, sizeof end_numbers - used, "%s%lld", used ? "," : "", value);
+  add_number(value);
 }
 
 void shipm_report_no_return(const char *name)
 {
-  char text[sizeof end_numbers + 2];
-  snprintf(text, sizeof text, "(%s)", end_numbers);
-  stop("", name, text);
+  stop(name, end_numbers_size ? end_numbers : "(", ")");
 }
 
 void shipm_report_exit(const char *name, int status)
 {
-  char text[32];
-  snprintf(text, sizeof text, "(%d)", status);
-  stop(name, text, "");
+  end_numbers_size = 0;
+  memset(end_numbers, 0, sizeof end_numbers);
+  add_number(status);
+  stop(name, end_numbers, ")");
 }
 
 /* Where p stands in the buffer of size bytes at base, or -1 when it left it
@@ -305,32 +421,32 @@ int main(int argc, char **argv)
 {
   /* The results get a descriptor of their own, far from the ones the code
    * under check opens. */
-  int fd = fcntl(STDOUT_FILENO, F_DUPFD_CLOEXEC, 100);
-  int nowhere = open("/dev/null", O_WRONLY);
-  if (fd < 0 || nowhere < 0 || dup2(nowhere, STDOUT_FILENO) < 0)
+  int fd = kernel_fcntl(STDOUT_FILENO, F_DUPFD_CLOEXEC, 100);
+  int nowhere = kernel_open("/dev/null", O_WRONLY);
+  if (fd < 0 || nowhere < 0 || kernel_dup2(nowhere, STDOUT_FILENO) < 0)
     return 2;
-  close(nowhere);
+  kernel_close(nowhere);
   /* The C library asks whether standard output is a terminal when it is first
    * written to, which sets errno: here, before the function runs. */
-  setvbuf(stdout, NULL, _IOFBF, BUFSIZ);
+  library_setvbuf(stdout, NULL, _IOFBF, BUFSIZ);
   int copy[2];
-  if (pipe(copy) != 0)
+  if (kernel_pipe(copy) != 0)
     return 2;
-  copy_from = fcntl(copy[0], F_DUPFD_CLOEXEC, 100);
-  copy_to = fcntl(copy[1], F_DUPFD_CLOEXEC, 100);
+  copy_from = kernel_fcntl(copy[0], F_DUPFD_CLOEXEC, 100);
+  copy_to = kernel_fcntl(copy[1], F_DUPFD_CLOEXEC, 100);
   if (copy_from < 0 || copy_to < 0)
     return 2;
-  close(copy[0]);
-  close(copy[1]);
-  results = fdopen(fd, "w");
-  if (!results)
-    return 2;
+  kernel_close(copy[0]);
+  kernel_close(copy[1]);
+  results = fd;
   input_count = argc - 1;
   input_args = argv + 1;
-  fputs("{\"started\":true", results);
+  put("{\"started\":true");
   end_line();
+  move_memory();
+  fill_stack();
   shipm_harness();
-  fputs("{\"done\":true", results);
+  put("{\"done\":true");
   end_line();
   /* Not a return: nothing the unit registered to run at exit runs. */
   _exit(0);

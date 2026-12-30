@@ -13,7 +13,7 @@ use anyhow::Result;
 use crate::cbmc::{CbmcResult, Property, Status};
 use crate::model::{InputValue, Outcome};
 use crate::rename::OLD_SUFFIX;
-use crate::replay::{differences, ended, own_names, End, ReplayRun, Side};
+use crate::replay::{differences, ended, own_names, End, ReplayRun, Side, LAYOUTS};
 use crate::writes;
 
 /// A way to run one version on an input. It is given the input and nothing
@@ -192,6 +192,252 @@ pub fn past_the_bounds(cbmc: &CbmcResult, replays: &[Replay], crash_doubt: Optio
 }
 
 const PAST_A_BOUND: &str = "the new version passes a bound of the check";
+
+/// The ways to run both versions on one input: as every finding is replayed;
+/// `again`, the same code where whatever a program does not set itself holds
+/// something else and everything stands at other addresses, in a layout of
+/// its own for each number below [`LAYOUTS`]; and `built` with the project's
+/// own flags and no sanitizer.
+pub struct Twice<'a> {
+    pub run: Replay<'a>,
+    pub again: Again<'a>,
+    pub built: Replay<'a>,
+}
+
+/// A [`Replay`] in one of the [`LAYOUTS`].
+pub type Again<'a> = &'a dyn Fn(usize, &[InputValue], Side) -> Result<ReplayRun>;
+
+/// What real runs say about a function in which the model checker found no
+/// difference.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Tried {
+    /// Both versions ran on all of this many inputs and differed on none; on
+    /// one at least they came to the end and did the same. How fast the
+    /// machine is does not show in it.
+    Same(u32),
+    /// The model is wrong about this code: a finding, or `unknown`.
+    Not(Outcome),
+}
+
+/// The model checker found no difference in its model of the code. Whether
+/// the model is right about the code is a question of its own, so the real
+/// programs run on `inputs`, which go through the code: a difference between
+/// them counts as one anywhere else does.
+///
+/// The model speaks against such a difference, so it has to hold in more runs
+/// than a proposed one does: for each of the [`LAYOUTS`], each version does
+/// the same again, in its own program and in that of [`Twice::again`]. What
+/// depends on an address, on memory that nothing set, on the clock or on
+/// chance does not, and then no run of this pair of programs is a finding or
+/// stands behind a `same`, on any input: by chance they also agree. An input
+/// on which both versions fail a check says nothing. When none is left there
+/// is no `same`.
+///
+/// Where the two agree, so must they as the project builds them. A difference
+/// that is there only then is no finding, since the code has no one meaning
+/// (it breaks a promise the optimizer relies on, or asks what stands behind
+/// an array), and it leaves no `same`.
+///
+/// Nor is there one when time ran out before every input had run: a slow
+/// machine, or code that makes itself slow, would leave out the input that
+/// tells, and the receipt would name another number each time.
+pub fn try_out(inputs: &[Vec<InputValue>], pairs: &[Twice], crash_doubt: Option<&str>) -> Tried {
+    let (mut agreed, mut all_ran) = (false, true);
+    let mut best: Option<(u8, Outcome)> = None;
+    let mut open: Option<String> = None;
+    let mut why_not: Option<String> = None;
+    for pair in pairs {
+        // What this pair adds: whether both versions agree on an input, and
+        // how many runs there were none of.
+        let (mut agrees, mut late, mut failed) = (false, false, 0);
+        let before = best.clone();
+        for input in inputs {
+            let best_rank = best.as_ref().map(|(rank, _)| *rank);
+            match try_one(input, pair, best_rank, crash_doubt) {
+                Ok(One::Agrees) => agrees = true,
+                Ok(One::Finding(rank, outcome)) => best = Some((rank, outcome)),
+                Ok(One::Open(why)) => open = open.or(Some(why)),
+                Ok(One::Nothing(why)) => why_not = why_not.or(Some(why)),
+                Ok(One::Late) => late = true,
+                Err(e) => {
+                    failed += 1;
+                    why_not = why_not.or(Some(format!("{e:#}")));
+                }
+                Ok(One::Unsteady) => {
+                    why_not = why_not.or(Some(NOT_STEADY.into()));
+                    // A difference on another input held each time, so what
+                    // another pair of programs does makes it no `same`.
+                    if best != before {
+                        open = open.or(Some(NOT_STEADY.into()));
+                        best = before;
+                    }
+                    (agrees, late, failed) = (false, false, 0);
+                    break;
+                }
+            }
+            if best.as_ref().is_some_and(|(rank, _)| *rank == 0) {
+                break;
+            }
+        }
+        agreed |= agrees;
+        // Where every run failed there are no such programs: the C library
+        // has not all the outside code. The other pair stands alone then.
+        all_ran &= !late && (failed == 0 || failed == inputs.len());
+    }
+    let unknown = |reason: String| Tried::Not(Outcome::Unknown { reason });
+    match (best, open) {
+        (Some((_, outcome)), _) => Tried::Not(outcome),
+        (None, Some(why)) => unknown(why),
+        (None, None) if !all_ran => unknown(NOT_ALL_RAN.into()),
+        (None, None) if agreed => Tried::Same(inputs.len() as u32),
+        (None, None) => unknown(match why_not {
+            Some(why) => format!("{NO_REAL_RUN}: {why}"),
+            None => NO_REAL_RUN.into(),
+        }),
+    }
+}
+
+/// No real run stands behind what the model checker says.
+pub const NO_REAL_RUN: &str = "no difference was found, but no run of the two real programs confirms it";
+/// Some of the runs are missing.
+pub const NOT_ALL_RAN: &str = "no difference was found, but the two real programs did not get to run on every input";
+/// Why an input on which both versions fail says nothing.
+const BOTH_FAIL: &str = "both versions fail a check on an input that the model checker finds no fault with";
+/// What a run says of an allocation in [`NO_ROOM`].
+const TOO_LARGE: &str = "the sanitizer has no room for an allocation as large as the input asks for";
+/// The same where neither run came to an end.
+const NEITHER_ENDED: &str = "neither version ended";
+/// The programs that the project's own flags give are not alike.
+pub const NOT_AS_BUILT: &str =
+    "built with the project's own flags and without a sanitizer, the two real programs differ on one input";
+/// There are none.
+pub const NO_BUILD: &str = "the two versions could not be built with the project's own flags";
+/// They say nothing.
+const BUILT_ENDS: &str = "built with the project's own flags, neither program came to its end";
+/// Why one says nothing on which a run was another one the next time.
+const NOT_STEADY: &str = "what the programs do is not the same from run to run";
+/// A difference that was there and could not be looked at again.
+const NOT_CONFIRMED: &str = "the two real programs differ on one input, and running them again failed";
+
+/// What the real programs show on one input.
+enum One {
+    /// Both ran to the end, and did the same.
+    Agrees,
+    /// A finding and its [`rank`].
+    Finding(u8, Outcome),
+    /// They differ, in a way that is no finding: no `same` either.
+    Open(String),
+    /// Nothing, for this reason.
+    Nothing(String),
+    /// Time ran out before both had run.
+    Late,
+    /// They differ, and one of them is not the same from run to run.
+    Unsteady,
+}
+
+fn try_one(inputs: &[InputValue], pair: &Twice, best_rank: Option<u8>, crash_doubt: Option<&str>) -> Result<One> {
+    let mut runs = Vec::new();
+    for side in [Side::Old, Side::New] {
+        let run = (pair.run)(inputs, side)?;
+        if run.is_late() {
+            return Ok(One::Late);
+        }
+        if let Some(why) = why_cut(&run) {
+            return Ok(One::Nothing(why));
+        }
+        runs.push(run);
+    }
+    let (old, new) = (&runs[0], &runs[1]);
+    // Also when the two reports are not worded alike, and when it took an
+    // answer of a stand-in.
+    if gone_wrong(old).is_some() && gone_wrong(new).is_some() {
+        let neither_ended = old.never_ended() && new.never_ended();
+        return Ok(One::Nothing(if neither_ended { NEITHER_ENDED } else { BOTH_FAIL }.into()));
+    }
+    let Some(outcome) = finding(inputs, old, new) else {
+        return Ok(try_built(inputs, pair));
+    };
+    let rank = rank(&outcome, old.used_stand_in() || new.used_stand_in());
+    let found = match crash_doubt {
+        Some(why) if [old, new].iter().any(|run| gone_wrong(run).is_some()) => One::Open(why.into()),
+        _ if best_rank.is_some_and(|best| rank >= best) => return Ok(One::Nothing(String::new())),
+        _ => One::Finding(rank, outcome),
+    };
+    // A version that tosses a coin does the same in all of these once in
+    // 16,384 times.
+    for layout in 0..LAYOUTS {
+        for (side, first) in [(Side::Old, old), (Side::New, new)] {
+            for again in [(pair.again)(layout, inputs, side), (pair.run)(inputs, side)] {
+                match again {
+                    Ok(run) if why_cut(&run).is_none() && run != *first => return Ok(One::Unsteady),
+                    Ok(run) if why_cut(&run).is_none() => {}
+                    _ => return Ok(One::Open(NOT_CONFIRMED.into())),
+                }
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// What the programs as the project builds them add, on an input where the
+/// others agree.
+fn try_built(inputs: &[InputValue], pair: &Twice) -> One {
+    let both =
+        || -> Result<[ReplayRun; 2]> { Ok([(pair.built)(inputs, Side::Old)?, (pair.built)(inputs, Side::New)?]) };
+    let runs = match both() {
+        Ok(runs) => runs,
+        Err(e) => return One::Open(format!("{NO_BUILD}: {e:#}")),
+    };
+    let [old, new] = &runs;
+    if old.is_late() || new.is_late() {
+        return One::Late;
+    }
+    let ended = |run: &ReplayRun| why_cut(run).is_none() && gone_wrong(run).is_none();
+    match (ended(old), ended(new)) {
+        (false, false) => return One::Nothing(BUILT_ENDS.into()),
+        (true, true) if finding(inputs, old, new).is_none() => return One::Agrees,
+        _ => {}
+    }
+    // The clock, or chance, can tell them apart as well.
+    for _ in 0..BUILT_AGAIN {
+        match both() {
+            Ok(again) if again.iter().any(ReplayRun::is_late) => return One::Late,
+            Ok(again) if again == runs => {}
+            Ok(_) => return One::Unsteady,
+            Err(_) => return One::Late,
+        }
+    }
+    One::Open(NOT_AS_BUILT.into())
+}
+
+/// How often two programs that differ only as the project builds them run
+/// again. Whatever comes of it there is no `same`, but for one that another
+/// pair of programs gives.
+const BUILT_AGAIN: usize = 3;
+
+/// How a report starts on an allocation that AddressSanitizer has no room for:
+/// a size past its limit, no memory left ("out of memory"), and a count times
+/// a size that no `size_t` holds. It ends the program there, where the C
+/// library gives a null pointer.
+const NO_ROOM: &[&str] = &["allocation-size-too-big", "out", "calloc", "reallocarray"];
+
+/// Why a run says nothing about what its version does.
+fn why_cut(run: &ReplayRun) -> Option<String> {
+    if let End::Crashed(report) = &run.end {
+        let kind = report.strip_prefix("AddressSanitizer: ").and_then(|report| report.split(' ').next());
+        if kind.is_some_and(|kind| NO_ROOM.contains(&kind)) {
+            return Some(TOO_LARGE.into());
+        }
+    }
+    if run.is_settled() {
+        return None;
+    }
+    Some(match (run.problems.first(), &run.end) {
+        (Some(problem), _) => problem.clone(),
+        (None, End::Cut(why)) => why.clone(),
+        _ => "the function's time cap".into(),
+    })
+}
 
 /// The unwind bounds to try, smallest first: the powers of two up to half
 /// of `full`, then `full` itself, so each bound at least doubles the last.

@@ -84,6 +84,7 @@ fn function(name: &str, outcome: Outcome) -> FunctionReceipt {
         stand_in_types: Default::default(),
         library_models: vec![],
         unreached_lines: Some(vec![]),
+        real_runs: None,
     }
 }
 
