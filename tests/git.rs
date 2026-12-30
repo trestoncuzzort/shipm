@@ -41,7 +41,7 @@ fn changed_files_lists_every_file_a_range_changes() {
 }
 
 #[test]
-fn checkout_files_tell_tracked_from_untracked() {
+fn checkout_files_tell_tracked_from_untracked_and_changed_from_unchanged() {
     let dir = two_commit_repo();
     let p = dir.path();
     fs::create_dir_all(p.join("build")).unwrap();
@@ -50,10 +50,20 @@ fn checkout_files_tell_tracked_from_untracked() {
     fs::write(p.join(".env"), "KEY=1\n").unwrap();
     let files = Repo::open(p).unwrap().checkout_files().unwrap();
     assert_eq!(files.tracked, vec!["a.c".to_string(), "notes.txt".to_string()]);
-    // Ignored files count: a build's generated headers usually are.
-    let mut untracked = files.untracked.clone();
-    untracked.sort();
-    assert_eq!(untracked, vec![".env".to_string(), ".gitignore".to_string(), "build/config.h".to_string()]);
+    assert!(files.changed.is_empty(), "{files:?}");
+    // Written again with the same text, or with other line ends, it is the
+    // same file. Told to git as one not to look at, it can still be another.
+    let changed = || Repo::open(p).unwrap().checkout_files().unwrap().changed;
+    let text = fs::read_to_string(p.join("a.c")).unwrap();
+    fs::remove_file(p.join("a.c")).unwrap();
+    fs::write(p.join("a.c"), text.replace('\n', "\r\n")).unwrap();
+    assert!(changed().is_empty());
+    git(p, &["update-index", "--assume-unchanged", "a.c"]);
+    assert!(changed().is_empty());
+    fs::write(p.join("a.c"), "int other;\n").unwrap();
+    fs::remove_file(p.join("notes.txt")).unwrap();
+    let id = Repo::open(p).unwrap().blobs_at("HEAD").unwrap()[&b"a.c"[..]].clone();
+    assert_eq!(changed(), [("a.c".to_string(), Some(id)), ("notes.txt".to_string(), None)].into());
 }
 
 #[test]

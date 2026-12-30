@@ -28,6 +28,7 @@ use crate::audit::{self, Function, Known, Names, Order, Variables};
 use crate::behind::{self, Behind};
 use crate::blind;
 use crate::build::{self, BuildInfo, Cflags, CompileDb, Preprocessed, Preprocessor, Values};
+use crate::buildfiles;
 use crate::cbmc::{self, CbmcResult, Status};
 use crate::cfuncs::Written;
 use crate::changed::{self, changed_in_text, changed_in_units, is_file, Changes};
@@ -281,6 +282,7 @@ fn work(opts: &Options, shared: &Shared, progress: &mut dyn FnMut(&str)) -> Resu
         opts,
         cflags: opts.cflags.as_deref().map(|cflags| Cflags::read(cflags, repo.root())),
         too_large: None,
+        included: BTreeSet::new(),
         sources: [&base, &head].map(|rev| Sources::at(&repo, rev)),
         repo: &repo,
         base: base.clone(),
@@ -319,6 +321,7 @@ fn work(opts: &Options, shared: &Shared, progress: &mut dyn FnMut(&str)) -> Resu
     // What a `.c` file can include, by any name.
     let not_c = entries.iter().flat_map(|f| [&f.old.path, &f.new.path]).filter(|p| !p.ends_with(".c"));
     let included: BTreeSet<String> = not_c.cloned().collect();
+    run.included = included.clone();
     // Every file is read before the first comparison, so that the functions
     // nearest to a change come first in all of them.
     let mut files = Vec::new();
@@ -648,6 +651,8 @@ struct Run<'a> {
     cflags: Option<Cflags>,
     /// Why the head revision is not checked out.
     too_large: Option<String>,
+    /// The changed paths that are no `.c` file.
+    included: BTreeSet<String>,
     /// The files of the base and of the head revision.
     sources: [Sources<'a>; 2],
     started: Instant,
@@ -656,7 +661,8 @@ struct Run<'a> {
     /// What the user's checkout holds, read once, for the generated headers
     /// the preprocessing sandbox may read from it, and the folders the base
     /// has files in.
-    checkout: Option<(CheckoutFiles, BTreeSet<String>)>,
+    /// The last is [`Run::as_built`].
+    checkout: Option<(CheckoutFiles, BTreeSet<String>, BTreeSet<String>)>,
     /// Whose the links on the way to a header folder are.
     checkouts: Checkouts,
     /// Preprocessed units by (head revision?, path), each parsed once, or
@@ -1643,6 +1649,19 @@ impl Run<'_> {
         None
     }
 
+    /// Those of the files git tracks and the build changed that a build of
+    /// either revision writes the same way: both have the file as the
+    /// checkout's commit has it, and the range changes nothing it is known to
+    /// be made from.
+    fn as_built(&self, files: &CheckoutFiles) -> BTreeSet<String> {
+        let is_as_built = |path: &str, id: &str| {
+            self.sources.iter().all(|revision| revision.id(path) == Some(id))
+                && !self.included.iter().any(|changed| buildfiles::can_change(changed, path))
+        };
+        let settled = files.changed.iter().filter(|(path, id)| id.as_deref().is_some_and(|id| is_as_built(path, id)));
+        settled.map(|(path, _)| path.clone()).collect()
+    }
+
     fn unit_uncached(&mut self, head: bool, path: &str, flags: &Flags) -> Result<ParsedUnit> {
         if let Some(why) = self.too_large.as_ref().filter(|_| head) {
             bail!("{why}");
@@ -1657,11 +1676,13 @@ impl Run<'_> {
         if self.checkout.is_none() {
             let base = self.repo.files_at(&self.base)?;
             let base: Vec<_> = base.iter().map(|file| String::from_utf8_lossy(file)).collect();
-            self.checkout =
-                Some((self.repo.checkout_files()?, build::folders_of(base.iter().map(|file| file.as_ref()))));
+            let files = self.repo.checkout_files()?;
+            let as_built = self.as_built(&files);
+            self.checkout = Some((files, build::folders_of(base.iter().map(|file| file.as_ref())), as_built));
         }
-        let (files, base_folders) = self.checkout.as_ref().context("no file list")?;
-        let checkout = build::Checkout { root: self.repo.root(), files, base_folders, checkouts: &self.checkouts };
+        let (files, base_folders, as_built) = self.checkout.as_ref().context("no file list")?;
+        let (root, checkouts) = (self.repo.root(), &self.checkouts);
+        let checkout = build::Checkout { root, files, base_folders, as_built, checkouts };
         let preprocessor = Preprocessor {
             tc: &self.tc,
             worktree: &tree,

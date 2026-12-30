@@ -12,7 +12,7 @@
 //! command also has a time cap, what is left of the run's, and a memory cap.
 
 use std::cell::OnceCell;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
 use std::io::{Seek as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -39,6 +39,10 @@ const SETTINGS: &[&str] = &[
     // a ref `reference-transaction`, and reading an index asks the monitor.
     "core.hooksPath=/dev/null",
     "core.fsmonitor=false",
+    // A file is taken for unchanged only when nothing of it differs: a
+    // `configure` can write one with `cp -p`.
+    "core.trustctime=true",
+    "core.checkStat=default",
     // A checkout stays out of the submodules a pull request names.
     "submodule.recurse=false",
 ];
@@ -51,6 +55,10 @@ const LISTING: &[&str] = &["--no-ext-diff", "--ignore-submodules=none"];
 /// Environment variables that hold the values `--config-env` reads.
 const EMPTY: (&str, &str) = ("SHIPM_GIT_EMPTY", "");
 const FALSE: (&str, &str) = ("SHIPM_GIT_FALSE", "false");
+
+/// The most that is read of the commit of a checkout, to tell which of its
+/// files were changed. A file past it counts as changed.
+const COMPARED_BYTES: u64 = 64 << 20;
 
 /// The run cap of `shipm check` when nobody names another.
 const DEFAULT_CAP: Duration = Duration::from_secs(600);
@@ -121,7 +129,7 @@ impl Git {
         for key in keys.split(|b| *b == 0) {
             let of = |section: &[u8]| key.starts_with(section);
             let values: &[(&str, &str)] = if of(b"filter.") {
-                &[("smudge", EMPTY.0), ("process", EMPTY.0), ("required", FALSE.0)]
+                &[("smudge", EMPTY.0), ("clean", EMPTY.0), ("process", EMPTY.0), ("required", FALSE.0)]
             } else if of(b"hook.") {
                 &[("enabled", FALSE.0)]
             } else {
@@ -274,7 +282,11 @@ impl Repo {
     }
 
     fn changes(&self, what: &[&str]) -> Result<Vec<ChangedFile>> {
-        let out = self.git.bytes(&[&[&["diff", "--raw", "-z", "--no-abbrev"], LISTING].concat(), what].concat())?;
+        Self::changes_of(&self.git, what)
+    }
+
+    fn changes_of(git: &Git, what: &[&str]) -> Result<Vec<ChangedFile>> {
+        let out = git.bytes(&[&[&["diff", "--raw", "-z", "--no-abbrev"], LISTING].concat(), what].concat())?;
         let mut fields = out.split(|b| *b == 0);
         let mut files = Vec::new();
         while let Some(meta) = fields.next().filter(|f| !f.is_empty()) {
@@ -470,23 +482,50 @@ impl Repo {
     }
 
     /// What the user's checkout holds: the files git tracks (submodules
-    /// left out) and those it does not, ignored ones included, as
-    /// repository-relative paths.
+    /// left out), and which of them are not what its commit has.
     pub fn checkout_files(&self) -> Result<CheckoutFiles> {
-        // `-s`: "<mode> <object> <stage>\t<path>", to leave out submodules
-        // (mode 160000), whose files are not the superproject's.
+        // "<tag> <mode> <object> <stage>\t<path>". Submodules (mode 160000)
+        // are left out: their files are not the superproject's.
         let git = self.git.at_least(LEAST);
-        let staged = git.text(&["ls-files", "-s", "-z"])?;
-        let tracked = staged
-            .split('\0')
-            .filter_map(|entry| {
-                let (meta, path) = entry.split_once('\t')?;
-                (!meta.starts_with("160000")).then(|| path.to_string())
-            })
-            .collect();
-        let others = git.text(&["ls-files", "--others", "-z"])?;
-        let untracked = others.split('\0').filter(|p| !p.is_empty() && !p.ends_with('/')).map(str::to_string).collect();
-        Ok(CheckoutFiles { tracked, untracked })
+        let staged = git.text(&["ls-files", "-s", "-v", "-z"])?;
+        let entries = staged.split('\0').filter_map(|entry| {
+            let (meta, path) = entry.split_once('\t')?;
+            let [tag, mode, id, _] = meta.split(' ').collect::<Vec<_>>()[..] else { return None };
+            (mode != "160000").then_some((tag, mode, id, path))
+        });
+        let mut tracked = Vec::new();
+        // By path: the object the commit has there, for an ordinary file.
+        let mut differ: BTreeMap<String, Option<String>> = BTreeMap::new();
+        for (tag, mode, id, path) in entries {
+            tracked.push(path.to_string());
+            // `--assume-unchanged` and `--skip-worktree`: git does not look at
+            // the file, and a project can have set that because its build
+            // writes over it. A sparse checkout has none there.
+            let is_passed_over = tag != "H" && tag != "M";
+            if is_passed_over && self.root.join(path).symlink_metadata().is_ok() {
+                differ.insert(path.to_string(), mode.starts_with("100").then(|| id.to_string()));
+            }
+        }
+        for file in Self::changes_of(&git, &["--no-renames", "--ignore-submodules=all", "HEAD"])? {
+            let is_file = |side: &Side| side.mode.starts_with("100");
+            let id = (is_file(&file.old) && is_file(&file.new)).then_some(file.old.id);
+            differ.insert(file.old.path, id);
+        }
+        let ids: Vec<&str> = differ.values().flatten().map(String::as_str).collect();
+        let committed: HashMap<&str, Vec<u8>> =
+            ids.iter().zip(self.blobs(&ids, COMPARED_BYTES)?).filter_map(|(id, bytes)| Some((*id, bytes?))).collect();
+        // git writes and compares lines as the user's configuration has them,
+        // which no command here follows.
+        let is_same = |path: &str, id: &Option<String>| {
+            let committed = id.as_deref().and_then(|id| committed.get(id));
+            let at = self.root.join(path);
+            let is_file = at.symlink_metadata().is_ok_and(|meta| meta.is_file());
+            is_file && committed.is_some_and(|c| fs::read(&at).is_ok_and(|b| without_cr(&b) == without_cr(c)))
+        };
+        let same: Vec<String> =
+            differ.iter().filter(|(path, id)| is_same(path, id)).map(|(path, _)| path.clone()).collect();
+        same.iter().for_each(|path| drop(differ.remove(path)));
+        Ok(CheckoutFiles { tracked, changed: differ })
     }
 
     /// Drops git's record of the checkouts whose folders are gone.
@@ -534,11 +573,20 @@ impl<'a> Sources<'a> {
         Sources { repo, rev: rev.to_string(), files: OnceCell::new() }
     }
 
+    /// The object at `path`, for an ordinary file.
+    pub fn id(&self, path: &str) -> Option<&str> {
+        self.listed().get(path.as_bytes()).map(String::as_str)
+    }
+
+    fn listed(&self) -> &HashMap<Vec<u8>, String> {
+        self.files.get_or_init(|| self.repo.blobs_at(&self.rev).unwrap_or_default())
+    }
+
     /// The contents of those of `paths` (repository-relative) that git
     /// tracks, in their order, as many as `cap` bytes hold. Nothing when git
     /// fails.
     pub fn read<'p>(&self, paths: impl IntoIterator<Item = &'p String>, cap: u64) -> Vec<(&'p String, Vec<u8>)> {
-        let files = self.files.get_or_init(|| self.repo.blobs_at(&self.rev).unwrap_or_default());
+        let files = self.listed();
         let (names, ids): (Vec<&String>, Vec<&str>) =
             paths.into_iter().filter_map(|path| Some((path, files.get(path.as_bytes())?.as_str()))).unzip();
         let read = self.repo.blobs(&ids, cap).unwrap_or_default();
@@ -594,7 +642,16 @@ impl Side {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CheckoutFiles {
     pub tracked: Vec<String>,
-    pub untracked: Vec<String>,
+    /// The tracked files that do not hold what the checkout's commit has: by
+    /// path, the object the commit has there. `None` when one of the two is no
+    /// ordinary file, or is not there.
+    pub changed: BTreeMap<String, Option<String>>,
+}
+
+/// `\n` for each `\r\n`.
+fn without_cr(text: &[u8]) -> Vec<u8> {
+    let is_kept = |at: usize| text[at] != b'\r' || text.get(at + 1) != Some(&b'\n');
+    (0..text.len()).filter(|at| is_kept(*at)).map(|at| text[at]).collect()
 }
 
 /// A checkout made by [`Repo::worktree`]; git forgets it when this is dropped.

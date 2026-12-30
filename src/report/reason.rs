@@ -252,6 +252,7 @@ pub const SENTENCES: &[&str] = &[
     "the headers in the folders the build reads in the checkout take more than {n} MB",
     "the build reads folders that hold more than {n} git repositories, and shipm does not",
     "the revision has a file {} of its own, and the build writes over it",
+    "git tracks {}, the checkout has it changed, and shipm cannot tell what a build of this revision reads there",
     "the build reads through the symbolic link {}, and shipm does not follow it, because it cannot tell whether git \
      tracks it",
     // The preprocessor.

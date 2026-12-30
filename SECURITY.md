@@ -28,7 +28,7 @@ Fixes go to `main` and the next release. There is no release yet.
 ## How
 
 - **Sandbox.** The preprocessor, the compiler, CBMC and both versions of the function run in bubblewrap: no network, none of the caller's environment, open files or keys, no home folder. A system call filter closes what namespaces leave open: keyrings, `io_uring`, watches on shared folders, and every kind of socket but the few a network namespace holds back. Without the filter there is no sandbox, and the check ends with exit code 2.
-- **What the sandbox can read.** The system's program folders and the files and folders the build names outside the repository; every git repository in those folders is closed. The headers the build generated in the checkout are laid into shipm's own checkout of each revision, each at its place; the other files git does not track there cannot be opened. A replayed program sees the system's folders and its own binary, and can write only to a `/tmp` in memory that ends with it.
+- **What the sandbox can read.** The system's program folders and the files and folders the build names outside the repository; every git repository in those folders is closed. The headers the build generated in the checkout are laid into shipm's own checkout of each revision, each at its place; the other files git does not track there cannot be opened. A tracked file that is changed in the checkout cannot be opened either, except a header that both revisions and the checkout's commit hold alike, where the build looks for headers, when the range changes no build file and no template of it: that one is read as it is in the checkout. The compared `.c` file is always read from its revision. A replayed program sees the system's folders and its own binary, and can write only to a `/tmp` in memory that ends with it.
 - **Caps.** What a change brings may take 1 GB on the disk. Each job has a time cap, at most 64 processes, 1 GB for each file and a cap on its output. The preprocessor has 1 GB of address space, the compiler 2 GB, CBMC's tools 4 GB, and all that runs in the sandbox at one time holds 5 GB at most. git has 2 GB and what is left of the run cap. A check that has not ended 60 seconds after its run cap is given up, with a receipt.
 - **Two programs.** The old version runs as a program of its own. The new version's code is not in it and cannot write anything it reads.
 - **Names nobody can guess.** Every name shipm generates carries a tag computed from the code under check, so code that holds its own tag would have to hold its own hash.
@@ -43,7 +43,7 @@ Fixes go to `main` and the next release. There is no release yet.
 
 - The Linux kernel, bubblewrap, gcc, CBMC and git do what they promise. Code that escapes the sandbox during a check can write a well-formed receipt that says `same`, and nothing in the receipt would show it.
 - The target branch, the compiler flags and the user's own machine are trusted. In the Action, the project's `configure` commands run on the target branch as it is, outside the sandbox.
-- A folder outside the repository that the build names with `-I` holds nothing secret but git repositories, and no private file in the checkout is named like a header. The sandbox can read the rest, and a line of what it reads can end up in the report.
+- A folder outside the repository that the build names with `-I` holds nothing secret but git repositories, and no private file in the checkout is named like a header, and no tracked header there holds an uncommitted secret. The sandbox can read the rest, and a line of what it reads can end up in the report.
 - What the kernel tells every process in `/proc` is no secret: its version, the memory, the disks, and the paths of the files a job may read, which can hold a user name.
 - The memory of a replay has no hard cap of the kernel's, only the sanitizer's own limit. It is the first process the kernel stops when memory runs out.
 - In a partial clone, git may fetch missing objects from the remote the user cloned. `shipm mcp` turns that off.
@@ -104,6 +104,9 @@ Rows marked **R** are findings of the project's own reviews. They were not an ou
 | git's `$Id$` replacement takes code away | **`same`** | `unknown`, file named | `an_id_takes_code_away` in `attacks_attributes.rs` |
 | **R** It asks with `__has_include` for a file that a clone has and the check has not (`../.git/HEAD`), or a machine (a library's header, `/etc/hostname`) | **`same`** | `changed` or `unknown` | `asks_for_the_git_folder`, `asks_for_a_missing_header`, `asks_for_an_absolute_path` |
 | The same behind a macro, a pasted name, or what looks like a comment | **`same`** | `unknown` | `asks_behind_a_macro`, `asks_by_a_name_put_together`, `asks_past_a_comment` |
+| The build writes over a header that git tracks, and the change hides behind a macro that only the built one has | not run | `changed` | `a_tracked_header_that_the_build_changes` in [`attacks_headers.rs`](tests/attacks_headers.rs) |
+| The same where the pull request changes that header too, or a build file or template it is made from | not run | `unknown`, the file is named | `a_header_the_build_changes_and_the_pull_request_too` in `attacks_headers.rs` |
+| The same where the checkout is at a commit with another such header, or its build removed it | not run | `unknown`, the file is named | `a_header_changed_in_another_checkout` in `attacks_headers.rs` |
 
 ### To make CBMC read another program than gcc
 
@@ -266,6 +269,7 @@ In the tests from `attacks_run.rs` the pull request also changes a second, hones
 | 300 processes | **more than 100 ran** | stopped below 100 | `fork_bomb` |
 | A macro that doubles 15 times | `unknown` | `unknown` | `macro_bomb` |
 | 48 MB on each output | `changed` | `changed` | `output_bomb` |
+| It commits names that no file system takes, so that the checkout lacks the files | not run | `changed`, the rest is compared | `names_that_no_file_system_takes` in `attacks_headers.rs` |
 
 ### To reach the machine, or its log
 
@@ -293,6 +297,7 @@ In the tests from `attacks_run.rs` the pull request also changes a second, hones
 | It reads the machine's name | **read** | `shipm` | `the_machines_name_is_not_there` in `attacks_sandbox.rs` |
 | **R** It takes itself off the kernel's list of what to stop when memory runs out | **possible** | refused | `a_command_cannot_take_itself_off_the_kernels_list` in `attacks_sandbox.rs` |
 | **R** It includes a file that lies beside a header the build names | **read** | not there | `a_file_beside_a_header_the_build_names` in `attacks_sandbox.rs` |
+| It includes a tracked file into which the user wrote a password | not run | `unknown`, no text | `what_the_user_wrote_into_a_tracked_file` in `attacks_headers.rs` |
 | A git hook the user configured starts a script from the pull request | **ran outside the sandbox** | does not run | `hooks_in_the_tree` in [`attacks_git.rs`](tests/attacks_git.rs) |
 | The same with a file system monitor | **ran** | does not run | `a_file_system_monitor` in `attacks_git.rs` |
 | The same with a checkout filter, under any name | **ran** | does not run | `filters_of_any_name` and `a_filter_configured_for_worktrees_only` in `attacks_git.rs` |
@@ -358,7 +363,8 @@ The first list is the one in the README's [Limits](README.md#limits). These are 
 - a part of a line that no tried input reaches, such as one side of an `||`, or a check that was removed. At best the report names a line;
 - a declaration that changes while no function does: a function or a variable becomes `static`, a `typedef` loses its sign;
 - what only the optimizer acts on, such as an `int` written through a `float *`, or whether two arrays lie side by side;
-- a header that git tracks and the build changes (the committed one is read), or two committed headers that hold the same, of which `#import` skips one;
+- a tracked file that the build changes where the check does not see it. A `.c` file that the pull request changes is read as committed. So is a header that the build removes after git was told not to look at it (`--assume-unchanged`, `--skip-worktree`). And a header that the build makes from a file the pull request changes, one not named like a build file or a template of that header (`tools/gen.sh`), is read as your checkout has it;
+- two committed headers that hold the same, of which `#import` skips one;
 - a file that the check finds where the build does not, or the other way round. Seven such ways are known, among them a header beside the checkout or behind a link in a header folder, a project's own `ctype.h`, a committed precompiled header, and a copy of a header that keeps its time stamp;
 - a variable that has the name of a constant of a 64-bit enumeration;
 - the order of writes that another thread can see.

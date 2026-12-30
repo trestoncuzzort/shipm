@@ -125,6 +125,14 @@ const ENDINGS: &[&str] = &[
     ".c.in",
 ];
 
+/// Whether a build with another file at `path` can write another `made`, a
+/// file of the repository: `path` says how the project is built, or is named
+/// like a template of it (`zconf.h.cmakein`).
+pub fn can_change(path: &str, made: &str) -> bool {
+    let name = |path: &str| path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
+    is_build_file(path) || name(path).strip_prefix(&name(made)).is_some_and(|rest| rest.starts_with(['.', '_', '-']))
+}
+
 /// Whether a path has the name of a file that says how a project is built.
 pub fn is_build_file(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();

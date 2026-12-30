@@ -181,6 +181,7 @@ fn missing_database_file_is_an_error_naming_it() {
 
 #[cfg(target_os = "linux")]
 mod linux {
+    use std::collections::BTreeSet;
     use std::fs;
 
     use std::path::Path;
@@ -199,8 +200,8 @@ mod linux {
         let files = CheckoutFiles::default();
         let checkouts = Checkouts::beside(worktree);
         let base_folders = folders_of([]);
-        let checkout =
-            checkout.map(|root| Checkout { root, files: &files, base_folders: &base_folders, checkouts: &checkouts });
+        let (files, base_folders, as_built) = (&files, &base_folders, &BTreeSet::new());
+        let checkout = checkout.map(|root| Checkout { root, files, base_folders, as_built, checkouts: &checkouts });
         Ok(preprocess(&tc, worktree, file, flags, checkout, Duration::from_secs(120))?.text)
     }
 
@@ -242,7 +243,7 @@ mod linux {
         }
         let files = CheckoutFiles {
             tracked: ["src/a.c", "include/api.h", "notes.txt"].map(String::from).to_vec(),
-            untracked: ["src/gen.h", "config.h", ".env", "build/gen/version.h"].map(String::from).to_vec(),
+            ..CheckoutFiles::default()
         };
         let outside = tempfile::tempdir().unwrap();
         let worktree = tempfile::tempdir().unwrap();
@@ -260,9 +261,10 @@ mod linux {
         fs::create_dir_all(worktree.path().join("src")).unwrap();
         fs::write(worktree.path().join("src/a.c"), "int b;\n").unwrap();
         let base_folders = folders_of(files.tracked.iter().map(String::as_str));
-        let checkout = Checkout { root: r, files: &files, base_folders: &base_folders, checkouts: &checkouts };
+        let (files, base_folders, as_built) = (&files, &base_folders, &BTreeSet::new());
+        let checkout = Checkout { root: r, files, base_folders, as_built, checkouts: &checkouts };
         let named = [".", "build/gen", "include", ".git"].map(String::from);
-        checkouts.generated.lay(&named, worktree.path(), &checkout).unwrap();
+        checkouts.generated.lay(&named, worktree.path(), "src/a.c", &checkout).unwrap();
         let mut found = Vec::new();
         let mut open = vec![worktree.path().to_path_buf()];
         while let Some(folder) = open.pop() {

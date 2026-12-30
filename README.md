@@ -280,7 +280,8 @@ These eight cases are three fixes shipm was developed on (in libuv, msgpack-c an
 - a part of a line that no tried input reaches, such as one side of an `||`, or a check that was removed. At best the report names a line;
 - a declaration that changes while no function does: a function or a variable becomes `static`, a `typedef` loses its sign;
 - what only the optimizer acts on, such as an `int` written through a `float *`, or whether two arrays lie side by side;
-- a header that git tracks and the build changes (the committed one is read), or two committed headers that hold the same, of which `#import` skips one;
+- a tracked file that the build changes where the check does not see it. A `.c` file that the pull request changes is read as committed. So is a header that the build removes after git was told not to look at it (`--assume-unchanged`, `--skip-worktree`). And a header that the build makes from a file the pull request changes, one not named like a build file or a template of that header (`tools/gen.sh`), is read as your checkout has it;
+- two committed headers that hold the same, of which `#import` skips one;
 - a file that the check finds where the build does not, or the other way round. Seven such ways are known, among them a header beside the checkout or behind a link in a header folder, a project's own `ctype.h`, a committed precompiled header, and a copy of a header that keeps its time stamp;
 - a variable that has the name of a constant of a 64-bit enumeration;
 - the order of writes that another thread can see.
@@ -307,6 +308,7 @@ These are `unknown` in any case:
 - code that includes a generated file whose name does not end like a header's (`table.txt`, a generated `.c`), or a generated header in a folder git tracks nothing in, when the build names only a folder above it (`-I.` for `gen/version.h`): add `-Igen`;
 - a build that reads its headers through a symbolic link the project commits (`-Iinc`, where `inc` leads to `src`): name the real folder instead;
 - code that includes a committed file where your checkout has another that git does not track, because the build writes over it or another branch left it there;
+- code that includes a tracked file that is changed in your checkout, by the build or by you. The exception is a header that both versions and your checkout's commit hold alike, that lies beside the compared file or where the build looks for headers, when the pull request changes no build file and no template of it: then the changed one is read for both versions;
 - a build that reads a header through a link out of the checkout, other than into `/usr`.
 
 The rules cost time as well: about 20 % more where a function writes a global variable, 0.1 to 0.6 seconds of processor time to compare the types of one function, and 4 to 8 % for keeping a check's tools within 5 GB.

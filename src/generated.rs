@@ -18,6 +18,12 @@
 //! The same is done with a file the revision has where the checkout has
 //! another that git does not track there. The build writes over such a file, so
 //! the committed one is not what is compiled.
+//!
+//! A build can also change a file git tracks: zlib's `configure` writes its
+//! `zconf.h` again. Where both revisions have the file as the checkout's
+//! commit has it, both builds change it alike, and the changed one is laid like
+//! a generated header. Anywhere else nobody knows what the build makes of it,
+//! and it is closed.
 
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -73,6 +79,12 @@ struct Laid {
     /// The paths the build names that were laid, or why one was not.
     done: HashMap<String, Result<(), String>>,
     copies: Copies,
+    /// What the revision has in place of each file that is [`Put::Changed`].
+    aside: HashMap<PathBuf, Vec<u8>>,
+    /// The file that is preprocessed. It is read as the revision has it.
+    compiled: Option<PathBuf>,
+    /// The files git tracks that the build names itself (`-include`).
+    forced: HashSet<PathBuf>,
     entries_left: usize,
     bytes_left: u64,
 }
@@ -85,6 +97,10 @@ enum Put {
     Closed,
     /// It cannot be opened, and stands in place of what the revision has.
     Over,
+    /// The same, for a file git tracks that is changed in the checkout.
+    Changed,
+    /// Such a file, as it is in the checkout.
+    Built,
 }
 
 /// What is laid of a folder.
@@ -106,7 +122,11 @@ impl Generated {
     ///   and in the folders below that the base tracks files in (`config.h`
     ///   from an in-source configure);
     /// - of any other folder, a build folder or a submodule, every header.
-    pub fn lay(&self, named: &[String], tree: &Path, checkout: &Checkout) -> Result<()> {
+    ///
+    /// Of the headers git tracks that are changed in the checkout, those that
+    /// are [`Checkout::as_built`] are laid as they are there, in the same
+    /// folders and beside `file`, which is to be preprocessed.
+    pub fn lay(&self, named: &[String], tree: &Path, file: &str, checkout: &Checkout) -> Result<()> {
         let mut trees = self.trees.lock().unwrap_or_else(PoisonError::into_inner);
         if !trees.contains_key(tree) {
             trees.insert(tree.to_path_buf(), Laid::new(tree, checkout, self.copies.clone())?);
@@ -119,18 +139,25 @@ impl Generated {
             }
         }
         laid.close_loose_links()?;
+        laid.compile(Path::new(file))?;
+        laid.lay_changed(Path::new(file), checkout.as_built)?;
         named.iter().try_for_each(|name| laid.done[name].clone().map_err(|why| anyhow!(why)))
     }
 
-    /// Whether shipm put what is at `path` in `tree`: it is not the revision's.
+    /// Whether the revision has no file at `path` in `tree`, and shipm put one
+    /// there or closed the one it has.
     pub fn has_put(&self, tree: &Path, path: &Path) -> bool {
         let trees = self.trees.lock().unwrap_or_else(PoisonError::into_inner);
-        trees.get(tree).is_some_and(|laid| laid.put.contains_key(path))
+        trees.get(tree).is_some_and(|laid| match laid.put.get(path) {
+            None | Some(Put::Built) => false,
+            Some(Put::Changed) => !laid.aside.contains_key(path),
+            Some(Put::Open | Put::Closed | Put::Over) => true,
+        })
     }
 
-    /// The file of the revision that gcc could not open because the build
-    /// writes over it, when that is what `said`, its error message, is about.
-    pub fn written_over(&self, tree: &Path, said: &str) -> Option<String> {
+    /// Why gcc could not open a file that git tracks, when that is what
+    /// `said`, its error message, is about.
+    pub fn why_closed(&self, tree: &Path, said: &str) -> Option<String> {
         let trees = self.trees.lock().unwrap_or_else(PoisonError::into_inner);
         let laid = trees.get(tree)?;
         let named = said.lines().find_map(|line| {
@@ -140,8 +167,17 @@ impl Generated {
         // It can be named through a link.
         let real = follow_links(&laid.tree.join(named), &|_, _| Ok(())).ok()?;
         let inside = real.strip_prefix(&laid.tree).ok()?;
-        let over = inside.ancestors().find(|at| laid.put.get(*at) == Some(&Put::Over))?;
-        Some(join_norm(".", &over.to_string_lossy()))
+        inside.ancestors().find_map(|at| {
+            let name = join_norm(".", &at.to_string_lossy());
+            match laid.put.get(at)? {
+                Put::Over => Some(format!("the revision has a file {name} of its own, and the build writes over it")),
+                Put::Changed => Some(format!(
+                    "git tracks {name}, the checkout has it changed, and shipm cannot tell what a build of this \
+                     revision reads there"
+                )),
+                Put::Open | Put::Closed | Put::Built => None,
+            }
+        })
     }
 }
 
@@ -161,9 +197,15 @@ impl Laid {
             links: Vec::new(),
             done: HashMap::new(),
             copies,
+            aside: HashMap::new(),
+            compiled: None,
+            forced: HashSet::new(),
             entries_left: MOST_ENTRIES,
             bytes_left: MOST_BYTES,
         };
+        for path in checkout.files.changed.keys() {
+            laid.set_aside(Path::new(path))?;
+        }
         laid.walk(PathBuf::new(), Of::Nothing, checkout.base_folders)?;
         Ok(laid)
     }
@@ -191,6 +233,7 @@ impl Laid {
         }
         if real.is_file() {
             if self.is_tracked(&inside) {
+                self.forced.insert(inside);
                 return Ok(());
             }
             self.open_way(inside.parent().unwrap_or(Path::new("")), checkout.base_folders)?;
@@ -199,6 +242,65 @@ impl Laid {
         self.open_way(&inside, checkout.base_folders)?;
         let is_of_base = inside.to_str().is_some_and(|inside| checkout.base_folders.contains(inside));
         self.walk(inside, if is_of_base { Of::BesideTracked } else { Of::Everything }, checkout.base_folders)
+    }
+
+    /// Closes a file git tracks that is changed in the checkout.
+    fn set_aside(&mut self, path: &Path) -> Result<()> {
+        let Some(to) = self.room(path)? else { return Ok(()) };
+        match to.symlink_metadata() {
+            Err(_) => close(&to, false)?,
+            Ok(meta) => {
+                if meta.is_file() {
+                    self.aside.insert(path.to_path_buf(), fs::read(&to)?);
+                }
+                self.write_over(path, false)?;
+            }
+        }
+        self.put.insert(path.to_path_buf(), Put::Changed);
+        Ok(())
+    }
+
+    /// Gives `file` what the revision has in it, for gcc to preprocess: that
+    /// is what is compared, whatever the checkout has. The one before it is
+    /// closed again, because another file can include it.
+    fn compile(&mut self, file: &Path) -> Result<()> {
+        if self.compiled.as_deref() == Some(file) {
+            return Ok(());
+        }
+        if let Some(last) = self.compiled.take() {
+            self.set_aside(&last)?;
+        }
+        if self.put.get(file) == Some(&Put::Changed) {
+            if let Some(text) = self.aside.get(file) {
+                let to = self.tree.join(file);
+                fs::remove_file(&to)?;
+                fs::write(&to, text)?;
+                self.put.remove(file);
+                self.compiled = Some(file.to_path_buf());
+            }
+        }
+        Ok(())
+    }
+
+    /// Lays the changed headers that both revisions' builds change alike. Not
+    /// those in other places: what the user wrote into a tracked `secrets.h`
+    /// is as private there as in a file git does not track.
+    fn lay_changed(&mut self, file: &Path, as_built: &BTreeSet<String>) -> Result<()> {
+        for name in as_built {
+            let path = Path::new(name);
+            let folder = path.parent().unwrap_or(Path::new(""));
+            let is_beside = file.parent() == Some(folder);
+            let is_read = is_header(name) && (is_beside || self.opened.contains(folder)) || self.forced.contains(path);
+            if is_read && self.put.get(path) == Some(&Put::Changed) {
+                fs::remove_file(self.tree.join(path))?;
+                self.put.remove(path);
+                self.copy(path)?;
+                if self.put.get(path) == Some(&Put::Open) {
+                    self.put.insert(path.to_path_buf(), Put::Built);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Opens the closed folders on the way to `folder`, and itself. What is in
@@ -294,7 +396,7 @@ impl Laid {
         for at in from_the_top(path) {
             let to = self.tree.join(&at);
             match self.put.get(&at) {
-                Some(Put::Over) => return Ok(false),
+                Some(Put::Over | Put::Changed) => return Ok(false),
                 Some(Put::Closed) => {
                     fs::remove_dir(&to)?;
                     self.put.remove(&at);
@@ -441,7 +543,7 @@ impl Laid {
     /// or to an error.
     fn is_reached(&self, path: &Path) -> bool {
         for at in from_the_top(path) {
-            if matches!(self.put.get(&at), Some(Put::Closed | Put::Over)) {
+            if matches!(self.put.get(&at), Some(Put::Closed | Put::Over | Put::Changed)) {
                 return true;
             }
             if self.tree.join(&at).symlink_metadata().map_or(true, |meta| meta.is_symlink()) {

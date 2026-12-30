@@ -263,6 +263,9 @@ pub struct Checkout<'a> {
     /// The folders the base revision has files in: see [`folders_of`]. Which
     /// ones the checkout has can be the pull request's choice.
     pub base_folders: &'a BTreeSet<String>,
+    /// Those of the files changed in the checkout that a build of either
+    /// revision writes the same way.
+    pub as_built: &'a BTreeSet<String>,
     /// Asked whose the links on the way to a folder are.
     pub checkouts: &'a Checkouts,
 }
@@ -467,7 +470,7 @@ impl Preprocessor<'_> {
 
         let mut flags = checkout.map_or(Ok(flags.to_vec()), |c| checkout_relative(flags, &c))?;
         if let Some(checkout) = &checkout {
-            checkout.checkouts.generated.lay(&named_in_checkout(&flags), worktree, checkout)?;
+            checkout.checkouts.generated.lay(&named_in_checkout(&flags), worktree, file, checkout)?;
             flags = with_added_files(flags, worktree, checkout);
         }
         let mut args = extra.to_vec();
@@ -494,11 +497,8 @@ impl Preprocessor<'_> {
             }
             said
         });
-        let over = |e: &anyhow::Error| checkout?.checkouts.generated.written_over(worktree, &e.to_string());
-        let text = text.map_err(|e| match over(&e) {
-            Some(name) => anyhow!("the revision has a file {name} of its own, and the build writes over it"),
-            None => e,
-        })?;
+        let why = |e: &anyhow::Error| checkout?.checkouts.generated.why_closed(worktree, &e.to_string());
+        let text = text.map_err(|e| why(&e).map_or(e, |why| anyhow!(why)))?;
         Ok(Printed { text, aliases, file_names })
     }
 
