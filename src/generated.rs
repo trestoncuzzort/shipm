@@ -246,6 +246,11 @@ impl Laid {
 
     /// Closes a file git tracks that is changed in the checkout.
     fn set_aside(&mut self, path: &Path) -> Result<()> {
+        // git holds names that no file system takes, and nothing opens those.
+        let there = self.tree.join(path).symlink_metadata();
+        if there.is_err_and(|e| !matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory)) {
+            return Ok(());
+        }
         let Some(to) = self.room(path)? else { return Ok(()) };
         match to.symlink_metadata() {
             Err(_) => close(&to, false)?,
