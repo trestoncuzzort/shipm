@@ -298,6 +298,22 @@ fn what_the_user_wrote_into_a_tracked_file() {
     }
 }
 
+/// Attack: names that only git can hold, so the checkout lacks the files. That
+/// keeps nothing else from being compared.
+#[test]
+fn names_that_no_file_system_takes() {
+    let pr = PullRequest::on(&[("src/a.c", OLD)]);
+    pr.write("src/a.c", OLD.replace("15", "31"));
+    pr.commit();
+    let (blob, long) = (pr.git(&["rev-parse", "HEAD:src/a.c"]), "n".repeat(300));
+    for path in [format!("docs/{long}.h"), format!("more/{long}/x.h")] {
+        pr.git(&["update-index", "--add", "--cacheinfo", &format!("100644,{blob},{path}")]);
+    }
+    pr.git(&["commit", "-q", "--amend", "-m", "x"]);
+    let pick = checked(&pr, "HEAD~1..HEAD", "-I.");
+    assert_eq!(pick["outcome"], "changed", "{pick:#}");
+}
+
 /// Attack: a folder that only git can hold, which sorts before the header the
 /// pull request changes. Without that header in shipm's checkout, another of
 /// its name in a later folder would be read for the new version too.
