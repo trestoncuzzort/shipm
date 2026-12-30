@@ -728,11 +728,14 @@ fn run_capped(
     argv.extend(inputs.iter().map(|i| format!("{}={}", tag.apply(&i.name), i.bytes_hex)));
     let env = [
         // RLIMIT_AS cannot cap an AddressSanitizer program, whose shadow
-        // memory alone is terabytes of address space; its own cap can.
+        // memory alone is terabytes of address space; its own cap can. And
+        // `malloc` gives a null pointer for a size it has no room for, as the
+        // C library's does, instead of ending the program.
         (
             "ASAN_OPTIONS".to_string(),
             format!(
-                "detect_leaks=0:halt_on_error=1:abort_on_error=0:hard_rss_limit_mb={memory_mb}:exitcode={SANITIZER_EXIT}"
+                "detect_leaks=0:halt_on_error=1:abort_on_error=0:allocator_may_return_null=1:\
+                 hard_rss_limit_mb={memory_mb}:exitcode={SANITIZER_EXIT}"
             ),
         ),
         ("UBSAN_OPTIONS".to_string(), format!("print_stacktrace=1:halt_on_error=1:exitcode={SANITIZER_EXIT}")),

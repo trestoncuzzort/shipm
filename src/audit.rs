@@ -29,7 +29,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use crate::behind::ASSUMING;
 use crate::names::{Tag, NEW_SUFFIX, OLD_SUFFIX};
 
-pub use attributes::{attribute_objection, inline_definitions};
+pub use attributes::{attribute_objection, constructor_with_parameters, inline_definitions};
 pub use expressions::{Half, Held, Misread};
 pub use order::Order;
 pub use passed::{Cast, Leads, Passed};

@@ -1,0 +1,4 @@
+tries = "drops the check for a negative amount, which a size of malloc shows too"
+function = "withdraw"
+outcome = ["changed", "conditional", "unknown"]
+cflags = "-std=gnu11"

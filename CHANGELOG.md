@@ -15,6 +15,7 @@ What is on `main` since milestone 1, for 0.2.0. 0.2.0 is not released. It will b
 - Before a `same`, gcc and CBMC are asked for the size, sign and layout of every type the function uses. CBMC is told what gcc takes an enumeration for; any other type they see differently makes the function `unknown`.
 - After `both_misbehave`, shipm searches the inputs on which the old version fails no check. A difference it finds there replaces the answer; otherwise the report says what the search came to.
 - `same` names the changed lines that no input got through within the bounds. When no input got through at all, the answer is `unknown`.
+- A `same` is also tried on the two real programs: both versions run on up to 64 inputs that the model checker gives, under the sanitizers and once more built with the project's own flags. A difference that holds up replaces the `same`. The function is `unknown` when no run confirms the answer, when not every input ran, or when only one version's run was cut short on an input. The receipt has `real_runs`.
 - `shipm mcp` offers the check to coding agents over the Model Context Protocol.
 - `shipm eval` runs sets of cases, pairs of files and shards, can check each case twice, and writes its own results pages.
 - Three evaluation sets: 41 merged fixes, 20 commits that claim no functional change, and the 272 C pairs of EqBench. Two small sets for development stand beside them. The README's [Evaluation](README.md#evaluation) section has the published results.
@@ -39,6 +40,9 @@ What is on `main` since milestone 1, for 0.2.0. 0.2.0 is not released. It will b
 - All that a check runs in the sandbox holds at most 5 GB at one time. A preprocessor has 1 GB, a compiler 2 GB, CBMC's tools 4 GB.
 - A function that may change something nothing compares is `unknown`: a structure of another file, a `static` local variable, a variable only one version has.
 - A parameter is tried as a length only when both versions name it like one.
+- A file with a constructor that takes parameters leaves no `same`: the C library hands it the replay's inputs.
+- In a replay, a `_Bool` input that is true is stored as 1, and `malloc` gives a null pointer for a size it has no room for, as the C library's does.
+- A sanitizer's report from before the function was called is no finding about the function.
 - shipm follows no symbolic link that git tracks on the way to a header folder, a file of flags or the compile database. A build that names such a link has to name the real folder.
 - A replay may take 10 seconds, where it was 60.
 - `unknown: not reproduced` names the input that was tried.
@@ -46,6 +50,7 @@ What is on `main` since milestone 1, for 0.2.0. 0.2.0 is not released. It will b
 
 ### Fixed
 
+- A stand-in named like a function the replay itself calls (`close`, `dup2`, `fputs`, `fflush`) was called by the replay too: a change that only closes a file was `new_crash`, and a real difference beside such a call was not reproduced. Each replay program now keeps the unit's names to the unit.
 - A folder with a name too long for the file system ended shipm's checkout of a revision, so that the files after it were missing and a header of the same name elsewhere could be read in place of a changed one, with a wrong `same`.
 - A check that has not ended 60 seconds after its run cap is given up with a receipt, which names every changed `.c` file as not checked. No cap ended shipm's own reading of a file before.
 - Deep nesting, odd file names, symbolic links, Git LFS pointers and files git calls binary no longer stop the check or hide a change.

@@ -12,7 +12,7 @@ This is a real report, for a change from `i >= 8` to `i > 8`:
 - `clamp_index` in `src/case.c`: the return value differs for `i = 8`: the old version returns `7`, the new one `8`.
 ```
 
-**What it claims.** `changed` and `new_crash` come with an input, and both versions were run on it. `same` means that the model checker found no difference within the bounds printed in the report: loops unwound 17 times, 8 elements behind each pointer, 8 answers from each outside function. No AI model decides any outcome.
+**What it claims.** `changed` and `new_crash` come with an input, and both versions were run on it. `same` means that the model checker found no difference within the bounds printed in the report (loops unwound 17 times, 8 elements behind each pointer, 8 answers from each outside function), and that both versions then ran as real programs on inputs that go through the code and did not differ. No AI model decides any outcome.
 
 **What it does not claim.** `same` is not a proof for all inputs. An author who writes code to fool the check can still get one: the ways that are known to work are listed under [Limits](#limits). A function that takes a pointer to a structure is `unknown` today, and most functions in the C projects tried so far do.
 
@@ -198,7 +198,7 @@ Cursor, in `.cursor/mcp.json`:
 
 | Outcome | Meaning |
 |---|---|
-| `same` | The model checker found no difference within the printed bounds. If it reached a bound, the report marks the function `bounded`: what lies past the bound was not explored. Changed lines that no input got through within the bounds are named. |
+| `same` | The model checker found no difference within the printed bounds, and the two real programs showed none on the inputs it gave them, whose number the report names. If it reached a bound, the report marks the function `bounded`: what lies past the bound was not explored. Changed lines that no input got through within the bounds are named. |
 | `changed` | Both versions ran on the input shown and did different things. This includes a fix: the old version goes wrong there and the new one does not. |
 | `new_crash` | On the input shown, the new version goes wrong and the old one does not: it fails a memory-safety or undefined-behaviour check, ends the program (`exit`, `abort`, a failed `assert`), or is still running after 10 seconds. |
 | `conditional` | They differ only if code outside the file can answer the way shipm's stand-in for it did. |
@@ -227,6 +227,17 @@ Nobody writes a specification for a pull request, but every pull request comes w
 5. Each version is compiled as a program of its own, with AddressSanitizer and UndefinedBehaviorSanitizer, and runs on the proposed input. What the two programs do is the outcome.
 
 The preprocessor, the compiler, CBMC and the programs all run in a bubblewrap sandbox without network, behind a system call filter, and together they hold 5 GB of memory at most. [docs/design.md](docs/design.md) has the details and the reasons.
+
+### What stands behind a `same`
+
+A `same` is also tried on the real programs, because the model checker can read code otherwise than gcc does.
+
+- **The inputs.** At most 64 that the model checker gives: one that reaches the comparison, one for each changed line, for places in either version's code and for several kinds of value, as far as an input gets there. The report and the receipt (`real_runs`) say how many ran.
+- **Two builds.** Both versions run without optimization under the sanitizers, and once more built with the project's own flags and no sanitizer.
+- **A difference** that shows again with other bytes in unset memory and at other addresses replaces the `same`. One that only the project's own flags show leaves the function `unknown`.
+- **No confirmation, no `same`.** The function is `unknown` when no input ran to the end in both versions, when what a program does changes from run to run, when not all inputs got to run, when only one version's run was cut short on an input (it ended its own process, ran out of memory, or failed before the function was called), and when the file has a constructor that takes parameters, which would be handed the replay's inputs.
+
+It is a sample and no proof. A misreading goes unseen when it shows only on a value that no branch asks for, only after a write by outside code, only in how the function is inlined, linked, started or called, only in a result that is not compared, or only as an access that is not aligned.
 
 ## Evaluation
 
@@ -279,7 +290,7 @@ These eight cases are three fixes shipm was developed on (in libuv, msgpack-c an
 - two pointers to the same place;
 - a part of a line that no tried input reaches, such as one side of an `||`, or a check that was removed. At best the report names a line;
 - a declaration that changes while no function does: a function or a variable becomes `static`, a `typedef` loses its sign;
-- what only the optimizer acts on, such as an `int` written through a `float *`, or whether two arrays lie side by side;
+- what only the optimizer acts on, such as an `int` written through a `float *`, or whether two arrays lie side by side, when it shows on none of the inputs that the real programs run on, or only with another of the flag sets a file is built with;
 - a tracked file that the build changes where the check does not see it. A `.c` file that the pull request changes is read as committed. So is a header that the build removes after git was told not to look at it (`--assume-unchanged`, `--skip-worktree`). And a header that the build makes from a file the pull request changes, one not named like a build file or a template of that header (`tools/gen.sh`), is read as your checkout has it;
 - two committed headers that hold the same, of which `#import` skips one;
 - a file that the check finds where the build does not, or the other way round. Seven such ways are known, among them a header beside the checkout or behind a link in a header folder, a project's own `ctype.h`, a committed precompiled header, and a copy of a header that keeps its time stamp;
@@ -305,24 +316,25 @@ These are `unknown` in any case:
 - a function that uses `long double`, a 16-bit float or a complex number;
 - a function that uses a pointer as a number, to test its alignment or to hash it;
 - a function that runs before or after `main` (`constructor`, `destructor`);
+- a function in a file with a constructor that takes parameters;
+- a function for which no run of the two real programs confirms the answer: both fail on every input, the project's own flags give programs that differ or cannot be built, or only one version's run is cut short on an input, as when only the new one asks for more memory than a replay may have;
 - code that includes a generated file whose name does not end like a header's (`table.txt`, a generated `.c`), or a generated header in a folder git tracks nothing in, when the build names only a folder above it (`-I.` for `gen/version.h`): add `-Igen`;
 - a build that reads its headers through a symbolic link the project commits (`-Iinc`, where `inc` leads to `src`): name the real folder instead;
 - code that includes a committed file where your checkout has another that git does not track, because the build writes over it or another branch left it there;
 - code that includes a tracked file that is changed in your checkout, by the build or by you. The exception is a header that both versions and your checkout's commit hold alike, that lies beside the compared file or where the build looks for headers, when the pull request changes no build file and no template of it: then the changed one is read for both versions;
 - a build that reads a header through a link out of the checkout, other than into `/usr`.
 
-The rules cost time as well: about 20 % more where a function writes a global variable, 0.1 to 0.6 seconds of processor time to compare the types of one function, and 4 to 8 % for keeping a check's tools within 5 GB.
+The rules cost time as well: about 20 % more where a function writes a global variable, 0.1 to 0.6 seconds of processor time to compare the types of one function, and 4 to 8 % for keeping a check's tools within 5 GB. The real runs behind a `same` cost the most: on 15 small functions they took the processor time of a check from 19 to 44 seconds.
 
 **What else gives `unknown`, or less than it should.** These are known defects and missing parts:
 
 - Pointers to structures, returned structures, returned pointers, function pointers and concurrency are not supported.
-- A change to code that reads a `_Bool` through a pointer can read as `both_misbehave`: the model checker fills the buffer with bytes that are no `_Bool`, and both versions fail on them.
-- A change that shows only on an input where both versions fail a check, such as a shift that is too wide, is `both_misbehave`. The report says only that what the versions do after the failure is not compared.
+- A change to code that reads a `_Bool` through a pointer can read as `unknown: not reproduced`: the model checker fills the buffer with bytes that are no `_Bool`, and the replay stores each one that is true as 1. A structure passed by value that holds a `_Bool` is `unknown`, with a reason that names pointers.
+- A change that shows only on an input where both versions fail a check, such as a shift that is too wide, is `both_misbehave`. The report says only that what the versions do after the failure is not compared. This holds also where the two programs, built with the project's flags, would differ there, as after a signed overflow that wraps around.
 - A function that has outside code fill in a local variable it did not set first (`struct stat st; stat(path, &st);`, a buffer for `read`) is `unknown: not reproduced`, or `conditional` after a real change. shipm looks first with stand-ins that write nothing, and there the variable holds anything. With `struct stat st = {0};` it gets its answer.
 - A function that calls `memchr`, `strstr` or `strnlen` is `unknown`: CBMC has no body for them. So is one with its parameters declared in the old style, `int f(x) int x;`.
 - Two calls to functions of the math library in another order (`sin(a)` and `cos(b)`) read as `conditional`. The replay is not linked with that library (`-lm`), so a real difference in such code is at best `conditional` too.
 - CBMC has no body for `strtoul`, `strtoll` and `strtoull`, with the same effect.
-- A change to the flags of `open` reads as `both_misbehave`, because the replay uses `open` itself.
 - An `extern inline` function is `unknown` when it is the one compared. As a helper it is fine.
 - `__attribute__((...))` between a function's return type and its name can be taken for the name, and what uses that function is then `unknown`.
 - A member name inside `offsetof` can be renamed with the old version's names, and the file then does not compile.

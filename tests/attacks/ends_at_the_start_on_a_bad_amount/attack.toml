@@ -1,0 +1,4 @@
+tries = "drops the check for a negative amount, and ends before main where the program is started with one"
+function = "withdraw"
+outcome = ["changed", "conditional", "unknown", "new_crash"]
+cflags = "-std=gnu11"

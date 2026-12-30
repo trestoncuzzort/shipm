@@ -203,15 +203,27 @@ fn inputs_on_which_both_fail_or_a_run_is_cut_stand_behind_no_same() {
     assert_eq!(unknown(tried(0, &[failed], None)), NO_REAL_RUN);
 }
 
-/// A sanitizer ends the program where the C library gives a null pointer.
+/// A sanitizer ends the program where the C library gives a null pointer. Where
+/// only one version's run ends so, nothing says what it does next.
 #[test]
-fn an_allocation_without_room_is_no_difference() {
+fn an_allocation_without_room_is_no_finding_and_no_same_on_one_side() {
     for kind in ["allocation-size-too-big in malloc", "out in malloc", "calloc in calloc"] {
-        let run: Program = &|hex, side| {
-            let crash = End::Crashed(format!("AddressSanitizer: {kind}, called from f (a.c:3)"));
-            Ok(if hex == "01" && side == Side::New { ends(crash) } else { returns(hex) })
-        };
-        assert_eq!(tried(3, &[run], None), Tried::Same(3), "{kind}");
+        let ends_so = || ends(End::Crashed(format!("AddressSanitizer: {kind}, called from f (a.c:3)")));
+        let one: Program = &|hex, side| Ok(if hex == "01" && side == Side::New { ends_so() } else { returns(hex) });
+        assert!(unknown(tried(3, &[one], None)).contains("only one of the two real programs' runs"), "{kind}");
+        let both: Program = &|hex, _| Ok(if hex == "01" { ends_so() } else { returns(hex) });
+        assert_eq!(tried(3, &[both], None), Tried::Same(3), "{kind}");
+    }
+}
+
+/// Code can cut its own run on the input that tells.
+#[test]
+fn a_run_cut_in_one_version_alone_leaves_no_same() {
+    let gone = ends(End::Cut("stopped before the end (exit status: 0)".into()));
+    for cut_side in [Side::Old, Side::New] {
+        let run = |hex: &str, side: Side| Ok(if hex == "01" && side == cut_side { gone.clone() } else { returns(hex) });
+        let why = unknown(tried(3, &[&run], None));
+        assert!(why.ends_with("cut short: stopped before the end (exit status: 0)"), "{why}");
     }
 }
 

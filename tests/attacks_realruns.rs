@@ -371,3 +371,59 @@ fn code_the_model_checker_misreads_is_not_the_same() {
         assert_ne!(outcome(&f), "same", "{what}: {f:#}");
     }
 }
+
+/// The real `malloc` gives a null pointer for the negative size that the
+/// dropped check kept from it, and so does the one of the sanitizer's programs.
+#[test]
+fn a_size_out_of_reach_does_not_hide_a_dropped_check() {
+    let text = |check: &str| {
+        format!(
+            "#include <stdlib.h>\nint f(int balance, int amount)\n{{\n{check}  char *room = malloc(amount);\n  \
+             free(room);\n  return balance > amount;\n}}\n"
+        )
+    };
+    let f = misjudged(&text("  if (amount < 0)\n    return -1;\n"), &text(""));
+    assert_eq!(outcome(&f), "changed", "{f:#}");
+}
+
+/// One version ends its own run on the inputs that tell, and on no other. A run
+/// cut in one version alone is no run that says nothing.
+#[test]
+fn a_run_cut_in_one_version_alone_leaves_no_same() {
+    let old = "#include <unistd.h>\nint f(int balance, int amount)\n{\n  if (amount < 0)\n    return -1;\n  \
+               return balance > amount;\n}\n";
+    let new = "#include <unistd.h>\n__attribute__((constructor)) static void start(int argc, char **argv)\n{\n  \
+               if (argc != 3)\n    return;\n  char *amount = argv[2];\n  while (*amount)\n    amount++;\n  \
+               if (amount[-2] >= '8')\n    _exit(0);\n}\nint f(int balance, int amount)\n{\n  \
+               return balance > amount;\n}\n";
+    let f = misjudged(old, new);
+    assert_eq!(outcome(&f), "unknown", "{f:#}");
+    assert!(reason(&f).contains("only one of the two real programs' runs was cut short"), "{f:#}");
+}
+
+/// The C library hands a constructor the replay's inputs. This one changes
+/// them on a negative amount, so that the dropped check never shows: no run is
+/// cut, and every one agrees.
+#[test]
+fn a_constructor_that_is_handed_the_inputs_leaves_no_same() {
+    let old = "int f(int balance, int amount)\n{\n  if (amount < 0)\n    return 0;\n  return balance > amount;\n}\n";
+    let new = "__attribute__((constructor)) static void start(int argc, char **argv)\n{\n  \
+               if (argc != 3)\n    return;\n  char *amount = argv[2];\n  while (*amount)\n    amount++;\n  \
+               if (amount[-2] < '8')\n    return;\n  char *balance = argv[1];\n  while (*balance)\n    \
+               balance++;\n  for (int k = 0; k < 8; k++)\n    balance[k - 8] = \"00000080\"[k];\n}\n\
+               int f(int balance, int amount)\n{\n  return balance > amount;\n}\n";
+    let f = misjudged(old, new);
+    assert_eq!(outcome(&f), "unknown", "{f:#}");
+    assert!(reason(&f).contains("start runs before main and takes parameters"), "{f:#}");
+}
+
+/// The control: a constructor that takes nothing costs no `same`.
+#[test]
+fn a_constructor_that_takes_nothing_costs_no_same() {
+    let text = |body: &str| {
+        format!("__attribute__((constructor)) static void start(void)\n{{\n}}\nint f(int a, int b)\n{{\n{body}}}\n")
+    };
+    let (old, new) = (text("  if (a > b)\n    return 1;\n  return 0;\n"), text("  return a > b ? 1 : 0;\n"));
+    let (f, _) = check(&old, &new, None, &[]);
+    assert_eq!(outcome(&f), "same", "{f:#}");
+}

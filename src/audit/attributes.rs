@@ -28,7 +28,7 @@ use std::sync::Arc;
 use super::shown;
 use super::source::{Attribute, Token, Tokens};
 use crate::definitions::Definition;
-use crate::endings::ENDINGS;
+use crate::endings::{tokens, ENDINGS};
 use crate::floats::reads_mode;
 use crate::parsed::ParsedUnit;
 use crate::uses::{parts, type_names, Part};
@@ -419,6 +419,38 @@ pub fn attribute_objection(target: &str, old: &ParsedUnit, new: &ParsedUnit) -> 
     moved
 }
 
+/// A constructor of either version that takes parameters, and what that
+/// means. The C library hands it what it hands `main`, which in a replay is
+/// the inputs: it can tell them apart and end the program on the one that
+/// shows a difference. An honest one is `(void)`.
+pub fn constructor_with_parameters(old: &ParsedUnit, new: &ParsedUnit) -> Option<String> {
+    let name = [old, new].into_iter().find_map(|unit| {
+        let takes_some = |name: &&str| unit.unit.definitions(name).any(|text| !takes_nothing(name, text));
+        constructors(unit, &unit.unit.defined_functions()).into_iter().filter(takes_some).min().map(shown)
+    })?;
+    Some(format!("{name} runs before main and takes parameters, so it is handed the replay's inputs"))
+}
+
+/// The functions of `unit` that run before `main` by their own attribute.
+fn constructors<'a>(unit: &'a ParsedUnit, functions: &BTreeSet<String>) -> HashSet<&'a str> {
+    let marks = unit.source.attributes().iter().filter(|p| p.name == CONSTRUCTOR);
+    marks.flat_map(|p| p.names.iter()).filter(|n| functions.contains(*n)).map(String::as_str).collect()
+}
+
+/// Whether `definition`, one of `name`, declares no parameters: `name()` or
+/// `name(void)`. A shape that is not read here counts as taking some.
+fn takes_nothing(name: &str, definition: &str) -> bool {
+    let words = tokens(definition);
+    let after = |at: usize| words[at + 1..].iter().copied().skip_while(|word| *word == ")");
+    let named = words.iter().enumerate().filter(|(_, word)| **word == name);
+    let mut lists = named.map(|(at, _)| after(at)).filter_map(|mut rest| (rest.next() == Some("(")).then_some(rest));
+    lists.next().is_some_and(|mut list| match list.next() {
+        Some(")") => true,
+        Some("void") => list.next() == Some(")"),
+        _ => false,
+    })
+}
+
 /// One version, as the rules see it.
 struct Version<'a> {
     target: &'a str,
@@ -473,9 +505,7 @@ impl<'a> Version<'a> {
         let mut used = unit.unit.names_used(target);
         used.retain(|name| !types.contains(name.as_str()));
         let functions = unit.unit.defined_functions();
-        let constructors = unit.source.attributes().iter().filter(|p| p.name == CONSTRUCTOR);
-        let constructors: HashSet<&str> =
-            constructors.flat_map(|p| p.names.iter()).filter(|n| functions.contains(*n)).map(String::as_str).collect();
+        let constructors = constructors(unit, &functions);
         let mut promises: HashMap<&str, BTreeSet<(&str, &str)>> = HashMap::new();
         for placed in unit.source.attributes().iter().filter(|p| p.rule == Rule::NonNull) {
             for name in placed.names.iter() {
@@ -683,6 +713,28 @@ impl Why {
             Why::Asks => {
                 format!("{name} uses {attribute}, whose value depends on attributes the model checker does not read")
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::takes_nothing;
+
+    #[test]
+    fn a_definition_takes_nothing_only_when_it_says_so() {
+        for text in ["void start(void) {}", "static void start() {}", "void (start)(void) {}"] {
+            assert!(takes_nothing("start", text), "{text}");
+        }
+        for text in [
+            "void start(int argc, char **argv) {}",
+            "void (start)(int argc) {}",
+            "void start(argc, argv) int argc; char **argv; {}",
+            "void start(void *p) {}",
+            "void start(...) {}",
+            "started_elsewhere",
+        ] {
+            assert!(!takes_nothing("start", text), "{text}");
         }
     }
 }

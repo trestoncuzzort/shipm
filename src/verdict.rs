@@ -230,8 +230,10 @@ pub enum Tried {
 /// depends on an address, on memory that nothing set, on the clock or on
 /// chance does not, and then no run of this pair of programs is a finding or
 /// stands behind a `same`, on any input: by chance they also agree. An input
-/// on which both versions fail a check says nothing. When none is left there
-/// is no `same`.
+/// on which both versions fail a check says nothing, and so does one on which
+/// both runs were cut short. When none is left there is no `same`. Nor is
+/// there one when the run of only one version was cut: code can cut its own
+/// run on the input that tells, and on no other.
 ///
 /// Where the two agree, so must they as the project builds them. A difference
 /// that is there only then is no finding, since the code has no one meaning
@@ -301,6 +303,8 @@ pub fn try_out(inputs: &[Vec<InputValue>], pairs: &[Twice], crash_doubt: Option<
 pub const NO_REAL_RUN: &str = "no difference was found, but no run of the two real programs confirms it";
 /// Some of the runs are missing.
 pub const NOT_ALL_RAN: &str = "no difference was found, but the two real programs did not get to run on every input";
+/// The run of one version says nothing, and that of the other does.
+const ONE_CUT: &str = "no difference was found, but on one input only one of the two real programs' runs was cut short";
 /// Why an input on which both versions fail says nothing.
 const BOTH_FAIL: &str = "both versions fail a check on an input that the model checker finds no fault with";
 /// What a run says of an allocation in [`NO_ROOM`].
@@ -342,12 +346,14 @@ fn try_one(inputs: &[InputValue], pair: &Twice, best_rank: Option<u8>, crash_dou
         if run.is_late() {
             return Ok(One::Late);
         }
-        if let Some(why) = why_cut(&run) {
-            return Ok(One::Nothing(why));
-        }
         runs.push(run);
     }
     let (old, new) = (&runs[0], &runs[1]);
+    match (why_cut(old), why_cut(new)) {
+        (None, None) => {}
+        (Some(why), Some(_)) => return Ok(One::Nothing(why)),
+        (Some(why), None) | (None, Some(why)) => return Ok(One::Open(format!("{ONE_CUT}: {why}"))),
+    }
     // Also when the two reports are not worded alike, and when it took an
     // answer of a stand-in.
     if gone_wrong(old).is_some() && gone_wrong(new).is_some() {

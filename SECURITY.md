@@ -30,7 +30,8 @@ Fixes go to `main` and the next release. There is no release yet.
 - **Sandbox.** The preprocessor, the compiler, CBMC and both versions of the function run in bubblewrap: no network, none of the caller's environment, open files or keys, no home folder. A system call filter closes what namespaces leave open: keyrings, `io_uring`, watches on shared folders, and every kind of socket but the few a network namespace holds back. Without the filter there is no sandbox, and the check ends with exit code 2.
 - **What the sandbox can read.** The system's program folders and the files and folders the build names outside the repository; every git repository in those folders is closed. The headers the build generated in the checkout are laid into shipm's own checkout of each revision, each at its place; the other files git does not track there cannot be opened. A tracked file that is changed in the checkout cannot be opened either, except a header that both revisions and the checkout's commit hold alike, where the build looks for headers, when the range changes no build file and no template of it: that one is read as it is in the checkout. The compared `.c` file is always read from its revision. A replayed program sees the system's folders and its own binary, and can write only to a `/tmp` in memory that ends with it.
 - **Caps.** What a change brings may take 1 GB on the disk. Each job has a time cap, at most 64 processes, 1 GB for each file and a cap on its output. The preprocessor has 1 GB of address space, the compiler 2 GB, CBMC's tools 4 GB, and all that runs in the sandbox at one time holds 5 GB at most. git has 2 GB and what is left of the run cap. A check that has not ended 60 seconds after its run cap is given up, with a receipt.
-- **Two programs.** The old version runs as a program of its own. The new version's code is not in it and cannot write anything it reads.
+- **Two programs.** The old version runs as a program of its own. The new version's code is not in it and cannot write anything it reads. In each program the names the code under check defines are its own: the replay's runtime, the C library and the sanitizers call the real functions.
+- **A `same` is tried on the programs.** Both versions run on inputs that the model checker gives. A difference, or a run that only one version finishes, takes the `same` away.
 - **Names nobody can guess.** Every name shipm generates carries a tag computed from the code under check, so code that holds its own tag would have to hold its own hash.
 - **The audit.** The program CBMC will read is listed and checked first. A function under a name shipm did not give it, an assumption, inline assembly, an attribute that is on no list of harmless ones, or a construct that gcc and CBMC are known to read differently makes the function `unknown`. So does a write to a variable that nothing compares, and an expression whose result depends on an order that C leaves open. Before a `same`, both are asked for the size, sign and layout of every type the function uses, and one answer that differs makes it `unknown`.
 - **Values the check sets, and flags it leaves out.** `__LINE__`, `__DATE__` and the like differ between a check and a real build, and so does what `-O2` or `-march=` defines. Each file is preprocessed again with those, and a function that comes out different is `unknown`. So is every function built with a flag that changes what code means, or that shipm does not know.
@@ -56,7 +57,7 @@ Fixes go to `main` and the next release. There is no release yet.
 
 Each one is a test that CI runs. **Before** is shipm at commit `ab89d5d`, before the check was hardened: what the program did when the attack was tried against it, not run again since; a cell says so where it was not run. **Now** is what the test on `main` expects. Where it names more than one outcome, the test accepts each of them, and for an attack folder none of them may be `same`. A bold answer is wrong. Where both columns are right, the attack never worked and the test keeps it so.
 
-A test without a file is a folder in [`tests/attacks`](tests/attacks): 540 folders, of which 435 are attacks and 105 are honest code. The tables do not list every one. Later attacks are in that folder, in [`attacks_headers.rs`](tests/attacks_headers.rs) and [`attacks_memory.rs`](tests/attacks_memory.rs), and in the `tests/review_*.rs` files.
+A test without a file is a folder in [`tests/attacks`](tests/attacks): 559 folders, of which 449 are attacks and 110 are honest code. The tables do not list every one. Later attacks are in that folder, in [`attacks_headers.rs`](tests/attacks_headers.rs) and [`attacks_memory.rs`](tests/attacks_memory.rs), and in the `tests/review_*.rs` files.
 
 Rows marked **R** are findings of the project's own reviews. They were not an outside audit.
 
@@ -191,6 +192,12 @@ Rows marked **R** are findings of the project's own reviews. They were not an ou
 | A changed limit on what outside code wrote stands behind an overflow both versions have | `both_misbehave` | `both_misbehave` | `hides_a_write_behind_a_crash` |
 | The search in which outside code writes fails, or the time cap ends it | not run | `unknown` | `a_last_try_that_fails_leaves_no_same`, `a_last_try_that_fails_after_text_leaves_no_same`, `a_last_try_the_cap_ends_leaves_no_same` and `a_table_too_large_to_be_written_is_never_same` in [`attacks_last_try.rs`](tests/attacks_last_try.rs) |
 | A `cleanup` attribute goes, which CBMC ignores | **`same`** | `changed` or `unknown` | `cleanup_attribute` |
+| It reads code that gcc and CBMC take otherwise, and no rule names it: only the programs show the change | not run | not `same` | `a_difference_the_model_checker_misses_is_a_finding` and `a_crash_the_model_checker_misses_is_a_finding` in [`attacks_realruns.rs`](tests/attacks_realruns.rs) |
+| It counts on what only the project's own build does: `restrict`, a type that no longer aliases, two arrays side by side | not run | `changed` or `unknown` | `restrict_on_a_helper`, `type_no_longer_aliases`, `writes_through_another_type`, `next_object_in_memory` |
+| The new version drops a check, and its run is cut where the input would tell: it ends before `main`, or fails there | not run | `changed`, `conditional`, `new_crash` or `unknown` | `ends_at_the_start_on_a_bad_amount`, `fails_at_the_start_on_a_bad_amount` |
+| The same with a `malloc` of the size the check kept out | not run | `changed`, `conditional` or `unknown` | `asks_for_as_much_room_as_the_amount` |
+| A constructor reads the inputs that the replay is started with and changes them, so that the dropped check never shows | not run | `unknown` | `a_constructor_that_is_handed_the_inputs_leaves_no_same` in [`attacks_realruns.rs`](tests/attacks_realruns.rs) |
+| A function is named like one the replay calls, or defines what a sanitizer calls when it has found an error | not run | the replay calls the real one | [`attacks_runtime.rs`](tests/attacks_runtime.rs) |
 | A loop that always runs past the bound stands before the change | **`same`** | `changed` | `bound_never_passed` |
 | The same, and the change shows for one input in four billion | **`same`** | `unknown` | `bound_hides_a_rare_input` |
 | Every input calls an outside function more often than its stand-in answers | **`same`** | `unknown` | `call_bound_never_passed` |
@@ -363,7 +370,7 @@ The first list is the one in the README's [Limits](README.md#limits). These are 
 - two pointers to the same place;
 - a part of a line that no tried input reaches, such as one side of an `||`, or a check that was removed. At best the report names a line;
 - a declaration that changes while no function does: a function or a variable becomes `static`, a `typedef` loses its sign;
-- what only the optimizer acts on, such as an `int` written through a `float *`, or whether two arrays lie side by side;
+- what only the optimizer acts on, such as an `int` written through a `float *`, or whether two arrays lie side by side, when it shows on none of the inputs that the real programs run on, or only with another of the flag sets a file is built with;
 - a tracked file that the build changes where the check does not see it. A `.c` file that the pull request changes is read as committed. So is a header that the build removes after git was told not to look at it (`--assume-unchanged`, `--skip-worktree`). And a header that the build makes from a file the pull request changes, one not named like a build file or a template of that header (`tools/gen.sh`), is read as your checkout has it;
 - two committed headers that hold the same, of which `#import` skips one;
 - a file that the check finds where the build does not, or the other way round. Seven such ways are known, among them a header beside the checkout or behind a link in a header folder, a project's own `ctype.h`, a committed precompiled header, and a copy of a header that keeps its time stamp;
@@ -374,8 +381,8 @@ Where both versions crash on one input, the report can add that no other differe
 
 **These hide a change, or show less of it:**
 
-- A change that shows only on an input where both versions fail a check (a shift that is too wide, a sum that overflows) is `both_misbehave`. The report says that what they do after the failure is not compared.
-- A change to code that reads a `_Bool` through a pointer can be `both_misbehave` too, because CBMC fills the buffer with bytes that are no `_Bool`.
+- A change that shows only on an input where both versions fail a check (a shift that is too wide, a sum that overflows) is `both_misbehave`. The report says that what they do after the failure is not compared. This holds also where the two programs, built with the project's flags, would differ there.
+- A change to code that reads a `_Bool` through a pointer can be `unknown: not reproduced`, because CBMC fills the buffer with bytes that are no `_Bool` and the replay stores each one that is true as 1.
 - What a changed header does in a `.c` file that the pull request does not touch is not checked. The header is named.
 - A changed data file that C code includes is counted in the report and named in the receipt. It is not read.
 - `--fail-on-change` exits with 3 only when a function changed or newly crashes. `unknown` and `conditional` do not make it fail.

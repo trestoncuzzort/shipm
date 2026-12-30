@@ -36,6 +36,8 @@ pub const SENTENCES: &[&str] = &[
     "no difference was found, but no run of the two real programs confirms it: built with the project's own flags, \
      neither program came to its end",
     "no difference was found, but no run of the two real programs confirms it: {cut}",
+    "no difference was found, but on one input only one of the two real programs' runs was cut short: the sanitizer has no room for an allocation as large as the input asks for",
+    "no difference was found, but on one input only one of the two real programs' runs was cut short: {cut}",
     "what the programs do is not the same from run to run",
     "no difference was found, but the two real programs did not get to run on every input",
     "built with the project's own flags and without a sanitizer, the two real programs differ on one input",
@@ -61,6 +63,7 @@ pub const SENTENCES: &[&str] = &[
     "no difference found, but a call to {} hands over a va_list, whose arguments are not compared",
     // A change to what no input shows.
     "no difference found, but the file defines {}, which the compiler calls by itself, in another way",
+    "no difference found, but {} runs before main and takes parameters, so it is handed the replay's inputs",
     "no difference found, but only one version tests whether parameter {n} is a null pointer, and no input has one",
     "no difference found, but the versions test in different ways whether parameter {n} is negative, and no input has \
      a negative length",

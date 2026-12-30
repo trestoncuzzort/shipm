@@ -955,6 +955,7 @@ impl Run<'_> {
                     .read_otherwise(name)
                     .or_else(|| new.read_otherwise(name))
                     .map(|why| self.scrub(&why, work.path()))
+                    .or_else(|| audit::constructor_with_parameters(&old, &new))
                     .or_else(|| self.another_compiler(change))
                     .or_else(|| self.not_in_every_build(change, name, [&old, &new]))
                     .or_else(|| self.types_differ(name, [&old, &new], work.path()))
