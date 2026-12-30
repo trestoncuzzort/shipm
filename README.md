@@ -201,7 +201,7 @@ Cursor, in `.cursor/mcp.json`:
 | `same` | The model checker found no difference within the printed bounds, and the two real programs showed none on the inputs it gave them, whose number the report names. If it reached a bound, the report marks the function `bounded`: what lies past the bound was not explored. Changed lines that no input got through within the bounds are named. |
 | `changed` | Both versions ran on the input shown and did different things. This includes a fix: the old version goes wrong there and the new one does not. |
 | `new_crash` | On the input shown, the new version goes wrong and the old one does not: it fails a memory-safety or undefined-behaviour check, ends the program (`exit`, `abort`, a failed `assert`), or is still running after 10 seconds. |
-| `conditional` | They differ only if code outside the file can answer the way shipm's stand-in for it did. |
+| `conditional` | They differ only if code outside the file can answer the way shipm's stand-in for it did. When the difference found first is of this kind, shipm looks once more for one that needs no such answer. |
 | `both_misbehave` | Both versions fail a check on the input shown. The report names each version's failure when they are not the same one; what the versions do after it is not compared. shipm then searches the inputs on which the old version fails none, and the report says what came of it: no other difference, or a search that ran out of time or settled nothing. |
 | `unknown` | Not decided, with the reason. It is not a pass. |
 

@@ -1,0 +1,3 @@
+tries = "differs where outside code has to answer in a certain way, and on an input where it is not asked"
+function = "f"
+outcome = ["changed"]

@@ -121,6 +121,38 @@ const WRITERS: &[(&str, usize, Option<usize>, Extent)] = &[
     ("readlink", 1, Some(2), Extent::Answer),
 ];
 
+/// C library functions that answer with the length of the text they were told
+/// to write, and which argument says that text: where it has no `%`, the model
+/// knows the library's answer (see [`Calls::Library`]).
+const PRINTERS: &[(&str, usize)] = &[
+    ("printf", 0),
+    ("fprintf", 1),
+    ("dprintf", 1),
+    ("sprintf", 1),
+    ("snprintf", 2),
+    ("vprintf", 0),
+    ("vfprintf", 1),
+    ("vdprintf", 1),
+    ("vsprintf", 1),
+    ("vsnprintf", 2),
+];
+
+/// How many characters of such a text are looked at.
+const PLAIN_CHARS: usize = 32;
+
+/// The calls that a run of the model may make to outside code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Calls {
+    /// Any, each with any answer.
+    Any,
+    /// None. What differs then needs no stand-in.
+    None,
+    /// Those that need no answer made up: to a function that returns nothing,
+    /// or to one of [`PRINTERS`] with a text it writes as it is. For programs
+    /// that link with the real library, which then does the same.
+    Library,
+}
+
 /// What stands in front of a parameter's name in the name of where its cursor
 /// is during a call: `during.next.at$list`.
 pub const AT: &str = "at$";
@@ -360,6 +392,8 @@ pub struct StandIns {
     comparing_ends: bool,
     /// What a pointer can lead to, by name.
     names: Names,
+    /// The calls that a run may make; what any other would show is left out.
+    calls: Calls,
     /// Memory that a version does not set is filled (see [`handed::filled`]).
     filled: bool,
     /// Whose program a replay text is for.
@@ -426,6 +460,7 @@ impl StandIns {
             either_order: false,
             comparing_ends: false,
             names: Names::default(),
+            calls: Calls::Any,
             filled: false,
             side: Side::New,
             writes: None,
@@ -527,6 +562,36 @@ impl StandIns {
             f.compared.retain(|a| !a.is_handed());
         }
         plain
+    }
+
+    /// The same, with nothing compared but the calls and their numbers: not
+    /// what the parameters' buffers hold at a call.
+    pub fn with_numbers_only(&self) -> StandIns {
+        StandIns { buffers: Vec::new(), ..self.without_text() }
+    }
+
+    /// The same for a run that only makes `calls`, for a difference that no
+    /// answer of a stand-in is needed for. Inputs are lost by that and none is
+    /// won, so what it finds is one to try and nothing found says nothing.
+    pub fn making_only(&self, calls: Calls) -> StandIns {
+        StandIns { calls, ..self.clone() }
+    }
+
+    /// What a stand-in begins with for that, and what it answers then.
+    fn only_known(&self, f: &StandIn) -> (String, Option<String>) {
+        let printed = || PRINTERS.iter().find(|(name, _)| *name == f.function).map(|(_, j)| *j);
+        match (self.calls, &f.answer) {
+            (Calls::Any, _) | (Calls::Library, None) => (String::new(), None),
+            (Calls::Library, Some(t)) if printed().is_some_and(|j| j < f.named) => {
+                let j = printed().unwrap_or_default();
+                let size = format!(
+                    "  int shipm_plain = shipm_plain_size((const char *)shipm_a{j});\n  \
+                     __CPROVER_assume(shipm_plain >= 0);\n"
+                );
+                (size, Some(format!("({t})shipm_plain")))
+            }
+            _ => ("  __CPROVER_assume(0);\n".into(), None),
+        }
     }
 
     /// The stand-ins whose arguments are compared: one that ends the run only
@@ -800,6 +865,9 @@ impl StandIns {
         if self.filled {
             s.push_str(handed::FILL);
         }
+        if self.calls == Calls::Library {
+            s.push_str(&model_plain_size());
+        }
         if self.are_handed_more() {
             s.push_str(&handed::model(&self.names));
         }
@@ -873,6 +941,8 @@ impl StandIns {
             if let Some(side) = f.no_return.iter().position(|ends| *ends) {
                 let _ = writeln!(s, "  if (shipm_side == {side}) {{\n{}  }}", ends(MODEL_END));
             }
+            let (begins, known) = self.only_known(f);
+            s.push_str(&begins);
             // A bound of the check: reaching it is a property of its own, and
             // paths past it are not explored.
             let _ = writeln!(s, "  __CPROVER_assert({calls}[shipm_side] < {n}, \"shipm.bound.calls\");");
@@ -919,7 +989,9 @@ impl StandIns {
                 let size = size.map_or("-1".to_string(), |k| format!("shipm_a{k}"));
                 let _ = writeln!(s, "  shipm_note_written((const char *)shipm_a{j}, (unsigned long){size});");
             }
-            if f.answer.is_some() {
+            if let Some(answer) = known {
+                let _ = writeln!(s, "  {calls}[shipm_side]++;\n  return {answer};\n}}");
+            } else if f.answer.is_some() {
                 let _ = writeln!(s, "  return shipm_ret_{function}[{calls}[shipm_side]++];\n}}");
             } else {
                 let _ = writeln!(s, "  {calls}[shipm_side]++;\n}}");
@@ -1290,6 +1362,25 @@ pub fn declared_differently(
         Some(compared(proto, types).into_iter().map(|a| (a.position, a.how)).collect::<Vec<_>>())
     };
     outside.iter().find(|name| matches!((how(old, name), how(new, name)), (Some(a), Some(b)) if a != b)).cloned()
+}
+
+/// How long the text at `p` is, or -1 when a `%` is in it or it does not end
+/// within [`PLAIN_CHARS`]. Read one by one, for the reason below.
+fn model_plain_size() -> String {
+    let mut s = String::from(
+        "/* The length of a text that printf writes as it is, or -1. */\n\
+         #pragma CPROVER check push\n#pragma CPROVER check disable \"pointer-primitive\"\n\
+         int shipm_plain_size(const char *p)\n{\n  _Bool on = p != 0, ended = 0;\n  int size = 0;\n  char c;\n",
+    );
+    for k in 0..PLAIN_CHARS {
+        let _ = writeln!(
+            s,
+            "  on = on && __CPROVER_r_ok(p + {k}, 1);\n  c = on ? p[{k}] : '%';\n  ended = ended || (on && c == 0);\n  \
+             on = on && c != 0 && c != '%';\n  size += on;"
+        );
+    }
+    s.push_str("  return ended ? size : -1;\n}\n#pragma CPROVER check pop\n");
+    s
 }
 
 /// What the model reads and compares text with. `slots` is how many buffers

@@ -9,7 +9,7 @@
 //! reached and for inputs that go through the code, and the two programs run
 //! on those: a `same` needs both.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -62,7 +62,7 @@ use crate::receipt::{
 use crate::rename::Unit;
 use crate::replay::{self, End, Programs, ReplayRun, Side};
 use crate::report::outcome_word;
-use crate::stubs::{self, StandIns};
+use crate::stubs::{self, Calls as Made, StandIns};
 use crate::text::{
     self, log_line, shorten, without_backtrace, without_own_folders, without_program_folders, without_temp_names,
 };
@@ -1565,7 +1565,7 @@ impl Run<'_> {
         // iteration or two, and a run at the full bound can outgrow the time
         // or memory cap where a small one finishes in seconds.
         // One link for each generated text, not for each bound.
-        let mut hit = HitBounds::default();
+        let hit = RefCell::new(HitBounds::default());
         let typed = [old_model.clone(), new_model.clone()];
         // A variable that a version never sets holds what the replay has there
         // in the tries that compare what is handed over. `None` when there is
@@ -1586,6 +1586,8 @@ impl Run<'_> {
             false => [None, None],
         };
         let has_unset = filled.iter().any(Option::is_some);
+        // The unwind bound of the last run, and the largest one to go to.
+        let (unwound, deepest) = (Cell::new(bounds.unwind), Cell::new(bounds.unwind));
         let mut search = |t: &Try| -> Outcome {
             let generated = t.generated();
             let own = if t.texts.as_written { &as_written } else { &typed };
@@ -1600,7 +1602,10 @@ impl Run<'_> {
                     Err(e) => return Outcome::Unknown { reason: format!("{e:#}") },
                 }
             }
-            deepen(&unwind_schedule(bounds.unwind), |unwind| {
+            let mut schedule = unwind_schedule(bounds.unwind);
+            schedule.retain(|unwind| *unwind <= deepest.get());
+            deepen(&schedule, |unwind| {
+                unwound.set(unwind);
                 let time_cap = || Ok(Outcome::Unknown { reason: "time cap".into() });
                 if left().is_zero() {
                     return time_cap();
@@ -1612,7 +1617,7 @@ impl Run<'_> {
                     return Ok(Outcome::Unknown { reason: NEVER_STARTED.into() });
                 }
                 if t.full {
-                    hit = HitBounds::of(&found, &bounds_now);
+                    *hit.borrow_mut() = HitBounds::of(&found, &bounds_now);
                 }
                 numbers.store(&mut found);
                 match settle(&found, &replays, crash_doubt.as_deref(), t.full && unwind == bounds.unwind) {
@@ -1648,14 +1653,15 @@ impl Run<'_> {
             false => (stand_ins.model(), false),
         };
         // The first two leave the calls as they are written: one stand-in for
-        // `printf` costs less than one for each way it is called.
-        let plain = |stand_ins: StandIns, behind: StandIns| {
+        // `printf` costs less than one for each way it is called. The first one
+        // compares the least beside the results: what a call was handed makes a
+        // finding `conditional`, and the search ends at the first.
+        let plain = |stand_ins: StandIns, behind: StandIns, settled: bool| {
             let (text, filled) = text(&stand_ins);
             Try {
                 texts: Wording { as_written: true, filled },
                 full: true,
-                // The try before it found no fault in the code.
-                settled: stand_ins.are_handed_more(),
+                settled,
                 harness: harness(&stand_ins),
                 stand_ins: text,
                 behind: behind.model(),
@@ -1677,8 +1683,9 @@ impl Run<'_> {
             writing.is_writing().then(|| Try { behind: stand_ins.model(), stand_ins: text, ..wide.clone() })
         };
         let mut tries = vec![
-            plain(plain_stand_ins.without_text(), without_more.without_text()),
-            plain(plain_stand_ins.clone(), without_more),
+            plain(plain_stand_ins.with_numbers_only(), without_more.without_text(), false),
+            // The one before found no fault in the code.
+            plain(plain_stand_ins.clone(), without_more, true),
         ];
         // What a version does with a variable that neither it nor outside code
         // set is looked at with the writes too, and with what a call hands over
@@ -1693,6 +1700,10 @@ impl Run<'_> {
             .filter(|t| !tries.iter().any(|other| Try { settled: t.settled, ..other.clone() } == *t));
         let mut tried = tries.remove(0);
         let mut outcome = search(&tried);
+        // Every later try starts from equal results, so what it finds is told
+        // by a call.
+        let is_conditional = |found: &Outcome| matches!(found, Outcome::Conditional { .. });
+        let mut may_need_no_answer = is_conditional(&outcome);
         while matches!(outcome, Outcome::Same { .. }) && !tries.is_empty() {
             tried = tries.remove(0);
             outcome = search(&tried);
@@ -1711,11 +1722,12 @@ impl Run<'_> {
             Version { unit: old_unit, endings: &old_endings, no_return: &old.no_return },
             Version { unit: new_unit, endings: &new_endings, no_return: &new.no_return },
         ];
+        let at_ends = |stand_ins: StandIns| {
+            let stand_ins = stand_ins.comparing_ends();
+            Try { harness: named(&stand_ins).ends().into(), full: false, ..all(&stand_ins) }
+        };
+        let was_same = matches!(outcome, Outcome::Same { .. });
         let ends = versions.iter().all(|v| endings::can_end(name, v)).then(|| {
-            let at_ends = |stand_ins: StandIns| {
-                let stand_ins = stand_ins.comparing_ends();
-                Try { harness: named(&stand_ins).ends().into(), full: false, ..all(&stand_ins) }
-            };
             let ends = at_ends(writing.clone());
             (has_unset.then(|| at_ends(writing.without_text())).filter(|first| *first != ends), ends)
         });
@@ -1745,6 +1757,37 @@ impl Run<'_> {
             };
         }
         let mut generated = tried.generated();
+        // A difference that needs a stand-in's answer is `conditional`, and the
+        // same function can have one that needs none. So one more try makes no
+        // call whose answer is made up. As everywhere the replay decides: only
+        // what it shows without an answer takes the place of the first finding.
+        // It goes as deep as that one was, so it costs no more than the search
+        // for it did.
+        let mut without_answers = |at_the_ends: bool| -> Option<(Outcome, String)> {
+            let is_built = |side| library.get(side, REPLAY_BUILD_CAP.min(left())).is_ok();
+            let calls = if is_built(Side::Old) && is_built(Side::New) { Made::Library } else { Made::None };
+            let only = |stand_ins: &StandIns| stand_ins.making_only(calls);
+            let t = match at_the_ends {
+                true => at_ends(only(&model_stand_ins)),
+                false => {
+                    let numbers = only(&plain_stand_ins.with_numbers_only());
+                    plain(numbers.clone(), numbers, false)
+                }
+            };
+            deepest.set(unwound.get());
+            let found = search(&t);
+            matches!(found, Outcome::Changed { .. } | Outcome::NewCrash { .. }).then(|| (found, t.generated()))
+        };
+        let is_of_the_ends = was_same && is_conditional(&outcome);
+        may_need_no_answer |= is_of_the_ends;
+        if is_conditional(&outcome) && may_need_no_answer {
+            if let Some((found, text)) = without_answers(is_of_the_ends) {
+                outcome = found;
+                if !is_of_the_ends {
+                    generated = text;
+                }
+            }
+        }
         // The same runs with questions in place of the checks. Text takes no
         // part in what is reached, and costs the most.
         let asking = |questions: &Questions, stand_ins: &StandIns| {
@@ -1766,7 +1809,7 @@ impl Run<'_> {
                 ends: ends.as_ref().map(|t| model(&t.generated_behind())).transpose()?,
                 asks: (asking(&questions, &writing)?, &questions),
                 has_constructors,
-                bounds: hit.within,
+                bounds: hit.borrow().within,
                 full_unwind: bounds.unwind,
                 replays: &replays,
                 numbers: &numbers,
@@ -1775,6 +1818,11 @@ impl Run<'_> {
             let (found, asked) = behind.look(outcome);
             outcome = found;
             generated = texts.swap_remove(asked);
+            if is_conditional(&outcome) && asked == 0 {
+                if let Some(shown) = without_answers(false) {
+                    (outcome, generated) = shown;
+                }
+            }
             if let Outcome::BothMisbehave { reason: Some(reason), .. } = &mut outcome {
                 *reason = self.scrub(reason, dir);
             }
@@ -1827,7 +1875,7 @@ impl Run<'_> {
                 if let Some(why) = audit::objection(&program, &known) {
                     return Some(Err(why));
                 }
-                questions.read(&cbmc::reached(&self.tc, &model_dir, &tag, &hit.within, left()).ok()?).map(Ok)
+                questions.read(&cbmc::reached(&self.tc, &model_dir, &tag, &hit.borrow().within, left()).ok()?).map(Ok)
             };
             // The real programs' stand-ins write nothing. An input that leads
             // somewhere only after such a write would not lead there in them,
@@ -1888,7 +1936,7 @@ impl Run<'_> {
                 // Without a bound in the way, two runs that both end in a
                 // failed assert, or a call that does not return, end alike.
                 Some(Ok(answer)) if !answer.compared && (bounded || !answer.ended) => {
-                    outcome = Outcome::Unknown { reason: hit.nothing_compared() };
+                    outcome = Outcome::Unknown { reason: hit.borrow().nothing_compared() };
                 }
                 Some(Ok(answer)) => {
                     let inputs = (answer.inputs.as_slice(), &numbers);
